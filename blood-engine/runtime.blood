@@ -1,0 +1,198 @@
+namespace siteforge
+
+pub const DOCKER_PATH_PREFIX: str = "/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin"
+
+/// Finds the real `docker` binary path on macOS even when launched from Finder
+/// (where PATH does not include /usr/local/bin or /opt/homebrew/bin).
+pub fn resolve_docker_bin() -> Option<str> needs { std.sys.Fs } {
+    let candidates: [str] = [
+        "/usr/local/bin/docker",
+        "/opt/homebrew/bin/docker",
+        "/Applications/Docker.app/Contents/Resources/bin/docker"
+    ]
+    for p in candidates {
+        if path_exists(p) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Runs a shell command with Docker Desktop & Homebrew on PATH so `docker`,
+/// `docker compose`, and `docker-credential-desktop` work reliably inside a macOS .app bundle.
+fn run_docker_sh(script: str, timeout_ns: u64) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push("export PATH=\"${DOCKER_PATH_PREFIX}:$$PATH\"; ${script}")
+    cmd.timeout_ns = timeout_ns
+    try {
+        let out = std.sys.Process.run(cmd)?
+        let combined = if out.stdout.trim().is_empty() { out.stderr } else { out.stdout }
+        (true, combined)
+    } catch {
+        std.sys.IoError { .. } => (false, "Could not execute shell command")
+        std.sys.Nonzero { .. } => (false, "Docker command exited with an error")
+    }
+}
+
+/// Checks whether the Docker daemon is currently up and accepting commands.
+pub fn docker_daemon_ready() -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Some(bin) = resolve_docker_bin() else {
+        return false
+    }
+    let (ok, _out) = run_docker_sh("\"${bin}\" info --format '{{.ServerVersion}}'", 3000000000u64)
+    ok
+}
+
+/// Launches Docker Desktop on macOS if it is installed.
+pub fn launch_docker_desktop() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args.push("-a")
+    cmd.args.push("Docker")
+    cmd.timeout_ns = 5000000000u64
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+/// Queries Docker directly to check whether a container is actually running right now.
+pub fn is_container_running(container_id: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Some(bin) = resolve_docker_bin() else {
+        return false
+    }
+    let (ok, out) = run_docker_sh("\"${bin}\" inspect -f '{{.State.Running}}' \"${container_id}\" 2>/dev/null", 2500000000u64)
+    ok && out.trim() == "true"
+}
+
+/// Probes http://127.0.0.1:<port> with curl to verify the container is genuinely accepting HTTP traffic.
+pub fn probe_http_ready(port: u64) -> (bool, u64) needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args.push("-sS")
+    cmd.args.push("-o")
+    cmd.args.push("/dev/null")
+    cmd.args.push("-w")
+    cmd.args.push("%{http_code}")
+    cmd.args.push("--max-time")
+    cmd.args.push("3")
+    cmd.args.push("http://127.0.0.1:${port}/")
+    cmd.timeout_ns = 4000000000u64
+    let raw = try {
+        let out = std.sys.Process.run(cmd)?
+        out.stdout
+    } catch {
+        std.sys.IoError { .. } => "0"
+        std.sys.Nonzero { .. } => "0"
+    }
+    let code = std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+    let ok = code >= 200u64 && code < 500u64
+    (ok, code)
+}
+
+/// Fetches the latest real Docker Compose logs for a site.
+pub fn fetch_container_logs(root_dir: str, site: Site) -> str needs { std.sys.Fs, std.sys.Process } {
+    let .Some(bin) = resolve_docker_bin() else {
+        return "Docker CLI not found. Install Docker Desktop to view live container logs."
+    }
+    let layout = compute_site_layout(root_dir, site)
+    if !path_exists(layout.config_file) {
+        return "No docker-compose.yml yet for ${site.name}. Start the site first."
+    }
+    let (ok, out) = run_docker_sh("\"${bin}\" compose -f \"${layout.config_file}\" logs --tail 40 --no-color 2>&1", 6000000000u64)
+    if !ok {
+        return "Could not read container logs (is Docker Desktop running?)."
+    }
+    if out.trim().is_empty() {
+        "Container has no logs yet (start the site to boot containers)."
+    } else {
+        out
+    }
+}
+
+/// Executes real `docker compose up -d` (pulling images + booting containers with full PATH)
+/// or `down`, then checks container + HTTP readiness. Never fakes "running" when Docker is offline.
+pub fn run_site_container_lifecycle(root_dir: str, site: Site, start: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    let layout = compute_site_layout(root_dir, site)
+    let _ = scaffold_site_on_disk(root_dir, site)
+
+    let .Some(bin) = resolve_docker_bin() else {
+        return (false, "Docker is not installed — install Docker Desktop to run real containers")
+    }
+    if !docker_daemon_ready() {
+        return (false, "Docker Desktop is not running — click 'Start Docker' in the header first")
+    }
+
+    let action = if start { "up -d --wait" } else { "down" }
+    // Allow up to 4 minutes for first-time Docker image pulls & DB healthchecks
+    let (ran, _out) = run_docker_sh("\"${bin}\" compose -f \"${layout.config_file}\" ${action} 2>&1", 240000000000u64)
+
+    if !ran {
+        // Retry once without --wait if a service has no healthcheck or slow boot
+        if start {
+            let (ran2, _out2) = run_docker_sh("\"${bin}\" compose -f \"${layout.config_file}\" up -d 2>&1", 240000000000u64)
+            if !ran2 {
+                return (false, "Docker compose up failed for ${site.name} — check Docker Desktop and Logs")
+            }
+        } else {
+            return (false, "Docker compose down failed for ${site.name}")
+        }
+    }
+
+    if !start {
+        return (true, "Stopped and removed containers for ${site.name}")
+    }
+
+    let (http_ok, code) = probe_http_ready(site.port)
+    if http_ok {
+        (true, "${site.name} is live on http://127.0.0.1:${site.port} (HTTP ${code})")
+    } else if is_container_running(site.container_id) {
+        (true, "${site.name} container is running on :${site.port} (finishing startup)")
+    } else {
+        (false, "${site.name} container did not stay running — click Refresh Docker Logs in Tools")
+    }
+}
+
+/// Stops and removes the site's Docker containers/volumes and deletes its folder on disk.
+pub fn delete_site_on_disk(root_dir: str, site: Site) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    let layout = compute_site_layout(root_dir, site)
+    if resolve_docker_bin() is .Some(bin) {
+        if path_exists(layout.config_file) {
+            let _ = run_docker_sh("\"${bin}\" compose -f \"${layout.config_file}\" down -v --remove-orphans 2>&1", 30000000000u64)
+        }
+    }
+    if path_exists(layout.site_root) {
+        let rm = std.sys.command("/bin/rm")
+        rm.args.push("-rf")
+        rm.args.push(layout.site_root.clone())
+        rm.timeout_ns = 10000000000u64
+        let _ = try {
+            let _ = std.sys.Process.run(rm)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+            std.sys.Nonzero { .. } => false
+        }
+    }
+    (true, "Deleted ${site.name} containers and local files")
+}
+
+/// Refreshes every site's status from the real Docker daemon (never stale UI state).
+pub fn sync_sites_with_docker(mut sites: Vec<Site>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !docker_daemon_ready() {
+        for i in 0..sites.len() {
+            sites[i].status = "stopped"
+        }
+        return false
+    }
+    for i in 0..sites.len() {
+        let up = is_container_running(sites[i].container_id)
+        sites[i].status = if up { "running" } else { "stopped" }
+    }
+    true
+}

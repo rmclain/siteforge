@@ -1,0 +1,203 @@
+namespace siteforge
+
+pub const HOSTS_START_MARKER: str = "## SiteForge - Start ##"
+pub const HOSTS_END_MARKER: str = "## SiteForge - End ##"
+pub const SYSTEM_HOSTS_PATH: str = "/etc/hosts"
+
+@derive(std.Json, Eq)
+pub struct DnsCheckEntry {
+    pub site_id: str
+    pub domain: str
+    pub ipv4_ok: bool
+    pub ipv6_ok: bool
+    pub status: str
+}
+
+@derive(std.Json, Eq)
+pub struct DnsValidationReport {
+    pub hosts_path: str
+    pub managed_block_present: bool
+    pub all_valid: bool
+    pub valid_count: u64
+    pub missing_count: u64
+    pub entries: Vec<DnsCheckEntry>
+    pub hosts_block: str
+    pub setup_command: str
+}
+
+/// Builds the managed /etc/hosts block for all SiteForge local domains (IPv4 + IPv6).
+pub fn build_hosts_block(sites: [Site]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(HOSTS_START_MARKER)
+    out.push_str("\n")
+    for s in sites {
+        out.push_str("127.0.0.1 ")
+        out.push_str(s.domain)
+        out.push_str("\n::1 ")
+        out.push_str(s.domain)
+        out.push_str("\n")
+    }
+    out.push_str(HOSTS_END_MARKER)
+    out.to_str() catch { std.Malformed { .. } => HOSTS_START_MARKER }
+}
+
+/// Replaces an existing SiteForge block in hosts text, or appends it cleanly at the end.
+pub fn merge_hosts_block(existing: str, sites: [Site]) -> str {
+    let block = build_hosts_block(sites)
+    let start_pos = existing.find(HOSTS_START_MARKER) catch { NotFound { .. } => return "${existing.trim()}\n\n${block}\n" }
+    let end_pos = existing.find_from(HOSTS_END_MARKER, start_pos) catch { NotFound { .. } => return "${existing.trim()}\n\n${block}\n" }
+    let after_end = end_pos + HOSTS_END_MARKER.len()
+    let before = existing[0..start_pos].trim()
+    let after = existing[after_end..existing.len()].trim()
+    if after.is_empty() {
+        "${before}\n\n${block}\n"
+    } else {
+        "${before}\n\n${block}\n\n${after}\n"
+    }
+}
+
+fn hosts_has_mapping(lines: [str], ip: str, domain: str) -> bool {
+    for raw in lines {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with(ip) && line.contains(domain) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates every site's local DNS mapping against the given hosts file text.
+pub fn validate_dns_against_hosts(hosts_path: str, hosts_text: str, sites: [Site], script_path: str) -> DnsValidationReport {
+    let lines = hosts_text.lines()
+    let has_block = hosts_text.contains(HOSTS_START_MARKER) && hosts_text.contains(HOSTS_END_MARKER)
+    let entries: Vec<DnsCheckEntry> = []
+    let valid_count: u64 = 0
+    let missing_count: u64 = 0
+
+    for s in sites {
+        let v4 = hosts_has_mapping(lines.view_of(), "127.0.0.1", s.domain)
+        let v6 = hosts_has_mapping(lines.view_of(), "::1", s.domain)
+        let st = if v4 && v6 {
+            valid_count += 1
+            "valid"
+        } else if v4 {
+            valid_count += 1
+            "ipv4_only"
+        } else {
+            missing_count += 1
+            "missing"
+        }
+        entries.push(DnsCheckEntry {
+            site_id: s.id.clone()
+            domain: s.domain.clone()
+            ipv4_ok: v4
+            ipv6_ok: v6
+            status: st
+        })
+    }
+
+    DnsValidationReport {
+        hosts_path: hosts_path.clone()
+        managed_block_present: has_block
+        all_valid: missing_count == 0
+        valid_count: valid_count
+        missing_count: missing_count
+        entries: move entries
+        hosts_block: build_hosts_block(sites)
+        setup_command: "sudo sh \"${script_path}\""
+    }
+}
+
+/// Writes a ready-to-run macOS DNS sync script into the workspace root and validates /etc/hosts.
+pub fn validate_system_dns(root_dir: str, sites: [Site]) -> DnsValidationReport needs { std.sys.Fs } {
+    let hosts_text = std.sys.Fs.read_text(SYSTEM_HOSTS_PATH) catch {
+        std.sys.IoError { .. } => "# /etc/hosts unreadable\n"
+        std.Malformed { .. } => "# /etc/hosts malformed\n"
+    }
+    let script_path = std.path.join(root_dir, "sync-local-dns.sh")
+    let merged = merge_hosts_block(hosts_text, sites)
+    let script = "#!/bin/sh\nset -eu\ncat <<'EOF' > /etc/hosts\n${merged}EOF\ndscacheutil -flushcache 2>/dev/null || true\necho 'SiteForge local DNS updated.'\n"
+    let _ = try {
+        std.sys.Fs.make_dir_all(root_dir)?
+        std.sys.write_text(script_path, script)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    validate_dns_against_hosts(SYSTEM_HOSTS_PATH, hosts_text, sites, script_path)
+}
+
+/// Validates /etc/hosts and, when domains are missing, prompts with native macOS
+/// administrator privileges to write the updated /etc/hosts and flush the DNS cache.
+pub fn sync_system_dns_with_admin(root_dir: str, sites: [Site]) -> (DnsValidationReport, bool, str) needs { std.sys.Fs, std.sys.Process } {
+    let initial = validate_system_dns(root_dir, sites)
+    if initial.all_valid {
+        return (move initial, true, "All ${sites.len()} local domains are already valid in /etc/hosts")
+    }
+
+    let hosts_text = std.sys.Fs.read_text(SYSTEM_HOSTS_PATH) catch {
+        std.sys.IoError { .. } => "127.0.0.1 localhost\n::1 localhost\n"
+        std.Malformed { .. } => "127.0.0.1 localhost\n::1 localhost\n"
+    }
+    let merged = merge_hosts_block(hosts_text, sites)
+    let staged_path = std.path.join(root_dir, "hosts.staged")
+    let wrote_stage = try {
+        std.sys.Fs.make_dir_all(root_dir)?
+        std.sys.write_text(staged_path, merged)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote_stage {
+        return (move initial, false, "Could not stage hosts file in ${root_dir}")
+    }
+
+    let cmd = std.sys.command("/usr/bin/osascript")
+    cmd.args.push("-e")
+    cmd.args.push("do shell script \"cp '${staged_path}' /etc/hosts && dscacheutil -flushcache\" with administrator privileges")
+    let ran = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+
+    let updated = validate_system_dns(root_dir, sites)
+    if ran && updated.all_valid {
+        (move updated, true, "Synced /etc/hosts and flushed macOS DNS cache (${sites.len()} domains valid)")
+    } else if ran {
+        (move updated, false, "Updated /etc/hosts but ${updated.missing_count} domain(s) still missing")
+    } else {
+        (move updated, false, "Admin permission cancelled — run ${updated.setup_command} to sync manually")
+    }
+}
+
+test "local DNS hosts merge and validation passes end-to-end" {
+    let sites = default_sites()
+    let base_hosts = "127.0.0.1 localhost\n::1 localhost\n"
+
+    // Before syncing, all 4 sites are missing
+    let before = validate_dns_against_hosts("/etc/hosts", base_hosts, sites.view_of(), "/tmp/sync.sh")
+    assert !before.all_valid
+    assert before.missing_count == 4
+    assert !before.managed_block_present
+
+    // After merging the SiteForge hosts block, all 4 sites validate IPv4 + IPv6
+    let merged = merge_hosts_block(base_hosts, sites.view_of())
+    assert merged.contains("127.0.0.1 localhost")
+    let after = validate_dns_against_hosts("/etc/hosts", merged, sites.view_of(), "/tmp/sync.sh")
+    assert after.all_valid
+    assert after.valid_count == 4
+    assert after.missing_count == 0
+    assert after.managed_block_present
+
+    // Idempotent second merge preserves existing entries cleanly
+    let merged_again = merge_hosts_block(merged, sites.view_of())
+    let after2 = validate_dns_against_hosts("/etc/hosts", merged_again, sites.view_of(), "/tmp/sync.sh")
+    assert after2.all_valid
+    assert after2.valid_count == 4
+}

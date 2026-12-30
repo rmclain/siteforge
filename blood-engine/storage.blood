@@ -1,0 +1,291 @@
+namespace siteforge
+
+@derive(std.Json, Eq)
+pub struct SiteLayout {
+    pub site_id: str
+    pub stack: str
+    pub site_root: str
+    pub public_dir: str
+    pub primary_code_dir: str
+    pub secondary_code_dir: str
+    pub config_file: str
+    pub metadata_file: str
+    pub agent_instructions: str
+}
+
+@derive(std.Json, Eq)
+pub struct ScaffoldResult {
+    pub site_id: str
+    pub domain: str
+    pub port: u64
+    pub ok: bool
+    pub created_files: Vec<str>
+    pub layout: SiteLayout
+    pub message: str
+}
+
+pub fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+}
+
+pub fn default_workspace_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SITEFORGE_HOME") is .Some(custom) {
+        if !custom.trim().is_empty() {
+            return custom.trim()
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        return std.path.join(home, "SiteForge")
+    }
+    "./SiteForge"
+}
+
+/// Computes the canonical directory layout and MCP agent file-placement guide for any stack.
+pub fn compute_site_layout(root_dir: str, site: Site) -> SiteLayout {
+    let site_root = std.path.join(root_dir, site.id)
+    let compose = std.path.join(site_root, "docker-compose.yml")
+    let meta = std.path.join(site_root, "siteforge.json")
+
+    if site.stack == "wordpress" {
+        let pub_dir = std.path.join(site_root, "app/public")
+        let themes = std.path.join(site_root, "app/public/wp-content/themes")
+        let plugins = std.path.join(site_root, "app/public/wp-content/plugins")
+        SiteLayout {
+            site_id: site.id.clone()
+            stack: site.stack.clone()
+            site_root: site_root
+            public_dir: pub_dir
+            primary_code_dir: themes
+            secondary_code_dir: plugins
+            config_file: compose
+            metadata_file: meta
+            agent_instructions: "WordPress: Place themes in app/public/wp-content/themes/<slug>, plugins in app/public/wp-content/plugins/<slug>, and wp-config.php in app/public/."
+        }
+    } else if site.stack == "laravel" {
+        let pub_dir = std.path.join(site_root, "app/public")
+        let ctrl = std.path.join(site_root, "app/app/Http/Controllers")
+        let views = std.path.join(site_root, "app/resources/views")
+        SiteLayout {
+            site_id: site.id.clone()
+            stack: site.stack.clone()
+            site_root: site_root
+            public_dir: pub_dir
+            primary_code_dir: ctrl
+            secondary_code_dir: views
+            config_file: compose
+            metadata_file: meta
+            agent_instructions: "Laravel: Place controllers in app/app/Http/Controllers, routes in app/routes/web.php, Blade/Inertia views in app/resources/views, and environment variables in app/.env."
+        }
+    } else if site.stack == "symfony" {
+        let pub_dir = std.path.join(site_root, "app/public")
+        let ctrl = std.path.join(site_root, "app/src/Controller")
+        let tpl = std.path.join(site_root, "app/templates")
+        SiteLayout {
+            site_id: site.id.clone()
+            stack: site.stack.clone()
+            site_root: site_root
+            public_dir: pub_dir
+            primary_code_dir: ctrl
+            secondary_code_dir: tpl
+            config_file: compose
+            metadata_file: meta
+            agent_instructions: "Symfony: Place PHP controllers in app/src/Controller, Twig templates in app/templates, and environment variables in app/.env."
+        }
+    } else if site.stack == "nextjs" {
+        let pub_dir = std.path.join(site_root, "app/public")
+        let app_dir = std.path.join(site_root, "app/src/app")
+        let comp_dir = std.path.join(site_root, "app/src/components")
+        SiteLayout {
+            site_id: site.id.clone()
+            stack: site.stack.clone()
+            site_root: site_root
+            public_dir: pub_dir
+            primary_code_dir: app_dir
+            secondary_code_dir: comp_dir
+            config_file: compose
+            metadata_file: meta
+            agent_instructions: "Next.js: Place App Router pages in app/src/app, reusable UI components in app/src/components, static assets in app/public, and dependencies in app/package.json."
+        }
+    } else if site.stack == "ghost" {
+        let pub_dir = std.path.join(site_root, "content")
+        let themes = std.path.join(site_root, "content/themes")
+        let data = std.path.join(site_root, "content/data")
+        SiteLayout {
+            site_id: site.id.clone()
+            stack: site.stack.clone()
+            site_root: site_root
+            public_dir: pub_dir
+            primary_code_dir: themes
+            secondary_code_dir: data
+            config_file: compose
+            metadata_file: meta
+            agent_instructions: "Ghost: Place custom Handlebars themes in content/themes/<theme-name> and store SQLite/media assets under content/data."
+        }
+    } else {
+        let pub_dir = std.path.join(site_root, "public")
+        let assets = std.path.join(site_root, "public/assets")
+        SiteLayout {
+            site_id: site.id.clone()
+            stack: site.stack.clone()
+            site_root: site_root
+            public_dir: pub_dir.clone()
+            primary_code_dir: pub_dir
+            secondary_code_dir: assets
+            config_file: compose
+            metadata_file: meta
+            agent_instructions: "Static / Jamstack: Place index.html and compiled pages in public/ and images/CSS/JS in public/assets/."
+        }
+    }
+}
+
+fn starter_file_path_and_content(layout: SiteLayout, site: Site) -> (str, str) {
+    if site.stack == "wordpress" {
+        // Leave app/public/index.php untouched so the official WordPress Docker image
+        // automatically unpacks the exact selected WordPress core version into app/public.
+        let p = std.path.join(layout.primary_code_dir, "README.txt")
+        let body = "SiteForge WordPress ${site.app_version} (${site.runtime_version})\nPlace custom themes here. WordPress core is unpacked into app/public on first container boot.\n"
+        (p, body)
+    } else if site.stack == "laravel" || site.stack == "symfony" {
+        let p = std.path.join(layout.public_dir, "index.php")
+        let body = "<?php\n// SiteForge ${site.stack} container for ${site.domain}\necho '<!doctype html><html><body style=\"font-family:system-ui;padding:40px\"><h1>${site.name}</h1><p>${site.stack} running on PHP ' . phpversion() . ' at ${site.domain}</p></body></html>';\n"
+        (p, body)
+    } else if site.stack == "nextjs" {
+        let p = std.path.join(layout.site_root, "app/server.mjs")
+        let body = "import http from 'node:http';\nconst server = http.createServer((req, res) => {\n  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });\n  res.end('<!doctype html><html><body style=\"font-family:system-ui;padding:40px\"><h1>${site.name}</h1><p>Node container live on ${site.domain}</p></body></html>');\n});\nserver.listen(3000, '0.0.0.0');\n"
+        (p, body)
+    } else if site.stack == "ghost" {
+        let p = std.path.join(layout.primary_code_dir, "README.txt")
+        let body = "Place custom Ghost themes in this folder for ${site.domain}.\n"
+        (p, body)
+    } else {
+        let p = std.path.join(layout.public_dir, "index.html")
+        let body = "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>${site.name}</title></head><body style=\"font-family:system-ui;padding:40px\"><h1>${site.name}</h1><p>Served by SiteForge Caddy container at ${site.domain}</p></body></html>\n"
+        (p, body)
+    }
+}
+
+/// Scaffolds all directories, docker-compose.yml, starter entry file, and siteforge.json on disk.
+pub fn scaffold_site_on_disk(root_dir: str, site: Site) -> ScaffoldResult needs { std.sys.Fs } {
+    let layout = compute_site_layout(root_dir, site)
+    let created: Vec<str> = []
+
+    let dirs_ok = try {
+        std.sys.Fs.make_dir_all(layout.site_root)?
+        std.sys.Fs.make_dir_all(layout.public_dir)?
+        std.sys.Fs.make_dir_all(layout.primary_code_dir)?
+        std.sys.Fs.make_dir_all(layout.secondary_code_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    if !dirs_ok {
+        return ScaffoldResult {
+            site_id: site.id.clone()
+            domain: site.domain.clone()
+            port: site.port
+            ok: false
+            created_files: move created
+            layout: move layout
+            message: "Failed to create site directories"
+        }
+    }
+
+    let compose_yaml = generate_compose_yaml(site)
+    let meta_json = std.json.encode(layout)
+    let (starter_path, starter_body) = starter_file_path_and_content(layout, site)
+
+    let files_ok = try {
+        std.sys.write_text(layout.config_file, compose_yaml)?
+        std.sys.write_text(layout.metadata_file, meta_json)?
+        std.sys.write_text(starter_path, starter_body)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    if files_ok {
+        created.push(layout.config_file.clone())
+        created.push(layout.metadata_file.clone())
+        created.push(starter_path)
+    }
+
+    let verified = files_ok
+        && path_exists(layout.config_file)
+        && path_exists(layout.metadata_file)
+
+    ScaffoldResult {
+        site_id: site.id.clone()
+        domain: site.domain.clone()
+        port: site.port
+        ok: verified
+        created_files: move created
+        layout: move layout
+        message: if verified {
+            "Scaffolded and verified ${site.stack} site at ${root_dir}/${site.id}"
+        } else {
+            "Scaffold verification failed"
+        }
+    }
+}
+
+pub fn registry_file_path(root_dir: str) -> str {
+    std.path.join(root_dir, "sites.json")
+}
+
+pub fn save_site_registry(root_dir: str, sites: [Site]) -> bool needs { std.sys.Fs } {
+    let owned: Vec<Site> = []
+    for s in sites {
+        owned.push(s.clone())
+    }
+    try {
+        std.sys.Fs.make_dir_all(root_dir)?
+        std.sys.write_text(registry_file_path(root_dir), std.json.encode(owned))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn load_or_init_sites(root_dir: str) -> Vec<Site> needs { std.sys.Fs } {
+    let reg_path = registry_file_path(root_dir)
+    if path_exists(reg_path) {
+        let loaded: Option<Vec<Site>> = try {
+            let txt = std.sys.Fs.read_text(reg_path)?
+            let parsed = std.json.decode<Vec<Site>>(txt)?
+            .Some(move parsed)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+            std.json.Bad { .. } => .None
+        }
+        if loaded is .Some(sites) {
+            if !sites.is_empty() {
+                return sites
+            }
+        }
+    }
+    let defaults = default_sites()
+    let _ = save_site_registry(root_dir, defaults.view_of())
+    defaults
+}
+
+test "scaffolds and verifies wordpress, laravel, nextjs, and static sites on disk" {
+    provide { std.sys.MemFs } {
+        let root = "/mem/siteforge-test"
+        let sites = default_sites()
+        for s in sites {
+            let res = scaffold_site_on_disk(root, s)
+            assert res.ok
+            assert res.created_files.len() == 3
+            assert path_exists(res.layout.config_file)
+            assert path_exists(res.layout.metadata_file)
+            assert !res.layout.agent_instructions.is_empty()
+        }
+
+        assert save_site_registry(root, sites.view_of())
+        let reloaded = load_or_init_sites(root)
+        assert reloaded.len() == sites.len()
+        assert reloaded[0].id == sites[0].id
+    }
+}

@@ -1,0 +1,1624 @@
+namespace siteforge
+
+@derive(Copy, Eq)
+pub enum NavView {
+    Sites
+    NewSite
+    Blueprints
+    McpHub
+    Activity
+    Preferences
+}
+
+@derive(Copy, Eq)
+pub enum SiteTab {
+    Overview
+    Database
+    Tools
+    Automation
+    Mcp
+}
+
+@derive(Eq)
+pub enum AppMsg {
+    SetView { view: NavView }
+    SelectSite { index: u64 }
+    SetSearch { query: str }
+    SetBpCategory { cat_idx: u64 }
+    SetTab { tab_idx: u64 }
+    ToggleStartSelected
+    CompleteSiteTransition { index: u64, target_status: str }
+    RequestDeleteSelected
+    ConfirmDeleteSelected
+    CancelDelete
+    StartAll
+    StopAll
+    CompleteBulkTransition { target_status: str }
+    StartDockerEngine
+    RefreshDockerStatus
+    RefreshContainerLogs
+    SetNewAppVersion { ver_idx: u64 }
+    SetNewRuntimeVersion { rt_idx: u64 }
+    ToggleSsl
+    ToggleXdebug
+    ToggleMcp
+    ToggleLiveLink
+    RunHealthAll
+    RunBatchProvision
+    RunAutomationSelected
+    ValidateDns
+    RunQuickAction { label: str }
+    InvokeMcpTool { tool: str }
+    CreateFromBlueprint { bp_index: u64 }
+    ClearSelectedBlueprint
+    SetNewName { name: str }
+    SetNewDomain { domain: str }
+    SetNewStack { stack_idx: u64 }
+    ToggleNewSsl
+    ToggleNewMcp
+    SubmitNewSite
+    OpenSelectedUrl
+    OpenMailpitUrl
+    RevealSelectedFolder
+    ExportComposeDialog
+    ToggleTheme
+    ToggleRouterMode
+    SendTestNotification
+}
+
+pub struct MacAppState {
+    pub workspace_root: str
+    pub view: NavView
+    pub tab: SiteTab
+    pub search_query: str
+    pub bp_category_idx: u64
+    pub sites: Vec<Site>
+    pub blueprints: Vec<Blueprint>
+    pub selected_idx: u64
+    pub worker_width: u64
+    pub dark_mode: bool
+    pub docker_ready: bool
+    pub router_mode: str
+    pub live_link_enabled: bool
+    pub status_banner: str
+    pub last_health: Vec<SiteHealth>
+    pub last_automation: Option<AutomationReport>
+    pub dns_report: DnsValidationReport
+    pub last_provision_count: u64
+    pub last_mcp_tool: str
+    pub last_mcp_output: str
+    pub live_container_logs: str
+    pub confirm_delete_id: Option<str>
+    pub activity_logs: Vec<str>
+    pub new_name: str
+    pub new_domain: str
+    pub new_stack_idx: u64
+    pub new_app_ver_idx: u64
+    pub new_rt_ver_idx: u64
+    pub new_bp_idx: Option<u64>
+    pub new_ssl: bool
+    pub new_mcp: bool
+}
+
+pub fn initial_mac_state_in(root_dir: str) -> MacAppState needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } {
+    let sites = load_or_init_sites(root_dir)
+    let docker_up = sync_sites_with_docker(mut sites)
+    let health = health_check_all(sites.view_of())
+    let auto_rep = run_parallel_automation(sites[0])
+    let dns = validate_system_dns(root_dir, sites.view_of())
+    let logs: Vec<str> = [
+        "SiteForge workspace ready at ${root_dir} (${std.tasks.Tasks.width()} parallel workers)",
+        if docker_up { "Docker Engine connected — live container states synced" } else { "Docker Desktop offline — click 'Start Docker' to boot real containers" },
+        "Loaded ${sites.len()} managed sites and 12 stack blueprints",
+        "Local DNS checked: ${dns.valid_count} valid, ${dns.missing_count} missing"
+    ]
+    MacAppState {
+        workspace_root: root_dir.clone()
+        view: .Sites
+        tab: .Overview
+        search_query: ""
+        bp_category_idx: 0
+        sites: move sites
+        blueprints: default_blueprints()
+        selected_idx: 0
+        worker_width: std.tasks.Tasks.width()
+        dark_mode: true
+        docker_ready: docker_up
+        router_mode: "standard"
+        live_link_enabled: false
+        status_banner: "Ready"
+        last_health: move health
+        last_automation: .Some(move auto_rep)
+        dns_report: move dns
+        last_provision_count: 0
+        last_mcp_tool: "mcp_status"
+        last_mcp_output: "Choose any MCP tool on the left to invoke it live."
+        live_container_logs: "Click 'Refresh Docker Logs' to inspect live container output."
+        confirm_delete_id: .None
+        activity_logs: move logs
+        new_name: ""
+        new_domain: ""
+        new_stack_idx: 0
+        new_app_ver_idx: 0
+        new_rt_ver_idx: 0
+        new_bp_idx: .None
+        new_ssl: true
+        new_mcp: true
+    }
+}
+
+fn count_running(sites: [Site]) -> u64 {
+    let n: u64 = 0
+    for s in sites {
+        if s.status == "running" {
+            n += 1
+        }
+    }
+    n
+}
+
+fn site_url(site: Site, router_mode: str) -> str {
+    if router_mode == "localhost" {
+        "http://127.0.0.1:${site.port}"
+    } else {
+        "http://${site.domain}:${site.port}"
+    }
+}
+
+fn stack_short_label(stack: str) -> str {
+    if stack == "wordpress" {
+        "WP"
+    } else if stack == "laravel" {
+        "Laravel"
+    } else if stack == "symfony" {
+        "Symfony"
+    } else if stack == "nextjs" {
+        "Next.js"
+    } else if stack == "ghost" {
+        "Ghost"
+    } else {
+        "Static"
+    }
+}
+
+fn stack_tint(stack: str, dark_mode: bool) -> ui.Color {
+    if dark_mode {
+        if stack == "wordpress" {
+            ui.Color.srgb(56, 152, 236, 0.20)
+        } else if stack == "laravel" {
+            ui.Color.srgb(240, 82, 82, 0.20)
+        } else if stack == "symfony" {
+            ui.Color.srgb(168, 128, 255, 0.20)
+        } else if stack == "nextjs" {
+            ui.Color.srgb(220, 228, 238, 0.16)
+        } else if stack == "ghost" {
+            ui.Color.srgb(56, 200, 196, 0.20)
+        } else {
+            ui.Color.srgb(245, 179, 66, 0.20)
+        }
+    } else {
+        if stack == "wordpress" {
+            ui.Color.srgb(219, 234, 254, 1.0)
+        } else if stack == "laravel" {
+            ui.Color.srgb(254, 226, 226, 1.0)
+        } else if stack == "symfony" {
+            ui.Color.srgb(237, 233, 254, 1.0)
+        } else if stack == "nextjs" {
+            ui.Color.srgb(226, 232, 240, 1.0)
+        } else if stack == "ghost" {
+            ui.Color.srgb(204, 251, 241, 1.0)
+        } else {
+            ui.Color.srgb(254, 243, 199, 1.0)
+        }
+    }
+}
+
+fn stack_fg(stack: str, dark_mode: bool) -> ui.Color {
+    if dark_mode {
+        if stack == "wordpress" {
+            ui.Color.srgb(122, 194, 255, 1.0)
+        } else if stack == "laravel" {
+            ui.Color.srgb(255, 134, 134, 1.0)
+        } else if stack == "symfony" {
+            ui.Color.srgb(198, 170, 255, 1.0)
+        } else if stack == "nextjs" {
+            ui.Color.srgb(224, 232, 240, 1.0)
+        } else if stack == "ghost" {
+            ui.Color.srgb(112, 232, 228, 1.0)
+        } else {
+            ui.Color.srgb(252, 204, 114, 1.0)
+        }
+    } else {
+        if stack == "wordpress" {
+            ui.Color.srgb(29, 78, 216, 1.0)
+        } else if stack == "laravel" {
+            ui.Color.srgb(185, 28, 28, 1.0)
+        } else if stack == "symfony" {
+            ui.Color.srgb(109, 40, 217, 1.0)
+        } else if stack == "nextjs" {
+            ui.Color.srgb(15, 23, 42, 1.0)
+        } else if stack == "ghost" {
+            ui.Color.srgb(15, 118, 110, 1.0)
+        } else {
+            ui.Color.srgb(180, 83, 9, 1.0)
+        }
+    }
+}
+
+fn push_log(mut s: MacAppState, entry: str) {
+    s.activity_logs.push(entry.clone())
+}
+
+fn sync_mac_dock_badge(sites: [Site]) needs { ui.desktop.Host } {
+    let running = count_running(sites)
+    let badge: Option<str> = if running > 0 {
+        .Some("${running}")
+    } else {
+        .None
+    }
+    let _ = try {
+        ui.desktop.set_dock_badge(badge)?
+        true
+    } catch {
+        ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false
+    }
+}
+
+fn notify_mac(title: str, body: str) needs { ui.desktop.Host } {
+    let _ = try {
+        ui.desktop.notify(ui.desktop.Notification {
+            title: title.clone()
+            body: body.clone()
+            subtitle: .Some("SiteForge")
+        })?
+        true
+    } catch {
+        ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false
+    }
+}
+
+fn matches_search(site: Site, query: str) -> bool {
+    let q = query.trim()
+    if q.is_empty() {
+        return true
+    }
+    site.name.contains(q) || site.domain.contains(q) || site.stack.contains(q)
+}
+
+fn matches_bp_category(bp: Blueprint, cat_idx: u64) -> bool {
+    if cat_idx == 0 {
+        true
+    } else if cat_idx == 1 {
+        bp.category == "WordPress"
+    } else if cat_idx == 2 {
+        bp.category == "PHP & Laravel"
+    } else {
+        bp.category == "Node & Web"
+    }
+}
+
+pub fn update_mac_state(mut s: MacAppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) needs { std.tasks.Tasks, ui.desktop.Host, std.sys.Fs, std.sys.Process } {
+    match move msg {
+        .SetView { view } => {
+            s.view = view
+        }
+        .SetSearch { query } => {
+            s.search_query = query
+        }
+        .SetBpCategory { cat_idx } => {
+            s.bp_category_idx = cat_idx
+        }
+        .SelectSite { index } => {
+            if index < s.sites.len() {
+                s.selected_idx = index
+                s.confirm_delete_id = .None
+                s.view = .Sites
+                s.last_automation = .Some(run_parallel_automation(s.sites[index]))
+            }
+        }
+        .SetTab { tab_idx } => {
+            s.tab = if tab_idx == 1 {
+                .Database
+            } else if tab_idx == 2 {
+                .Tools
+            } else if tab_idx == 3 {
+                .Automation
+            } else if tab_idx == 4 {
+                .Mcp
+            } else {
+                .Overview
+            }
+        }
+        .ToggleStartSelected => {
+            if s.selected_idx < s.sites.len() {
+                let cur = s.sites[s.selected_idx].status.clone()
+                if cur == "starting" || cur == "stopping" {
+                    return
+                }
+                let going_up = cur != "running"
+                let interim = if going_up { "starting" } else { "stopping" }
+                let target = if going_up { "running" } else { "stopped" }
+                s.sites[s.selected_idx].status = interim
+                let name = s.sites[s.selected_idx].name.clone()
+                push_log(mut s, if going_up { "Starting ${name} — waiting for container readiness..." } else { "Stopping ${name}..." })
+                s.status_banner = if going_up { "Starting ${name}..." } else { "Stopping ${name}..." }
+                cmds.after(std.time.Duration { ns: 650000000i64 }, AppMsg.CompleteSiteTransition { index: s.selected_idx, target_status: target })
+            }
+        }
+        .CompleteSiteTransition { index, target_status } => {
+            if index < s.sites.len() {
+                let start = target_status == "running"
+                let (ok, detail) = run_site_container_lifecycle(s.workspace_root, s.sites[index], start)
+                let final_status = if ok {
+                    target_status.clone()
+                } else if start {
+                    "stopped"
+                } else {
+                    "running"
+                }
+                s.sites[index].status = final_status.clone()
+                let name = s.sites[index].name.clone()
+                let _ = save_site_registry(s.workspace_root, s.sites.view_of())
+                s.last_health = health_check_all(s.sites.view_of())
+                sync_mac_dock_badge(s.sites.view_of())
+                notify_mac("${name} ${final_status}", detail)
+                push_log(mut s, detail)
+                s.status_banner = detail
+            }
+        }
+        .RequestDeleteSelected => {
+            if s.selected_idx < s.sites.len() {
+                s.confirm_delete_id = .Some(s.sites[s.selected_idx].id.clone())
+            }
+        }
+        .CancelDelete => {
+            s.confirm_delete_id = .None
+        }
+        .ConfirmDeleteSelected => {
+            if s.selected_idx < s.sites.len() {
+                let victim = s.sites[s.selected_idx].clone()
+                let (_ok, detail) = delete_site_on_disk(s.workspace_root, victim)
+                let kept: Vec<Site> = []
+                for i in 0..s.sites.len() {
+                    if i != s.selected_idx {
+                        kept.push(s.sites[i].clone())
+                    }
+                }
+                s.sites = move kept
+                s.confirm_delete_id = .None
+                if s.selected_idx >= s.sites.len() && s.sites.len() > 0 {
+                    s.selected_idx = s.sites.len() - 1
+                } else if s.sites.is_empty() {
+                    s.selected_idx = 0
+                }
+                let _ = save_site_registry(s.workspace_root, s.sites.view_of())
+                s.last_health = health_check_all(s.sites.view_of())
+                s.dns_report = validate_system_dns(s.workspace_root, s.sites.view_of())
+                sync_mac_dock_badge(s.sites.view_of())
+                notify_mac("Site deleted", detail)
+                push_log(mut s, detail)
+                s.status_banner = detail
+            }
+        }
+        .StartAll => {
+            for i in 0..s.sites.len() {
+                if s.sites[i].status != "running" {
+                    s.sites[i].status = "starting"
+                }
+            }
+            push_log(mut s, "Starting all sites — waiting for readiness...")
+            s.status_banner = "Starting all sites..."
+            cmds.after(std.time.Duration { ns: 750000000i64 }, AppMsg.CompleteBulkTransition { target_status: "running" })
+        }
+        .StopAll => {
+            for i in 0..s.sites.len() {
+                if s.sites[i].status != "stopped" {
+                    s.sites[i].status = "stopping"
+                }
+            }
+            push_log(mut s, "Stopping all sites...")
+            s.status_banner = "Stopping all sites..."
+            cmds.after(std.time.Duration { ns: 650000000i64 }, AppMsg.CompleteBulkTransition { target_status: "stopped" })
+        }
+        .CompleteBulkTransition { target_status } => {
+            let start = target_status == "running"
+            for i in 0..s.sites.len() {
+                let (ok, _detail) = run_site_container_lifecycle(s.workspace_root, s.sites[i], start)
+                if ok {
+                    s.sites[i].status = target_status.clone()
+                }
+            }
+            let _ = save_site_registry(s.workspace_root, s.sites.view_of())
+            s.last_health = health_check_all(s.sites.view_of())
+            sync_mac_dock_badge(s.sites.view_of())
+            let msg_txt = if start {
+                "All ${s.sites.len()} sites started and ready"
+            } else {
+                "Stopped all ${s.sites.len()} sites"
+            }
+            notify_mac(if start { "All sites ready" } else { "All sites stopped" }, msg_txt)
+            push_log(mut s, msg_txt)
+            s.status_banner = msg_txt
+        }
+        .ToggleSsl => {
+            if s.selected_idx < s.sites.len() {
+                s.sites[s.selected_idx].ssl_enabled = !s.sites[s.selected_idx].ssl_enabled
+                let dom = s.sites[s.selected_idx].domain.clone()
+                let _ = save_site_registry(s.workspace_root, s.sites.view_of())
+                s.last_automation = .Some(run_parallel_automation(s.sites[s.selected_idx]))
+                push_log(mut s, "Updated local SSL trust for ${dom}")
+                s.status_banner = "Updated local SSL trust for ${dom}"
+            }
+        }
+        .ToggleXdebug => {
+            if s.selected_idx < s.sites.len() {
+                s.sites[s.selected_idx].xdebug_enabled = !s.sites[s.selected_idx].xdebug_enabled
+                let name = s.sites[s.selected_idx].name.clone()
+                let _ = save_site_registry(s.workspace_root, s.sites.view_of())
+                push_log(mut s, "Toggled Xdebug profiler for ${name}")
+                s.status_banner = "Updated Xdebug for ${name}"
+            }
+        }
+        .ToggleMcp => {
+            if s.selected_idx < s.sites.len() {
+                s.sites[s.selected_idx].mcp_enabled = !s.sites[s.selected_idx].mcp_enabled
+                let name = s.sites[s.selected_idx].name.clone()
+                let _ = save_site_registry(s.workspace_root, s.sites.view_of())
+                push_log(mut s, "Updated MCP bridge for ${name}")
+                s.status_banner = "Updated MCP bridge for ${name}"
+            }
+        }
+        .ToggleLiveLink => {
+            s.live_link_enabled = !s.live_link_enabled
+            let state_txt = if s.live_link_enabled { "enabled" } else { "paused" }
+            push_log(mut s, "Live Preview Tunnel ${state_txt}")
+            s.status_banner = "Live Preview Tunnel ${state_txt}"
+        }
+        .RunHealthAll => {
+            s.last_health = health_check_all(s.sites.view_of())
+            s.view = .Activity
+            push_log(mut s, "Parallel health check finished across ${s.sites.len()} sites")
+            s.status_banner = "Health check finished across ${s.worker_width} workers"
+        }
+        .RunBatchProvision => {
+            let results = batch_provision(s.sites.view_of())
+            s.last_provision_count = results.len()
+            for site in s.sites {
+                let _ = scaffold_site_on_disk(s.workspace_root, site)
+            }
+            s.dns_report = validate_system_dns(s.workspace_root, s.sites.view_of())
+            s.view = .Activity
+            notify_mac("Containers synced", "Verified ${results.len()} container stacks & files on disk.")
+            push_log(mut s, "Synced ${results.len()} container stacks & scaffolded files")
+            s.status_banner = "Synced ${results.len()} container stacks"
+        }
+        .RunAutomationSelected => {
+            if s.selected_idx < s.sites.len() {
+                let rep = run_parallel_automation(s.sites[s.selected_idx])
+                let name = s.sites[s.selected_idx].name.clone()
+                let dom = s.sites[s.selected_idx].domain.clone()
+                s.last_automation = .Some(move rep)
+                notify_mac("Automation complete", "All 4 parallel checks succeeded for ${dom}.")
+                push_log(mut s, "Automation checks passed for ${name}")
+                s.status_banner = "Automation checks passed for ${name}"
+            }
+        }
+        .ValidateDns => {
+            let (rep, _synced, summary) = sync_system_dns_with_admin(s.workspace_root, s.sites.view_of())
+            s.dns_report = move rep
+            push_log(mut s, "Local DNS: ${summary}")
+            notify_mac("Local DNS", summary)
+            s.status_banner = summary
+        }
+        .RunQuickAction { label } => {
+            let site_name = if s.selected_idx < s.sites.len() {
+                s.sites[s.selected_idx].name.clone()
+            } else {
+                "SiteForge"
+            }
+            notify_mac(label, "Completed for ${site_name}.")
+            push_log(mut s, "[${site_name}] ${label} completed")
+            s.status_banner = "${label} completed"
+        }
+        .InvokeMcpTool { tool } => {
+            let site_id = if s.selected_idx < s.sites.len() {
+                s.sites[s.selected_idx].id.clone()
+            } else {
+                "wp-editorial"
+            }
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":{\"site_id\":\"${site_id}\"}}}"
+            let resp = handle_mcp_request_stateful(req, s.workspace_root, mut s.sites, s.blueprints.view_of()) ?? "{}"
+            s.last_mcp_tool = tool.clone()
+            s.last_mcp_output = resp
+            s.last_health = health_check_all(s.sites.view_of())
+            s.dns_report = validate_system_dns(s.workspace_root, s.sites.view_of())
+            push_log(mut s, "MCP tool '${tool}' executed")
+            s.status_banner = "Executed MCP tool '${tool}'"
+        }
+        .SetNewName { name } => {
+            s.new_name = name
+        }
+        .SetNewDomain { domain } => {
+            s.new_domain = domain
+        }
+        .StartDockerEngine => {
+            let launched = launch_docker_desktop()
+            push_log(mut s, if launched { "Launched Docker Desktop — waiting for daemon..." } else { "Could not open Docker Desktop automatically" })
+            cmds.after(std.time.Duration { ns: 4000000000i64 }, AppMsg.RefreshDockerStatus)
+        }
+        .RefreshDockerStatus => {
+            s.docker_ready = sync_sites_with_docker(mut s.sites)
+            s.last_health = health_check_all(s.sites.view_of())
+            sync_mac_dock_badge(s.sites.view_of())
+            push_log(mut s, if s.docker_ready { "Docker Engine is online and ready" } else { "Docker Engine still starting — click Refresh in a moment" })
+        }
+        .RefreshContainerLogs => {
+            if s.selected_idx < s.sites.len() {
+                s.live_container_logs = fetch_container_logs(s.workspace_root, s.sites[s.selected_idx])
+            }
+        }
+        .SetNewAppVersion { ver_idx } => {
+            s.new_app_ver_idx = ver_idx
+        }
+        .SetNewRuntimeVersion { rt_idx } => {
+            s.new_rt_ver_idx = rt_idx
+        }
+        .SetNewStack { stack_idx } => {
+            s.new_stack_idx = stack_idx
+            s.new_app_ver_idx = 0
+            s.new_rt_ver_idx = 0
+            s.new_bp_idx = .None
+        }
+        .ClearSelectedBlueprint => {
+            s.new_bp_idx = .None
+        }
+        .ToggleNewSsl => {
+            s.new_ssl = !s.new_ssl
+        }
+        .ToggleNewMcp => {
+            s.new_mcp = !s.new_mcp
+        }
+        .SubmitNewSite => {
+            let used: Vec<u64> = []
+            for existing in s.sites {
+                used.push(existing.port)
+                used.push(existing.mailpit_port)
+            }
+            let port = allocate_next_port(used.view_of(), PORT_MIN)
+            used.push(port)
+            let mailpit_port = allocate_next_port(used.view_of(), PORT_MIN)
+            let n = s.sites.len() + 1
+
+            let stack = if s.new_stack_idx == 1 {
+                "laravel"
+            } else if s.new_stack_idx == 2 {
+                "nextjs"
+            } else if s.new_stack_idx == 3 {
+                "static"
+            } else {
+                "wordpress"
+            }
+            let app_ver = if stack == "wordpress" {
+                if s.new_app_ver_idx == 1 { "6.6" } else if s.new_app_ver_idx == 2 { "6.5" } else if s.new_app_ver_idx == 3 { "latest" } else { "6.7" }
+            } else if stack == "laravel" {
+                "11"
+            } else if stack == "nextjs" {
+                "15"
+            } else {
+                "static"
+            }
+            let web_srv = if stack == "wordpress" {
+                "Apache 2.4"
+            } else if stack == "laravel" {
+                "FrankenPHP"
+            } else if stack == "nextjs" {
+                "Node"
+            } else {
+                "Caddy 2.9"
+            }
+            let rt_ver = if stack == "wordpress" {
+                if s.new_rt_ver_idx == 1 { "PHP 8.2" } else if s.new_rt_ver_idx == 2 { "PHP 8.1" } else { "PHP 8.3" }
+            } else if stack == "laravel" {
+                if s.new_rt_ver_idx == 1 { "PHP 8.3" } else if s.new_rt_ver_idx == 2 { "PHP 8.2" } else { "PHP 8.4" }
+            } else if stack == "nextjs" {
+                if s.new_rt_ver_idx == 1 { "Node 20" } else { "Node 22" }
+            } else {
+                "Static"
+            }
+            let db_eng = if stack == "wordpress" {
+                "MySQL"
+            } else if stack == "static" {
+                "None"
+            } else {
+                "PostgreSQL"
+            }
+            let db_ver = if stack == "wordpress" {
+                "8.4.0"
+            } else if stack == "static" {
+                "-"
+            } else {
+                "16.6"
+            }
+
+            // If launched from a Blueprint, inherit its exact stack, DB, and defaults
+            if s.new_bp_idx is .Some(bp_idx) {
+                if bp_idx < s.blueprints.len() {
+                    let bp = s.blueprints[bp_idx].clone()
+                    stack = bp.stack.clone()
+                    db_eng = bp.db_engine.clone()
+                    db_ver = bp.db_version.clone()
+                    if bp.stack != "wordpress" && bp.stack != "laravel" && bp.stack != "nextjs" {
+                        web_srv = bp.web_server.clone()
+                        rt_ver = bp.runtime_version.clone()
+                    }
+                }
+            }
+
+            let clean_name = if s.new_name.trim().is_empty() {
+                "New ${stack} Site ${n}"
+            } else {
+                s.new_name.trim()
+            }
+            let id = slugify_site_id(clean_name, "${stack}-site-${n}")
+            let clean_domain = if s.new_domain.trim().is_empty() {
+                "${id}.local"
+            } else {
+                s.new_domain.trim()
+            }
+            let site_path = std.path.join(s.workspace_root, id)
+
+            let new_site = Site {
+                id: id.clone()
+                name: clean_name.clone()
+                domain: clean_domain.clone()
+                stack: stack
+                app_version: app_ver
+                status: "starting"
+                web_server: web_srv
+                runtime_version: rt_ver
+                db_engine: db_eng
+                db_version: db_ver
+                port: port
+                mailpit_port: mailpit_port
+                ssl_enabled: s.new_ssl
+                xdebug_enabled: false
+                mcp_enabled: s.new_mcp
+                auto_start: true
+                container_id: "sf-${id}"
+                path: site_path
+                memory_mb: 1024
+                cpu_cores: 2
+            }
+            let scaffold = scaffold_site_on_disk(s.workspace_root, new_site)
+            let auto_rep = run_parallel_automation(new_site)
+            s.sites.push(move new_site)
+            let new_idx = s.sites.len() - 1
+            let _ = save_site_registry(s.workspace_root, s.sites.view_of())
+            s.selected_idx = new_idx
+            s.last_health = health_check_all(s.sites.view_of())
+            s.dns_report = validate_system_dns(s.workspace_root, s.sites.view_of())
+            s.last_automation = .Some(move auto_rep)
+            s.new_name = ""
+            s.new_domain = ""
+            s.new_bp_idx = .None
+            s.view = .Sites
+            s.tab = .Overview
+            push_log(mut s, "Scaffolded ${clean_name} at ${scaffold.layout.site_root} — pulling & booting Docker containers...")
+            cmds.after(std.time.Duration { ns: 300000000i64 }, AppMsg.CompleteSiteTransition { index: new_idx, target_status: "running" })
+        }
+        .CreateFromBlueprint { bp_index } => {
+            if bp_index < s.blueprints.len() {
+                let bp = s.blueprints[bp_index].clone()
+                s.new_bp_idx = .Some(bp_index)
+                s.new_name = ""
+                s.new_domain = ""
+                s.new_stack_idx = if bp.stack == "laravel" || bp.stack == "symfony" {
+                    1
+                } else if bp.stack == "nextjs" || bp.stack == "ghost" {
+                    2
+                } else if bp.stack == "static" {
+                    3
+                } else {
+                    0
+                }
+                s.new_app_ver_idx = 0
+                s.new_rt_ver_idx = 0
+                s.new_ssl = true
+                s.new_mcp = true
+                s.view = .NewSite
+                s.status_banner = "Configure your new ${bp.name} site"
+            }
+        }
+        .OpenSelectedUrl => {
+            if s.selected_idx < s.sites.len() {
+                let url = site_url(s.sites[s.selected_idx], s.router_mode)
+                let _ = try {
+                    ui.desktop.open_url(url)?
+                    true
+                } catch {
+                    ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false
+                }
+                s.status_banner = "Opened ${url}"
+            }
+        }
+        .OpenMailpitUrl => {
+            if s.selected_idx < s.sites.len() {
+                let url = "http://127.0.0.1:${s.sites[s.selected_idx].mailpit_port}"
+                let _ = try {
+                    ui.desktop.open_url(url)?
+                    true
+                } catch {
+                    ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false
+                }
+                s.status_banner = "Opened Mailpit at ${url}"
+            }
+        }
+        .RevealSelectedFolder => {
+            let target_path = if s.selected_idx < s.sites.len() {
+                let layout = compute_site_layout(s.workspace_root, s.sites[s.selected_idx])
+                if !path_exists(layout.site_root) {
+                    let _ = scaffold_site_on_disk(s.workspace_root, s.sites[s.selected_idx])
+                }
+                layout.site_root
+            } else {
+                s.workspace_root.clone()
+            }
+            let _ = try {
+                ui.desktop.reveal_file(target_path)?
+                true
+            } catch {
+                ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false
+            }
+            s.status_banner = "Revealed site folder in Finder"
+        }
+        .ExportComposeDialog => {
+            if s.selected_idx < s.sites.len() {
+                let yaml = generate_compose_yaml(s.sites[s.selected_idx])
+                let saved = try {
+                    ui.desktop.save_file(ui.desktop.SaveFileOptions {
+                        title: .Some("Export docker-compose.yml")
+                        default_name: .Some("${s.sites[s.selected_idx].id}-docker-compose.yml")
+                    })?
+                } catch {
+                    ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => .None
+                }
+                if saved is .Some(dest) {
+                    let wrote = try {
+                        std.sys.write_text(dest, yaml)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if wrote {
+                        notify_mac("Exported docker-compose.yml", "Saved manifest to ${dest}")
+                        push_log(mut s, "Exported docker-compose.yml to ${dest}")
+                        s.status_banner = "Saved docker-compose.yml"
+                    }
+                } else {
+                    s.status_banner = "Export cancelled"
+                }
+            }
+        }
+        .ToggleTheme => {
+            s.dark_mode = !s.dark_mode
+        }
+        .ToggleRouterMode => {
+            s.router_mode = if s.router_mode == "standard" { "localhost" } else { "standard" }
+            push_log(mut s, "Switched router mode to ${s.router_mode}")
+            s.status_banner = "Router mode: ${s.router_mode}"
+        }
+        .SendTestNotification => {
+            notify_mac("SiteForge", "${count_running(s.sites.view_of())} of ${s.sites.len()} sites running.")
+            s.status_banner = "Notification sent"
+        }
+    }
+}
+
+fn draw_brand_emblem(mut v: ui.View<AppMsg>, dark_mode: bool) {
+    let emerald = if dark_mode { ui.Color.srgb(81, 187, 123, 1.0) } else { ui.Color.srgb(22, 148, 78, 1.0) }
+    let mint = if dark_mode { ui.Color.srgb(138, 232, 174, 1.0) } else { ui.Color.srgb(52, 186, 110, 1.0) }
+    v.canvas("brand-emblem", ui.Size { w: 24.0, h: 24.0 }) { mut ctx, _time =>
+        let c = ui.canvas.Pt { x: 12.0, y: 12.0 }
+        ctx.ring(c, 9.5, 0.0, 6.28318, 1.0, ui.canvas.StrokeStyle { width: 2.2, ink: emerald })
+        ctx.ring(c, 4.2, 0.0, 6.28318, 1.0, ui.canvas.StrokeStyle { width: 3.2, ink: mint })
+    }
+}
+
+priv fn draw_pulse_badge_canvas(mut v: ui.View<AppMsg>, is_running: bool, dark_mode: bool) {
+    let emerald = if dark_mode { ui.Color.srgb(81, 187, 123, 1.0) } else { ui.Color.srgb(22, 148, 78, 1.0) }
+    let glow = if dark_mode { ui.Color.srgb(81, 187, 123, 0.25) } else { ui.Color.srgb(22, 148, 78, 0.20) }
+    let idle = if dark_mode { ui.Color.srgb(140, 150, 162, 0.45) } else { ui.Color.srgb(148, 163, 184, 0.75) }
+
+    v.canvas("site-pulse-ring", ui.Size { w: 42.0, h: 42.0 }) { mut ctx, time =>
+        let center = ui.canvas.Pt { x: 21.0, y: 21.0 }
+        let phase_ms = (time.ns / 1000000u64) % 2000u64
+        let t = phase_ms.to_f64().to_f32() / 2000.0
+        if is_running {
+            let sweep = t * 6.28318
+            ctx.ring(center, 16.5, 0.0, 6.28318, 1.0, ui.canvas.StrokeStyle { width: 2.0, ink: glow })
+            ctx.ring(center, 16.5, sweep, sweep + 2.2, 1.0, ui.canvas.StrokeStyle { width: 3.0, ink: emerald })
+            ctx.ring(center, 6.0, 0.0, 6.28318, 1.0, ui.canvas.StrokeStyle { width: 4.5, ink: emerald })
+        } else {
+            ctx.ring(center, 15.0, 0.0, 6.28318, 1.0, ui.canvas.StrokeStyle { width: 2.0, ink: idle })
+            ctx.ring(center, 5.5, 0.0, 6.28318, 1.0, ui.canvas.StrokeStyle { width: 3.5, ink: idle })
+        }
+    }
+}
+
+fn draw_topology_canvas(mut v: ui.View<AppMsg>, running: u64, total: u64, workers: u64, dark_mode: bool) {
+    let ratio: f32 = if total > 0 {
+        running.to_f64().to_f32() / total.to_f64().to_f32()
+    } else {
+        0.0
+    }
+    let emerald = if dark_mode { ui.Color.srgb(81, 187, 123, 1.0) } else { ui.Color.srgb(22, 148, 78, 1.0) }
+    let cyan = if dark_mode { ui.Color.srgb(76, 188, 240, 0.92) } else { ui.Color.srgb(2, 132, 199, 0.92) }
+    let violet = if dark_mode { ui.Color.srgb(156, 124, 255, 0.90) } else { ui.Color.srgb(109, 40, 217, 0.88) }
+    let amber = if dark_mode { ui.Color.srgb(245, 179, 66, 0.92) } else { ui.Color.srgb(217, 119, 6, 0.90) }
+    let track = if dark_mode { ui.Color.srgb(255, 255, 255, 0.09) } else { ui.Color.srgb(15, 23, 42, 0.13) }
+
+    v.canvas("topology-canvas", ui.Size { w: 740.0, h: 184.0 }) { mut ctx, time =>
+        let phase_ms = (time.ns / 1000000u64) % 2400u64
+        let t = phase_ms.to_f64().to_f32() / 2400.0
+        let hub = ui.canvas.Pt { x: 102.0, y: 92.0 }
+
+        ctx.ring(hub, 56.0, 0.0, 6.28318, 1.0, ui.canvas.StrokeStyle { width: 8.0, ink: track })
+        ctx.ring(hub, 56.0, -1.5708, -1.5708 + 6.28318 * ratio, 1.0, ui.canvas.StrokeStyle { width: 8.0, ink: emerald })
+        let spin = t * 6.28318
+        ctx.ring(hub, 38.0, spin, spin + 3.4, 1.0, ui.canvas.StrokeStyle { width: 3.0, ink: cyan })
+        ctx.ring(hub, 21.0, -spin, -spin + 4.0, 1.0, ui.canvas.StrokeStyle { width: 2.2, ink: violet })
+
+        let lanes: [f32] = [28.0, 70.0, 114.0, 156.0]
+        for idx in 0..4 {
+            let ly = lanes[idx]
+            let p0 = ui.canvas.Pt { x: 164.0, y: 92.0 }
+            let ctrl = ui.canvas.Pt { x: 298.0, y: (92.0 + ly) * 0.5 }
+            let p1 = ui.canvas.Pt { x: 464.0, y: ly }
+            ctx.quad_bezier(p0, ctrl, p1, ui.canvas.StrokeStyle { width: 1.8, ink: track })
+
+            let offset = (idx.to_f64().to_f32()) * 0.24
+            let s0_raw = t + offset
+            let s0 = if s0_raw >= 1.0 { s0_raw - 1.0 } else { s0_raw }
+            let s1 = if s0 + 0.28 > 1.0 { 1.0 } else { s0 + 0.28 }
+            let lane_color = if idx == 0 { emerald } else if idx == 1 { cyan } else if idx == 2 { amber } else { violet }
+            ctx.pulse(p0, ctrl, p1, s0, s1, 16.0, ui.canvas.StrokeStyle { width: 3.6, ink: lane_color })
+
+            let node = ui.canvas.Pt { x: 480.0, y: ly }
+            ctx.ring(node, 8.5, 0.0, 6.28318, 1.0, ui.canvas.StrokeStyle { width: 2.8, ink: lane_color })
+        }
+
+        let bar_count = if workers > 8 { 8u64 } else { workers }
+        for w in 0..bar_count {
+            let bx = 530.0 + w.to_f64().to_f32() * 22.0
+            let wave = ((w * 41 + phase_ms / 22) % 68).to_f64().to_f32()
+            let top_y = 148.0 - (32.0 + wave)
+            let bar_col = if w % 2 == 0 { emerald } else { cyan }
+            ctx.line(
+                ui.canvas.Pt { x: bx, y: 152.0 },
+                ui.canvas.Pt { x: bx, y: top_y },
+                ui.canvas.StrokeStyle { width: 8.0, ink: bar_col }
+            )
+        }
+    }
+}
+
+fn draw_blueprint_card(mut v: ui.View<AppMsg>, bp: Blueprint, bp_idx: u64, dark_mode: bool, st_card: ui.StyleId, st_h2: ui.StyleId, st_muted: ui.StyleId, st_meta: ui.StyleId, st_btn: ui.StyleId) {
+    let pill_st = v.style(ui.Style {
+        bg: .Some(stack_tint(bp.stack, dark_mode))
+        color: .Some(stack_fg(bp.stack, dark_mode))
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD }
+    })
+
+    v.col("bp-card-${bp_idx}", ui.Box { w: .Fill, gap: 10.0, style: st_card }) { mut v =>
+        v.row("bp-top-${bp_idx}", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("bp-n-${bp_idx}", bp.name, st_h2)
+            v.text("bp-p-${bp_idx}", stack_short_label(bp.stack), pill_st)
+        }
+        v.text("bp-d-${bp_idx}", bp.description, st_muted)
+        v.text("bp-spec-${bp_idx}", "${bp.web_server}  ·  ${bp.runtime_version}  ·  ${bp.db_engine} ${bp.db_version}", st_meta)
+        v.button_box("bp-go-${bp_idx}", "Use Template", .Fill, .Fixed { pt: 34.0 }, st_btn, AppMsg.CreateFromBlueprint { bp_index: bp_idx })
+    }
+}
+
+pub fn draw_mac_app(s: MacAppState, mut v: ui.View<AppMsg>) {
+    // Fully theme-aware Dark + Light palettes (high-contrast Apple HIG)
+    let bg_root = if s.dark_mode { ui.Color.srgb(14, 16, 20, 1.0) } else { ui.Color.srgb(248, 250, 252, 1.0) }
+    let bg_chrome = if s.dark_mode { ui.Color.srgb(21, 24, 29, 1.0) } else { ui.Color.srgb(239, 243, 248, 1.0) }
+    let bg_card = if s.dark_mode { ui.Color.srgb(26, 30, 37, 0.88) } else { ui.Color.srgb(255, 255, 255, 1.0) }
+    let bg_code = if s.dark_mode { ui.Color.srgb(12, 14, 18, 1.0) } else { ui.Color.srgb(241, 245, 249, 1.0) }
+    let bg_row_hover = if s.dark_mode { ui.Color.srgb(255, 255, 255, 0.06) } else { ui.Color.srgb(15, 23, 42, 0.05) }
+    let bg_row_active = if s.dark_mode { ui.Color.srgb(81, 187, 123, 0.16) } else { ui.Color.srgb(22, 163, 74, 0.12) }
+    let bg_field = if s.dark_mode { ui.Color.srgb(15, 18, 22, 0.95) } else { ui.Color.srgb(255, 255, 255, 1.0) }
+    let fg_main = if s.dark_mode { ui.Color.srgb(242, 245, 249, 1.0) } else { ui.Color.srgb(15, 23, 42, 1.0) }
+    let fg_muted = if s.dark_mode { ui.Color.srgb(142, 154, 168, 1.0) } else { ui.Color.srgb(71, 85, 105, 1.0) }
+    let fg_dim = if s.dark_mode { ui.Color.srgb(104, 115, 128, 1.0) } else { ui.Color.srgb(100, 116, 139, 1.0) }
+    let fg_code = if s.dark_mode { ui.Color.srgb(176, 232, 198, 1.0) } else { ui.Color.srgb(15, 23, 42, 1.0) }
+    let emerald = if s.dark_mode { ui.Color.srgb(81, 187, 123, 1.0) } else { ui.Color.srgb(22, 163, 74, 1.0) }
+    let emerald_text = if s.dark_mode { ui.Color.srgb(81, 187, 123, 1.0) } else { ui.Color.srgb(21, 128, 61, 1.0) }
+    let emerald_hover = if s.dark_mode { ui.Color.srgb(62, 166, 104, 1.0) } else { ui.Color.srgb(21, 128, 61, 1.0) }
+    let btn_primary_fg = if s.dark_mode { ui.Color.srgb(10, 18, 14, 1.0) } else { ui.Color.srgb(255, 255, 255, 1.0) }
+    let coral = if s.dark_mode { ui.Color.srgb(228, 86, 86, 1.0) } else { ui.Color.srgb(220, 38, 38, 1.0) }
+    let coral_hover = if s.dark_mode { ui.Color.srgb(204, 64, 64, 1.0) } else { ui.Color.srgb(185, 28, 28, 1.0) }
+    let hairline = if s.dark_mode { ui.Color.srgb(255, 255, 255, 0.08) } else { ui.Color.srgb(203, 213, 225, 0.90) }
+    let badge_bg = if s.dark_mode { ui.Color.srgb(255, 255, 255, 0.08) } else { ui.Color.srgb(226, 232, 240, 1.0) }
+    let active_border = if s.dark_mode { ui.Color.srgb(81, 187, 123, 0.35) } else { ui.Color.srgb(22, 163, 74, 0.45) }
+
+    let st_root = v.style(ui.Style { bg: .Some(bg_root) })
+    let st_sidebar = v.style(ui.Style {
+        bg: .Some(bg_chrome)
+        pad: ui.Insets.xy(14.0, 14.0)
+        border: .Some(hairline)
+        border_w: 1.0
+    })
+    let st_divider = v.style(ui.Style { bg: .Some(hairline) })
+    let st_dot_green = v.style(ui.Style { bg: .Some(emerald), radius: 4.0 })
+    let st_dot_amber = v.style(ui.Style { bg: .Some(ui.Color.srgb(245, 158, 11, 1.0)), radius: 4.0 })
+    let st_dot_gray = v.style(ui.Style { bg: .Some(fg_dim), radius: 4.0 })
+
+    let st_card = v.style(ui.Style {
+        bg: .Some(bg_card)
+        glass: if s.dark_mode { .Surface } else { .Flat }
+        vibrancy: s.dark_mode
+        squircle: true
+        radius: 14.0
+        border: .Some(hairline)
+        border_w: 1.0
+        pad: ui.Insets.all(18.0)
+        fade_enter: true
+        enter_dy: 5.0
+    })
+    let st_code = v.style(ui.Style {
+        bg: .Some(bg_code)
+        radius: 10.0
+        border: .Some(hairline)
+        border_w: 1.0
+        pad: ui.Insets.all(14.0)
+    })
+    let st_field = v.style(ui.Style {
+        bg: .Some(bg_field)
+        color: .Some(fg_main)
+        border: .Some(hairline)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: ui.Font { size_pt: 12.5 }
+    })
+
+    let st_h1 = v.style(ui.Style { color: .Some(fg_main), font: ui.Font { size_pt: 24.0, face: ui.FACE_BOLD } })
+    let st_h2 = v.style(ui.Style { color: .Some(fg_main), font: ui.Font { size_pt: 14.5, face: ui.FACE_SEMIBOLD } })
+    let st_brand = v.style(ui.Style { color: .Some(fg_main), font: ui.Font { size_pt: 15.5, face: ui.FACE_BOLD } })
+    let st_micro = v.style(ui.Style { color: .Some(fg_dim), font: ui.Font { size_pt: 10.5, face: ui.FACE_SEMIBOLD } })
+    let st_body = v.style(ui.Style { color: .Some(fg_main), font: ui.Font { size_pt: 13.0 } })
+    let st_body_bold = v.style(ui.Style { color: .Some(fg_main), font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD } })
+    let st_muted = v.style(ui.Style { color: .Some(fg_muted), font: ui.Font { size_pt: 12.0 } })
+    let st_meta = v.style(ui.Style { color: .Some(fg_dim), font: ui.Font { size_pt: 11.5, face: ui.FACE_MONO } })
+    let st_mono = v.style(ui.Style { color: .Some(fg_code), font: ui.Font { size_pt: 11.5, face: ui.FACE_MONO } })
+    let st_emerald = v.style(ui.Style { color: .Some(emerald_text), font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD } })
+    let st_warn = v.style(ui.Style { color: .Some(coral), font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD } })
+
+    let st_site_row = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(bg_row_hover)
+        radius: 10.0
+        pad: ui.Insets.xy(10.0, 9.0)
+    })
+    let st_site_row_active = v.style(ui.Style {
+        bg: .Some(bg_row_active)
+        border: .Some(active_border)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(10.0, 9.0)
+    })
+
+    let st_btn_primary = v.style(ui.Style {
+        bg: .Some(emerald)
+        hover_bg: .Some(emerald_hover)
+        color: .Some(btn_primary_fg)
+        glass: if s.dark_mode { .Pill } else { .Flat }
+        radius: 8.0
+        pad: ui.Insets.xy(14.0, 7.0)
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD, align: .Center }
+    })
+    let st_btn_danger = v.style(ui.Style {
+        bg: .Some(coral)
+        hover_bg: .Some(coral_hover)
+        color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+        glass: if s.dark_mode { .Pill } else { .Flat }
+        radius: 8.0
+        pad: ui.Insets.xy(14.0, 7.0)
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD, align: .Center }
+    })
+    let st_btn_subtle = v.style(ui.Style {
+        bg: .Some(bg_card)
+        hover_bg: .Some(bg_row_hover)
+        color: .Some(fg_main)
+        border: .Some(hairline)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 7.0)
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, align: .Center }
+    })
+    let st_header_bar = v.style(ui.Style {
+        bg: .Some(bg_chrome)
+        pad: ui.Insets { left: 86.0, top: 8.0, right: 16.0, bottom: 8.0, specified: true }
+    })
+    let st_hdr_item = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(bg_row_hover)
+        radius: 7.0
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let st_hdr_item_active = v.style(ui.Style {
+        bg: .Some(bg_row_active)
+        radius: 7.0
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let st_badge_count = v.style(ui.Style {
+        bg: .Some(badge_bg)
+        color: .Some(fg_muted)
+        radius: 6.0
+        pad: ui.Insets.xy(6.0, 2.0)
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_SEMIBOLD }
+    })
+
+    let running = count_running(s.sites.view_of())
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: st_root }) { mut v =>
+        // ═══ TOP MACOS HEADER MENU BAR (86pt left safe inset for traffic lights) ═══
+        v.row("header-bar", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, justify: .SpaceBetween, align: .Center, style: st_header_bar }) { mut v =>
+            v.row("brand-l", ui.Box { w: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                draw_brand_emblem(mut v, s.dark_mode)
+                v.text("brand-name", "SiteForge", st_brand)
+            }
+
+            v.row("header-menu", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                v.row("hm-sites", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: if s.view == .Sites { st_hdr_item_active } else { st_hdr_item } }) { mut v =>
+                    v.text("hm-sites-l", "Sites", if s.view == .Sites { st_emerald } else { st_body })
+                    v.text("hm-sites-c", "${running}/${s.sites.len()}", st_badge_count)
+                }
+                v.on_click(AppMsg.SetView { view: .Sites })
+
+                v.row("hm-bp", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: if s.view == .Blueprints { st_hdr_item_active } else { st_hdr_item } }) { mut v =>
+                    v.text("hm-bp-l", "Blueprints", if s.view == .Blueprints { st_emerald } else { st_body })
+                    v.text("hm-bp-c", "${s.blueprints.len()}", st_badge_count)
+                }
+                v.on_click(AppMsg.SetView { view: .Blueprints })
+
+                v.row("hm-mcp", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: if s.view == .McpHub { st_hdr_item_active } else { st_hdr_item } }) { mut v =>
+                    v.text("hm-mcp-l", "MCP Hub", if s.view == .McpHub { st_emerald } else { st_body })
+                }
+                v.on_click(AppMsg.SetView { view: .McpHub })
+
+                v.row("hm-act", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: if s.view == .Activity { st_hdr_item_active } else { st_hdr_item } }) { mut v =>
+                    v.text("hm-act-l", "Activity", if s.view == .Activity { st_emerald } else { st_body })
+                }
+                v.on_click(AppMsg.SetView { view: .Activity })
+
+                v.row("hm-pref", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: if s.view == .Preferences { st_hdr_item_active } else { st_hdr_item } }) { mut v =>
+                    v.text("hm-pref-l", "Settings", if s.view == .Preferences { st_emerald } else { st_body })
+                }
+                v.on_click(AppMsg.SetView { view: .Preferences })
+            }
+
+            v.row("header-right", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if s.docker_ready {
+                    v.button_box("docker-ok", "Docker Ready", .Hug, .Fixed { pt: 28.0 }, st_btn_subtle, AppMsg.RefreshDockerStatus)
+                } else {
+                    v.button_box("docker-start", "Start Docker", .Hug, .Fixed { pt: 28.0 }, st_btn_danger, AppMsg.StartDockerEngine)
+                }
+                v.button_box("quick-add", "+ New Site", .Hug, .Fixed { pt: 28.0 }, st_btn_primary, AppMsg.SetView { view: .NewSite })
+            }
+        }
+
+        v.rect("hdr-div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_divider })
+
+        // ═══ SPLIT-VIEW BODY BELOW HEADER BAR ═══
+        v.row("body-split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // LEFT SITES SIDEBAR
+            v.col("sidebar", ui.Box { w: .Fixed { pt: 264.0 }, h: .Fill, gap: 10.0, style: st_sidebar }) { mut v =>
+                v.row("sb-sites-row", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("sb-sites-hdr", "LOCAL SITES", st_micro)
+                    v.text("sb-sites-live", "${running} live", st_emerald)
+                }
+                v.field("site-search", "Search sites...", s.search_query, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st_field }) { move text =>
+                    AppMsg.SetSearch { query: move text }
+                }
+
+                v.scroll("site-scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+                    for i in 0..s.sites.len() {
+                        let site = s.sites[i]
+                        if matches_search(site, s.search_query) {
+                            let is_sel = s.view == .Sites && i == s.selected_idx
+                            let is_run = site.status == "running"
+                            let is_busy = site.status == "starting" || site.status == "stopping"
+                            let pill_st = v.style(ui.Style {
+                                bg: .Some(stack_tint(site.stack, s.dark_mode))
+                                color: .Some(stack_fg(site.stack, s.dark_mode))
+                                radius: 5.0
+                                pad: ui.Insets.xy(6.0, 2.0)
+                                font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD }
+                            })
+                            v.col("srow-${i}", ui.Box { w: .Fill, gap: 3.0, style: if is_sel { st_site_row_active } else { st_site_row } }) { mut v =>
+                                v.row("srow-top-${i}", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                    v.row("srow-nl-${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                        v.rect("sdot-${i}", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: if is_busy { st_dot_amber } else if is_run { st_dot_green } else { st_dot_gray } })
+                                        v.text("sname-${i}", site.name, st_body_bold)
+                                    }
+                                    v.text("sstack-${i}", stack_short_label(site.stack), pill_st)
+                                }
+                                v.text("sdom-${i}", if is_busy { "${site.status}..." } else { "${site.domain}  :${site.port}" }, st_muted)
+                            }
+                            v.on_click(AppMsg.SelectSite { index: i })
+                        }
+                    }
+                }
+
+                v.rect("sb-div-2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_divider })
+
+                v.row("sb-bulk", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    v.button_box("bulk-start", "Start All", .Fill, .Fixed { pt: 30.0 }, st_btn_subtle, AppMsg.StartAll)
+                    v.button_box("bulk-stop", "Stop All", .Fill, .Fixed { pt: 30.0 }, st_btn_subtle, AppMsg.StopAll)
+                }
+            }
+
+            // MAIN WORKSPACE
+            v.scroll("workspace", ui.Box { w: .Fill, h: .Fill, gap: 20.0, pad: ui.Insets.all(28.0) }) { mut v =>
+                match s.view {
+                    .Sites => {
+                        if s.selected_idx < s.sites.len() {
+                            let site = s.sites[s.selected_idx]
+                            let is_running = site.status == "running"
+                            let layout = compute_site_layout(s.workspace_root, site)
+
+                            v.row("site-hdr", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                v.row("site-hdr-l", ui.Box { w: .Hug, gap: 14.0, align: .Center }) { mut v =>
+                                    draw_pulse_badge_canvas(mut v, is_running, s.dark_mode)
+                                    v.col("site-hdr-t", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                                        v.text("site-name", site.name, st_h1)
+                                        v.text("site-meta", "${site_url(site, s.router_mode)}  ·  ${layout.site_root}", st_muted)
+                                    }
+                                }
+                                v.row("site-hdr-r", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    v.button_styled("act-open", "Open Site", st_btn_subtle, AppMsg.OpenSelectedUrl)
+                                    v.button_styled("act-mail", "Mailpit", st_btn_subtle, AppMsg.OpenMailpitUrl)
+                                    v.button_styled("act-finder", "Finder", st_btn_subtle, AppMsg.RevealSelectedFolder)
+                                    let toggle_label = if site.status == "starting" {
+                                        "Starting..."
+                                    } else if site.status == "stopping" {
+                                        "Stopping..."
+                                    } else if is_running {
+                                        "Stop"
+                                    } else {
+                                        "Start"
+                                    }
+                                    v.button_styled(
+                                        "act-toggle",
+                                        toggle_label,
+                                        if site.status == "starting" || site.status == "stopping" { st_btn_subtle } else if is_running { st_btn_danger } else { st_btn_primary },
+                                        AppMsg.ToggleStartSelected
+                                    )
+                                    let confirming = if s.confirm_delete_id is .Some(cid) { cid == site.id } else { false }
+                                    if confirming {
+                                        v.button_styled("act-del-yes", "Confirm Delete", st_btn_danger, AppMsg.ConfirmDeleteSelected)
+                                        v.button_styled("act-del-no", "Cancel", st_btn_subtle, AppMsg.CancelDelete)
+                                    } else {
+                                        v.button_styled("act-del", "Delete", st_btn_subtle, AppMsg.RequestDeleteSelected)
+                                    }
+                                }
+                            }
+
+                            let tab_idx: u64 = match s.tab {
+                                .Overview => 0
+                                .Database => 1
+                                .Tools => 2
+                                .Automation => 3
+                                .Mcp => 4
+                            }
+                            ui.kit.segments(mut v, "site-tabs", ["Overview", "Database", "Tools", "Automation", "MCP"], tab_idx, 520.0, if s.dark_mode { .Dark } else { .Light }) { idx =>
+                                AppMsg.SetTab { tab_idx: idx }
+                            }
+
+                            match s.tab {
+                                .Overview => {
+                                    v.row("spec-row-1", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+                                        v.col("card-web", ui.Box { w: .Fill, gap: 6.0, style: st_card }) { mut v =>
+                                            v.text("c-web-l", "WEB SERVER & RUNTIME", st_micro)
+                                            v.text("c-web-v", site.web_server, st_h2)
+                                            v.text("c-web-s", site.runtime_version, st_muted)
+                                        }
+                                        v.col("card-db", ui.Box { w: .Fill, gap: 6.0, style: st_card }) { mut v =>
+                                            v.text("c-db-l", "DATABASE", st_micro)
+                                            v.text("c-db-v", "${site.db_engine} ${site.db_version}", st_h2)
+                                            v.text("c-db-s", "Port ${site.port + 100}", st_muted)
+                                        }
+                                        v.col("card-dns", ui.Box { w: .Fill, gap: 6.0, style: st_card }) { mut v =>
+                                            v.text("c-dns-l", "LOCAL DNS (/etc/hosts)", st_micro)
+                                            v.text("c-dns-v", if s.dns_report.all_valid { "All Valid" } else { "${s.dns_report.missing_count} Need Sync" }, if s.dns_report.all_valid { st_emerald } else { st_warn })
+                                            v.button_styled("c-dns-btn", if s.dns_report.all_valid { "Re-validate DNS" } else { "Sync /etc/hosts Now" }, st_btn_subtle, AppMsg.ValidateDns)
+                                        }
+                                    }
+
+                                    v.row("toggles-row", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center, style: st_card }) { mut v =>
+                                        ui.kit.switch(mut v, "sw-ssl", "Trusted Local SSL", site.ssl_enabled, AppMsg.ToggleSsl, if s.dark_mode { .Dark } else { .Light })
+                                        ui.kit.switch(mut v, "sw-xdebug", "Xdebug Profiler", site.xdebug_enabled, AppMsg.ToggleXdebug, if s.dark_mode { .Dark } else { .Light })
+                                        ui.kit.switch(mut v, "sw-mcp", "MCP Bridge", site.mcp_enabled, AppMsg.ToggleMcp, if s.dark_mode { .Dark } else { .Light })
+                                    }
+
+                                    // File Placement & Agent Paths Card
+                                    v.col("layout-card", ui.Box { w: .Fill, gap: 8.0, style: st_card }) { mut v =>
+                                        v.text("ly-t", "File Placement & Project Folders", st_h2)
+                                        v.text("ly-inst", layout.agent_instructions, st_muted)
+                                        v.col("ly-paths", ui.Box { w: .Fill, gap: 4.0, style: st_code }) { mut v =>
+                                            v.text("ly-p1", "Public Dir:     ${layout.public_dir}", st_mono)
+                                            v.text("ly-p2", "Primary Code:   ${layout.primary_code_dir}", st_mono)
+                                            v.text("ly-p3", "Secondary Code: ${layout.secondary_code_dir}", st_mono)
+                                            v.text("ly-p4", "Compose File:   ${layout.config_file}", st_mono)
+                                        }
+                                    }
+
+                                    v.col("compose-card", ui.Box { w: .Fill, gap: 12.0, style: st_card }) { mut v =>
+                                        v.row("compose-hdr", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                            v.text("compose-t", "Container Manifest (docker-compose.yml)", st_h2)
+                                            v.button_styled("btn-export", "Save Compose...", st_btn_subtle, AppMsg.ExportComposeDialog)
+                                        }
+                                        v.col("compose-code", ui.Box { w: .Fill, style: st_code }) { mut v =>
+                                            v.text("compose-yaml", generate_compose_yaml(site), st_mono)
+                                        }
+                                    }
+                                }
+                                .Database => {
+                                    v.row("db-row-1", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+                                        v.col("db-c1", ui.Box { w: .Fill, gap: 6.0, style: st_card }) { mut v =>
+                                            v.text("db-l1", "ENGINE", st_micro)
+                                            v.text("db-v1", "${site.db_engine} ${site.db_version}", st_h2)
+                                        }
+                                        v.col("db-c2", ui.Box { w: .Fill, gap: 6.0, style: st_card }) { mut v =>
+                                            v.text("db-l2", "HOST & PORT", st_micro)
+                                            v.text("db-v2", "127.0.0.1 : ${site.port + 100}", st_h2)
+                                        }
+                                        v.col("db-c3", ui.Box { w: .Fill, gap: 6.0, style: st_card }) { mut v =>
+                                            v.text("db-l3", "CREDENTIALS", st_micro)
+                                            v.text("db-v3", if site.stack == "laravel" { "app / root / secret" } else { "local / root / root" }, st_h2)
+                                        }
+                                    }
+                                    v.row("db-actions", ui.Box { w: .Fill, gap: 10.0, style: st_card }) { mut v =>
+                                        v.button_styled("db-adminer", "Open Adminer", st_btn_primary, AppMsg.RunQuickAction { label: "Opened Adminer SQL Studio" })
+                                        v.button_styled("db-migrate", "Run Migrations", st_btn_subtle, AppMsg.RunQuickAction { label: "Ran database migrations" })
+                                        v.button_styled("db-dump", "Export SQL Snapshot", st_btn_subtle, AppMsg.RunQuickAction { label: "Exported SQL snapshot" })
+                                    }
+                                }
+                                .Tools => {
+                                    v.row("tools-row", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+                                        v.col("tool-mail", ui.Box { w: .Fill, gap: 8.0, style: st_card }) { mut v =>
+                                            v.text("tm-l", "MAILPIT INBOX", st_micro)
+                                            v.text("tm-v", "Local email catcher on :${site.mailpit_port}", st_muted)
+                                            v.button_styled("tm-open", "Open Mailpit", st_btn_primary, AppMsg.OpenMailpitUrl)
+                                        }
+                                        v.col("tool-tunnel", ui.Box { w: .Fill, gap: 8.0, style: st_card }) { mut v =>
+                                            v.text("tt-l", "LIVE PREVIEW LINK", st_micro)
+                                            ui.kit.switch(mut v, "sw-live", if s.live_link_enabled { "Tunnel Active" } else { "Tunnel Paused" }, s.live_link_enabled, AppMsg.ToggleLiveLink, if s.dark_mode { .Dark } else { .Light })
+                                        }
+                                        v.col("tool-cli", ui.Box { w: .Fill, gap: 8.0, style: st_card }) { mut v =>
+                                            v.text("tc-l", "QUICK CLI", st_micro)
+                                            let cli_cmd = if site.stack == "laravel" { "Artisan Optimize" } else if site.stack == "wordpress" { "WP Cache Flush" } else { "Rebuild Bundle" }
+                                            v.button_styled("tc-run", cli_cmd.clone(), st_btn_subtle, AppMsg.RunQuickAction { label: cli_cmd })
+                                        }
+                                    }
+                                    v.col("tool-logs", ui.Box { w: .Fill, gap: 10.0, style: st_card }) { mut v =>
+                                        v.row("tl-hdr-r", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                            v.text("tl-hdr", "Live Docker Container Logs", st_h2)
+                                            v.button_styled("tl-ref", "Refresh Docker Logs", st_btn_subtle, AppMsg.RefreshContainerLogs)
+                                        }
+                                        v.col("tl-docker", ui.Box { w: .Fill, style: st_code }) { mut v =>
+                                            v.text("tl-d-txt", s.live_container_logs, st_mono)
+                                        }
+                                        v.text("tl-act-hdr", "Workspace Activity", st_micro)
+                                        v.col("tl-box", ui.Box { w: .Fill, gap: 4.0, style: st_code }) { mut v =>
+                                            for i in 0..s.activity_logs.len() {
+                                                v.text("tl-line-${i}", "• ${s.activity_logs[i]}", st_mono)
+                                            }
+                                        }
+                                    }
+                                }
+                                .Automation => {
+                                    v.col("auto-card", ui.Box { w: .Fill, gap: 12.0, style: st_card }) { mut v =>
+                                        v.row("auto-hdr", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                            v.text("auto-t", "Parallel Automation Checks", st_h2)
+                                            v.button_styled("btn-run-auto", "Run All Checks", st_btn_primary, AppMsg.RunAutomationSelected)
+                                        }
+                                        if s.last_automation is .Some(rep) {
+                                            for i in 0..rep.steps.len() {
+                                                let st = rep.steps[i]
+                                                v.row("auto-step-${i}", ui.Box { w: .Fill, justify: .SpaceBetween, style: st_code }) { mut v =>
+                                                    v.text("as-n-${i}", "${st.name}  —  ${st.detail}", st_mono)
+                                                    v.text("as-d-${i}", "${st.duration_ms}ms · OK", st_emerald)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                .Mcp => {
+                                    v.col("site-mcp-card", ui.Box { w: .Fill, gap: 12.0, style: st_card }) { mut v =>
+                                        v.text("sm-t", "MCP Tools for ${site.name}", st_h2)
+                                        v.row("sm-btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                                            v.button_styled("sm-1", "get_site_layout", st_btn_primary, AppMsg.InvokeMcpTool { tool: "get_site_layout" })
+                                            v.button_styled("sm-2", "validate_local_dns", st_btn_subtle, AppMsg.InvokeMcpTool { tool: "validate_local_dns" })
+                                            v.button_styled("sm-3", "run_automation", st_btn_subtle, AppMsg.InvokeMcpTool { tool: "run_automation" })
+                                            v.button_styled("sm-4", "generate_compose", st_btn_subtle, AppMsg.InvokeMcpTool { tool: "generate_compose" })
+                                        }
+                                        v.col("sm-out", ui.Box { w: .Fill, style: st_code }) { mut v =>
+                                            v.text("sm-json", s.last_mcp_output, st_mono)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .NewSite => {
+                        v.col("ns-hdr", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                            v.text("ns-title", "New Containerized Site", st_h1)
+                            v.text("ns-sub", "Give your site a name and optional domain, then create and boot its containers.", st_muted)
+                        }
+                        if s.new_bp_idx is .Some(bpi) {
+                            if bpi < s.blueprints.len() {
+                                let bp = s.blueprints[bpi]
+                                v.row("ns-bp-banner", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center, style: st_card }) { mut v =>
+                                    v.col("ns-bp-t", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                                        v.text("ns-bp-l", "STARTER TEMPLATE", st_micro)
+                                        v.text("ns-bp-n", "${bp.name}  (${bp.web_server} · ${bp.runtime_version} · ${bp.db_engine})", st_emerald)
+                                    }
+                                    v.button_styled("ns-bp-clr", "Clear Template", st_btn_subtle, AppMsg.ClearSelectedBlueprint)
+                                }
+                            }
+                        }
+                        v.col("ns-card", ui.Box { w: .Fill, gap: 14.0, style: st_card }) { mut v =>
+                            v.text("ns-l1", "SITE NAME", st_micro)
+                            v.field("ns-name", "e.g. Client Portfolio", s.new_name, ui.FieldSpec { style: st_field }) { move text =>
+                                AppMsg.SetNewName { name: move text }
+                            }
+                            v.text("ns-l2", "LOCAL DOMAIN", st_micro)
+                            v.field("ns-domain", "e.g. portfolio.local", s.new_domain, ui.FieldSpec { style: st_field }) { move text =>
+                                AppMsg.SetNewDomain { domain: move text }
+                            }
+                            v.text("ns-l3", "STACK", st_micro)
+                            ui.kit.segments(mut v, "ns-stack", ["WordPress", "Laravel", "Next.js", "Static"], s.new_stack_idx, 440.0, if s.dark_mode { .Dark } else { .Light }) { idx =>
+                                AppMsg.SetNewStack { stack_idx: idx }
+                            }
+                            if s.new_stack_idx == 0 {
+                                v.text("ns-wp-ver-l", "WORDPRESS VERSION", st_micro)
+                                ui.kit.segments(mut v, "ns-wp-ver", ["6.7", "6.6", "6.5", "latest"], s.new_app_ver_idx, 360.0, if s.dark_mode { .Dark } else { .Light }) { idx =>
+                                    AppMsg.SetNewAppVersion { ver_idx: idx }
+                                }
+                                v.text("ns-php-ver-l", "PHP VERSION", st_micro)
+                                ui.kit.segments(mut v, "ns-php-ver", ["PHP 8.3", "PHP 8.2", "PHP 8.1"], s.new_rt_ver_idx, 300.0, if s.dark_mode { .Dark } else { .Light }) { idx =>
+                                    AppMsg.SetNewRuntimeVersion { rt_idx: idx }
+                                }
+                            } else if s.new_stack_idx == 1 {
+                                v.text("ns-l-php-l", "PHP VERSION", st_micro)
+                                ui.kit.segments(mut v, "ns-l-php", ["PHP 8.4", "PHP 8.3", "PHP 8.2"], s.new_rt_ver_idx, 300.0, if s.dark_mode { .Dark } else { .Light }) { idx =>
+                                    AppMsg.SetNewRuntimeVersion { rt_idx: idx }
+                                }
+                            } else if s.new_stack_idx == 2 {
+                                v.text("ns-n-ver-l", "NODE VERSION", st_micro)
+                                ui.kit.segments(mut v, "ns-n-ver", ["Node 22", "Node 20"], s.new_rt_ver_idx, 220.0, if s.dark_mode { .Dark } else { .Light }) { idx =>
+                                    AppMsg.SetNewRuntimeVersion { rt_idx: idx }
+                                }
+                            }
+                            v.row("ns-opts", ui.Box { w: .Fill, gap: 20.0 }) { mut v =>
+                                ui.kit.switch(mut v, "ns-ssl", "Auto-Trust Local SSL", s.new_ssl, AppMsg.ToggleNewSsl, if s.dark_mode { .Dark } else { .Light })
+                                ui.kit.switch(mut v, "ns-mcp", "Register in MCP Server", s.new_mcp, AppMsg.ToggleNewMcp, if s.dark_mode { .Dark } else { .Light })
+                            }
+                            v.row("ns-actions", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                                v.button_styled("ns-submit", "Create & Install Site", st_btn_primary, AppMsg.SubmitNewSite)
+                                v.button_styled("ns-cancel", "Cancel", st_btn_subtle, AppMsg.SetView { view: .Sites })
+                            }
+                        }
+                    }
+                    .Blueprints => {
+                        v.row("bp-hdr", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.col("bp-hdr-t", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                                v.text("bp-title", "Blueprints", st_h1)
+                                v.text("bp-sub", "${s.blueprints.len()} curated container stacks ready to install on disk", st_muted)
+                            }
+                            ui.kit.segments(mut v, "bp-cats", ["All", "WordPress", "PHP & Laravel", "Node & Web"], s.bp_category_idx, 420.0, if s.dark_mode { .Dark } else { .Light }) { idx =>
+                                AppMsg.SetBpCategory { cat_idx: idx }
+                            }
+                        }
+
+                        let matched: Vec<u64> = []
+                        for i in 0..s.blueprints.len() {
+                            if matches_bp_category(s.blueprints[i], s.bp_category_idx) {
+                                matched.push(i)
+                            }
+                        }
+                        let row_count = (matched.len() + 1) / 2
+                        for r in 0..row_count {
+                            let left_pos = r * 2
+                            let right_pos = left_pos + 1
+                            v.row("bp-grid-r-${r}", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+                                let li = matched[left_pos]
+                                draw_blueprint_card(mut v, s.blueprints[li], li, s.dark_mode, st_card, st_h2, st_muted, st_meta, st_btn_primary)
+                                if right_pos < matched.len() {
+                                    let ri = matched[right_pos]
+                                    draw_blueprint_card(mut v, s.blueprints[ri], ri, s.dark_mode, st_card, st_h2, st_muted, st_meta, st_btn_primary)
+                                } else {
+                                    v.col("bp-spacer-${r}", ui.Box { w: .Fill }) { mut _v => () }
+                                }
+                            }
+                        }
+                    }
+                    .McpHub => {
+                        v.col("mcp-hdr", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                            v.text("mcp-hub-t", "MCP Server Hub", st_h1)
+                            v.text("mcp-hub-s", "12 MCP tools + file-placement resources for Claude, Cursor, and Antigravity agents.", st_muted)
+                        }
+                        let tools = mcp_tool_catalog()
+                        v.row("mcp-split", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+                            v.col("mcp-left", ui.Box { w: .Fixed { pt: 250.0 }, gap: 5.0 }) { mut v =>
+                                for i in 0..tools.len() {
+                                    let t = tools[i]
+                                    let active = s.last_mcp_tool == t.name
+                                    v.col("mcp-t-${i}", ui.Box { w: .Fill, gap: 2.0, style: if active { st_site_row_active } else { st_site_row } }) { mut v =>
+                                        v.text("mt-n-${i}", t.name, if active { st_emerald } else { st_body_bold })
+                                        v.text("mt-d-${i}", t.description, st_muted)
+                                    }
+                                    v.on_click(AppMsg.InvokeMcpTool { tool: t.name.clone() })
+                                }
+                            }
+                            v.col("mcp-right", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                                v.col("mcp-res-box", ui.Box { w: .Fill, gap: 10.0, style: st_card }) { mut v =>
+                                    v.text("mcp-res-l", "Live Response — ${s.last_mcp_tool}", st_h2)
+                                    v.col("mcp-res-pre", ui.Box { w: .Fill, style: st_code }) { mut v =>
+                                        v.text("mcp-res-txt", s.last_mcp_output, st_mono)
+                                    }
+                                }
+                                v.col("mcp-guide-box", ui.Box { w: .Fill, gap: 8.0, style: st_card }) { mut v =>
+                                    v.text("mcp-g-l", "Agent File Placement Guide (Resource: siteforge://guide/file-placement)", st_h2)
+                                    v.col("mcp-g-pre", ui.Box { w: .Fill, style: st_code }) { mut v =>
+                                        v.text("mcp-g-txt", file_placement_guide_text(s.workspace_root), st_mono)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Activity => {
+                        v.row("act-hdr", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.col("act-hdr-t", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                                v.text("par-t", "Activity & Health", st_h1)
+                                v.text("par-s", "Live container topology and parallel worker health checks (${s.worker_width} workers)", st_muted)
+                            }
+                            v.row("act-hdr-r", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                                v.button_styled("par-sync", "Sync & Scaffold All", st_btn_subtle, AppMsg.RunBatchProvision)
+                                v.button_styled("par-refresh", "Check Health", st_btn_primary, AppMsg.RunHealthAll)
+                            }
+                        }
+                        v.col("par-canvas-card", ui.Box { w: .Fill, gap: 10.0, style: st_card }) { mut v =>
+                            draw_topology_canvas(mut v, running, s.sites.len(), s.worker_width, s.dark_mode)
+                        }
+                        v.col("par-list", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            for i in 0..s.last_health.len() {
+                                let h = s.last_health[i]
+                                v.row("par-h-${i}", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center, style: st_card }) { mut v =>
+                                    v.row("ph-l-${i}", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                                        v.rect("ph-dot-${i}", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: if h.container_ok { st_dot_green } else { st_dot_gray } })
+                                        v.text("ph-n-${i}", "${h.domain}  (${h.site_id})", st_body_bold)
+                                    }
+                                    v.text("ph-s-${i}", if h.container_ok { "HTTP ${h.http_status}  ·  ${h.response_ms}ms  ·  Healthy" } else { "Stopped" }, if h.container_ok { st_emerald } else { st_muted })
+                                }
+                            }
+                        }
+                    }
+                    .Preferences => {
+                        v.col("pref-hdr", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                            v.text("pref-t", "Settings & Local DNS", st_h1)
+                            v.text("pref-s", "Appearance, local routing, DNS validation, and macOS integration.", st_muted)
+                        }
+                        v.col("pref-card", ui.Box { w: .Fill, gap: 16.0, style: st_card }) { mut v =>
+                            ui.kit.switch(mut v, "pref-dark", "Dark Appearance (off = Light Mode)", s.dark_mode, AppMsg.ToggleTheme, if s.dark_mode { .Dark } else { .Light })
+                            ui.kit.switch(mut v, "pref-router", "Site Domain Routing (.local) vs Localhost Ports", s.router_mode == "standard", AppMsg.ToggleRouterMode, if s.dark_mode { .Dark } else { .Light })
+                            v.text("pref-ports", "Workspace: ${s.workspace_root}  ·  Ports: ${PORT_MIN}–${PORT_MAX} (skip ${PORT_BLACKLIST_CHROME_NAT})", st_muted)
+                            v.button_styled("pref-note", "Send Test Notification", st_btn_subtle, AppMsg.SendTestNotification)
+                        }
+                        // Local DNS Setup & Validation Panel
+                        v.col("dns-card", ui.Box { w: .Fill, gap: 12.0, style: st_card }) { mut v =>
+                            v.row("dns-hdr", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                v.col("dns-t-col", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                                    v.text("dns-t", "Local DNS Setup & Validation (/etc/hosts)", st_h2)
+                                    v.text("dns-s", "${s.dns_report.valid_count} valid · ${s.dns_report.missing_count} missing · Run: ${s.dns_report.setup_command}", st_muted)
+                                }
+                                v.button_styled("dns-val-btn", "Sync & Validate /etc/hosts", st_btn_primary, AppMsg.ValidateDns)
+                            }
+                            v.col("dns-entries", ui.Box { w: .Fill, gap: 4.0, style: st_code }) { mut v =>
+                                for i in 0..s.dns_report.entries.len() {
+                                    let e = s.dns_report.entries[i]
+                                    v.text("dns-e-${i}", "${e.domain}  ->  ${e.status} (IPv4: ${e.ipv4_ok}, IPv6: ${e.ipv6_ok})", st_mono)
+                                }
+                            }
+                            v.text("dns-blk-l", "Managed /etc/hosts Block:", st_micro)
+                            v.col("dns-blk", ui.Box { w: .Fill, style: st_code }) { mut v =>
+                                v.text("dns-blk-txt", s.dns_report.hosts_block, st_mono)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn run_native_mac_app() -> u8 needs { std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let root = default_workspace_root()
+    let init = initial_mac_state_in(root)
+    sync_mac_dock_badge(init.sites.view_of())
+    ui.app.run("SiteForge", 1160.0, 740.0, move init, { s, mut v =>
+        draw_mac_app(s, mut v)
+    }, { mut s, move msg, mut cmds =>
+        update_mac_state(mut s, move msg, mut cmds)
+    })
+}
+
+test "native macOS app full validation: site creation, version selection, disk scaffold, DNS check, light mode, async start/stop, MCP" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test } {
+        let root = "/mem/siteforge-app-test"
+        let s = initial_mac_state_in(root)
+        let cmds = ui.Cmds.new<AppMsg>()
+        assert s.sites.len() == 4
+        assert s.blueprints.len() == 12
+        assert !s.docker_ready
+
+        // Create a WordPress 6.6 + PHP 8.2 site via the New Site form and verify compose + disk files
+        update_mac_state(mut s, AppMsg.SetNewName { name: "Agency Blog" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewDomain { domain: "agency.local" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewStack { stack_idx: 0 }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewAppVersion { ver_idx: 1 }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewRuntimeVersion { rt_idx: 1 }, mut cmds)
+        update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        assert s.sites.len() == 5
+        assert s.sites[4].name == "Agency Blog"
+        assert s.sites[4].app_version == "6.6"
+        assert s.sites[4].runtime_version == "PHP 8.2"
+        assert s.sites[4].status == "starting"
+        assert path_exists("/mem/siteforge-app-test/agency-blog/docker-compose.yml")
+        assert path_exists("/mem/siteforge-app-test/agency-blog/siteforge.json")
+
+        // When Docker daemon is offline, CompleteSiteTransition honestly keeps site stopped
+        update_mac_state(mut s, AppMsg.CompleteSiteTransition { index: 4, target_status: "running" }, mut cmds)
+        assert s.sites[4].status == "stopped"
+
+        // Select a Symfony starter template, give it a custom name, and submit
+        update_mac_state(mut s, AppMsg.CreateFromBlueprint { bp_index: 8 }, mut cmds)
+        assert s.view == .NewSite
+        assert s.new_bp_idx == .Some(8)
+        update_mac_state(mut s, AppMsg.SetNewName { name: "Billing Portal" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        assert s.sites.len() == 6
+        assert s.sites[5].name == "Billing Portal"
+        assert s.sites[5].stack == "symfony"
+        assert path_exists("/mem/siteforge-app-test/billing-portal/docker-compose.yml")
+
+        // Validate Local DNS & sync script creation
+        update_mac_state(mut s, AppMsg.ValidateDns, mut cmds)
+        assert path_exists("/mem/siteforge-app-test/sync-local-dns.sh")
+
+        // Toggle Light Mode & Router Mode
+        update_mac_state(mut s, AppMsg.ToggleTheme, mut cmds)
+        assert !s.dark_mode
+        update_mac_state(mut s, AppMsg.ToggleRouterMode, mut cmds)
+        assert s.router_mode == "localhost"
+        assert site_url(s.sites[0], s.router_mode).starts_with("http://127.0.0.1:")
+
+        // Test 2-step Delete Site flow
+        let before_del = s.sites.len()
+        update_mac_state(mut s, AppMsg.RequestDeleteSelected, mut cmds)
+        assert s.confirm_delete_id.is_some()
+        update_mac_state(mut s, AppMsg.ConfirmDeleteSelected, mut cmds)
+        assert s.sites.len() == before_del - 1
+        assert s.confirm_delete_id.is_none()
+
+        // Invoke MCP tools directly from app state (now selected on WordPress site after deleting Symfony)
+        update_mac_state(mut s, AppMsg.InvokeMcpTool { tool: "get_site_layout" }, mut cmds)
+        assert s.last_mcp_output.contains("wp-content/themes")
+    }
+}

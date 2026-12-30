@@ -1,0 +1,7 @@
+.DS_Store
+node_modules/
+.blood/
+# Built by npm run build
+/bin/siteforge
+/SiteForge.app/Contents/MacOS/SiteForge
+/SiteForge.app/Contents/_CodeSignature/

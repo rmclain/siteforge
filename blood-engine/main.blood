@@ -1,0 +1,142 @@
+namespace siteforge
+
+pub fn build_registry_state(root_dir: str) -> RegistryState needs { std.tasks.Tasks, std.sys.Fs } {
+    let sites = load_or_init_sites(root_dir)
+    let used: Vec<u64> = []
+    for s in sites {
+        used.push(s.port)
+        used.push(s.mailpit_port)
+    }
+    let next_port = allocate_next_port(used.view_of(), PORT_MIN)
+    let conflicts = detect_port_conflicts(sites.view_of())
+    RegistryState {
+        app_name: "SiteForge"
+        engine_version: "0.2.0"
+        worker_width: std.tasks.Tasks.width()
+        router_mode: "standard"
+        port_min: PORT_MIN
+        port_blacklist: [PORT_BLACKLIST_CHROME_NAT]
+        next_available_port: next_port
+        port_conflicts: move conflicts
+        sites: move sites
+        blueprints: default_blueprints()
+    }
+}
+
+pub fn run_mcp_stdio_loop(root_dir: str, mut sites: Vec<Site>, blueprints: [Blueprint]) needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let lines = input.lines()
+    for line in lines {
+        if handle_mcp_request_stateful(line, root_dir, mut sites, blueprints) is .Some(resp) {
+            std.sys.Stdio.write_out("${resp}\n")?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let args = std.os.args()
+        if args.len() == 0 || args[0] == "gui" {
+            return run_native_mac_app()
+        }
+        let root_dir = default_workspace_root()
+        let cmd = args[0]
+        let sites = load_or_init_sites(root_dir)
+        let bps = default_blueprints()
+
+        let out: str = if cmd == "list" {
+            std.json.encode(sites)
+        } else if cmd == "health" {
+            std.json.encode(health_check_all(sites.view_of()))
+        } else if cmd == "dns" {
+            std.json.encode(validate_system_dns(root_dir, sites.view_of()))
+        } else if cmd == "start" {
+            let site_id = if args.len() > 1 { args[1] } else { "wp-editorial" }
+            if find_site(sites.view_of(), site_id) is .Some(site) {
+                let (ok, msg) = run_site_container_lifecycle(root_dir, site, true)
+                "{\"ok\":${ok},\"message\":${std.json.encode(msg)}}"
+            } else {
+                "{\"ok\":false,\"error\":\"unknown site_id\"}"
+            }
+        } else if cmd == "stop" {
+            let site_id = if args.len() > 1 { args[1] } else { "wp-editorial" }
+            if find_site(sites.view_of(), site_id) is .Some(site) {
+                let (ok, msg) = run_site_container_lifecycle(root_dir, site, false)
+                "{\"ok\":${ok},\"message\":${std.json.encode(msg)}}"
+            } else {
+                "{\"ok\":false,\"error\":\"unknown site_id\"}"
+            }
+        } else if cmd == "delete" {
+            let site_id = if args.len() > 1 { args[1] } else { "" }
+            if find_site(sites.view_of(), site_id) is .Some(site) {
+                let (ok, msg) = delete_site_on_disk(root_dir, site)
+                let kept: Vec<Site> = []
+                for s in sites {
+                    if s.id != site_id {
+                        kept.push(s.clone())
+                    }
+                }
+                let _ = save_site_registry(root_dir, kept.view_of())
+                "{\"ok\":${ok},\"message\":${std.json.encode(msg)}}"
+            } else {
+                "{\"ok\":false,\"error\":\"unknown site_id\"}"
+            }
+        } else if cmd == "provision-all" {
+            std.json.encode(batch_provision(sites.view_of()))
+        } else if cmd == "automate" {
+            let site_id = if args.len() > 1 { args[1] } else { "wp-editorial" }
+            if find_site(sites.view_of(), site_id) is .Some(site) {
+                std.json.encode(run_parallel_automation(site))
+            } else {
+                "{\"error\":\"unknown site_id\"}"
+            }
+        } else if cmd == "compose" {
+            let site_id = if args.len() > 1 { args[1] } else { "wp-editorial" }
+            if find_site(sites.view_of(), site_id) is .Some(site) {
+                generate_compose_yaml(site)
+            } else {
+                "# unknown site_id"
+            }
+        } else if cmd == "mcp" {
+            let ok = try {
+                run_mcp_stdio_loop(root_dir, mut sites, bps.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+                std.Malformed { .. } => false
+            }
+            if ok { return 0 } else { return 1 }
+        } else {
+            std.json.encode(build_registry_state(root_dir))
+        }
+
+        let wrote = try {
+            std.sys.Stdio.write_out("${out}\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if wrote { 0 } else { 1 }
+    }
+}
+
+test "mcp stdio loop processes batched json-rpc lines with persistent disk state" {
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test } {
+        let root = "/mem/stdio-test"
+        let sites = load_or_init_sites(root)
+        let bps = default_blueprints()
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"batch_health_check\"}}\n")
+        let ok = try {
+            run_mcp_stdio_loop(root, mut sites, bps.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed { .. } => false
+        }
+        assert ok
+        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "malformed" }
+        assert out.contains("\"id\":10")
+        assert out.contains("\"id\":11")
+        assert out.contains("editorial.local")
+    }
+}
