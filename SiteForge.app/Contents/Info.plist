@@ -26,6 +26,8 @@
   <string>1</string>
   <key>LSMinimumSystemVersion</key>
   <string>15.0</string>
+  <key>SiteForgeUpdateRepository</key>
+  <string>rmclain/siteforge</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>

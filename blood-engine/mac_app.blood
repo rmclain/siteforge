@@ -13,14 +13,14 @@ fn mcp_program(program: str) -> str needs { std.sys.Fs } {
     program.clone()
 }
 
-/// The command that adds SiteForge to Claude Code; .None when the app was started without a full
-/// path, which macOS never does.
-fn mcp_add_command() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+/// The full path of the running program; "" when the app was started without one, which macOS
+/// never does.
+fn running_program() -> str needs { std.sys.Env } {
     let .Some(bytes) = std.os.argv0_bytes() else {
-        return .None
+        return ""
     }
-    let program = bytes.to_str() catch { std.Malformed { .. } => return .None }
-    if program.starts_with("/") { .Some(mcp_command_for(mcp_program(program))) } else { .None }
+    let program = bytes.to_str() catch { std.Malformed { .. } => return "" }
+    if program.starts_with("/") { program } else { "" }
 }
 
 fn mcp_command_for(program: str) -> str {
@@ -30,7 +30,10 @@ fn mcp_command_for(program: str) -> str {
 pub fn run_native_mac_app() -> u8 needs { std.tasks.Tasks, ui.WindowHost, pty.PtySys, std.os.Libc, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let root = default_workspace_root()
     let s = initial_mac_state_in(root)
-    s.mcp_command = mcp_add_command() ?? ""
+    let program = running_program()
+    // The command that adds SiteForge to Claude Code
+    s.mcp_command = if program.is_empty() { "" } else { mcp_command_for(mcp_program(program)) }
+    s.updates.source = update_source(program)
     sync_mac_dock_badge(s.sites.view_of())
     // ui.app.run has no first message. Docker is asked only once the window is open, and jobs
     // from an earlier run need a first poll.

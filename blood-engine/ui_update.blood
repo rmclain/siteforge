@@ -1,0 +1,246 @@
+namespace siteforge
+
+@derive(Copy, Eq)
+pub enum UpdateMsg {
+    /// Check Now in Settings.
+    Check
+    /// Whether the app looks by itself once a day.
+    SetAutomatic { on: bool }
+    /// Shows what is new, with the button that installs it.
+    Show
+    Install
+    OpenReleasePage
+}
+
+/// What the app knows about newer versions of itself.
+pub struct UpdatePage {
+    /// .None in a copy that cannot update itself; mac_app.blood sets it at launch.
+    pub source: Option<UpdateSource> = .None
+    pub automatic: bool = true
+    pub last_check_unix: u64 = 0
+    /// Whether the person asked for the check that runs.
+    pub asked: bool = false
+    /// What the last check found, or why it failed.
+    pub result: str = ""
+    pub release: Option<AppRelease> = .None
+    /// The id of the job that installs the release; empty when none runs.
+    pub install_job: str = ""
+    /// Why the last installation failed.
+    pub problem: str = ""
+    /// The new version is in place and opens once the app has quit.
+    pub quit: bool = false
+}
+
+fn update_check_running(s: MacAppState) -> bool {
+    for check in s.checks {
+        if check.kind == "update-check" {
+            return true
+        }
+    }
+    false
+}
+
+/// Asks GitHub for the newest release in the background.
+fn begin_update_check(mut s: MacAppState, asked: bool, mut cmds: ui.Cmds<AppMsg>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(source) = s.updates.source else {
+        return
+    }
+    let script = update_check_script(source.repository)
+    s.updates.asked = asked || (s.updates.asked && update_check_running(s))
+    s.updates.last_check_unix = (std.time.wall_ns() / 1000000000i64).to_u64()
+    let settings = load_settings(s.workspace_root)
+    settings.last_update_check_unix = s.updates.last_check_unix
+    let _ = save_settings(s.workspace_root, settings)
+    if begin_check(mut s, UPDATE_JOB_ID, "update-check", script, mut cmds) is .Some(problem) {
+        s.updates.result = problem
+    }
+}
+
+/// The daily check. CheckFiles calls this every 2 seconds.
+fn check_for_update_if_due(mut s: MacAppState, mut cmds: ui.Cmds<AppMsg>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.updates.source.is_none() || !s.updates.automatic || !s.updates.install_job.is_empty() {
+        return
+    }
+    if update_check_due(s.updates.last_check_unix, (std.time.wall_ns() / 1000000000i64).to_u64()) {
+        begin_update_check(mut s, false, mut cmds)
+    }
+}
+
+/// Takes over GitHub's answer. A check that nobody asked for says something only when there is an update.
+fn settle_update_check(mut s: MacAppState, check: Job, output: str) {
+    let asked = s.updates.asked
+    s.updates.asked = false
+    if check.status != "ok" {
+        s.updates.result = check.message.clone()
+        if asked {
+            show_toast(mut s, check.message, false)
+        }
+        return
+    }
+    match update_from_answer(output, APP_VERSION) {
+        .UpToDate { latest } => {
+            s.updates.release = .None
+            s.updates.result = "SiteForge ${APP_VERSION} is the newest version (latest release ${latest})."
+            if asked {
+                show_toast(mut s, s.updates.result.clone(), true)
+            }
+        }
+        .NoDownload { why } => {
+            s.updates.result = why.clone()
+            if asked {
+                show_toast(mut s, why, false)
+            }
+        }
+        .Available { release } => {
+            let text = "SiteForge ${release.version} is available."
+            s.updates.release = .Some(release.clone())
+            s.updates.result = text.clone()
+            s.updates.problem = ""
+            push_log(mut s, text)
+            if asked && s.view == .Settings {
+                s.view = .Update
+            } else {
+                show_toast(mut s, "${text} Press Update in the sidebar.", true)
+            }
+        }
+    }
+}
+
+/// Takes over the end of the installation: the new app is in place, so this one makes way.
+fn settle_update_job(mut s: MacAppState, job: Job) needs { std.sys.Process } {
+    push_log(mut s, job.message)
+    if job.id != s.updates.install_job {
+        return
+    }
+    s.updates.install_job = ""
+    if job.status != "ok" {
+        s.updates.problem = job.message.clone()
+        show_toast(mut s, job.message, false)
+        return
+    }
+    let opens = if s.updates.source is .Some(source) { relaunch_after_quit(source.app_path) } else { false }
+    if opens {
+        s.updates.quit = true
+    } else {
+        s.updates.release = .None
+        s.updates.result = "The new version is installed. Quit SiteForge and open it again."
+        show_toast(mut s, s.updates.result.clone(), true)
+    }
+}
+
+fn handle_update(mut s: MacAppState, move msg: UpdateMsg, mut cmds: ui.Cmds<AppMsg>) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match move msg {
+        .Check => begin_update_check(mut s, true, mut cmds)
+        .SetAutomatic { on } => {
+            let settings = load_settings(s.workspace_root)
+            settings.auto_update_check = on
+            if save_settings(s.workspace_root, settings) {
+                s.updates.automatic = on
+            } else {
+                show_toast(mut s, "SiteForge could not save this in ${s.workspace_root}", false)
+            }
+        }
+        .Show => {
+            if s.updates.release.is_some() {
+                s.view = .Update
+            }
+        }
+        .OpenReleasePage => {
+            if s.updates.release is .Some(release) {
+                if !open_in_app(release.page_url) {
+                    show_toast(mut s, "macOS could not open the page in the browser", false)
+                }
+            }
+        }
+        .Install => {
+            if !s.updates.install_job.is_empty() {
+                return
+            }
+            if s.updates.release is .Some(release) && s.updates.source is .Some(source) {
+                let polling = is_polling(s)
+                let job = start_job(s.workspace_root, UPDATE_JOB_ID, "update", update_install_script(release, source.app_path))
+                if job.status == "failed" {
+                    s.updates.problem = job.message.clone()
+                    return
+                }
+                s.updates.problem = ""
+                s.updates.install_job = job.id.clone()
+                s.jobs.push(move job)
+                if !polling {
+                    schedule_poll(mut cmds)
+                }
+            }
+        }
+    }
+}
+
+fn update_msg(move msg: UpdateMsg) -> AppMsg {
+    AppMsg.Update { msg: move msg }
+}
+
+/// The card in Settings.
+fn draw_update_settings(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    v.col("settings-updates", ui.Box { w: .Fill, gap: t.space_m, style: st.card }) { mut v =>
+        let checking = update_check_running(s)
+        v.row("updates-head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("updates-title", "SiteForge ${APP_VERSION}", st.heading)
+            if s.updates.release is .Some(release) {
+                v.button_styled("updates-show", "Update to ${release.version}...", st.primary, update_msg(.Show))
+            } else {
+                draw_button(mut v, "updates-check", if checking { "Checking..." } else { "Check for Updates" }, s.updates.source.is_some() && !checking, st.subtle, update_msg(.Check), st)
+            }
+        }
+        if s.updates.source is .Some(source) {
+            v.text("updates-about", "Asks GitHub for the newest release of ${source.repository}. Nothing about this Mac or your sites is sent.", st.muted)
+            draw_switch(mut v, "updates-auto", "Check for updates once a day", s.updates.automatic, update_msg(.SetAutomatic { on: !s.updates.automatic }), t, st)
+            if !s.updates.result.is_empty() {
+                text_untrusted(mut v, "updates-result", s.updates.result, st.body)
+            }
+        } else {
+            v.text("updates-none", "This copy has no update source. Only SiteForge.app updates itself.", st.muted)
+        }
+    }
+}
+
+/// What the running installation is doing.
+fn update_progress(s: MacAppState) -> str {
+    for job in s.jobs {
+        if job.id == s.updates.install_job {
+            let line = tail_lines(job.log_tail, 1)
+            return if line.is_empty() { "Starting..." } else { line }
+        }
+    }
+    ""
+}
+
+/// The sheet with what is new.
+fn draw_update(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let .Some(release) = s.updates.release else {
+        return
+    }
+    let installing = !s.updates.install_job.is_empty()
+    v.text("update-title", "SiteForge ${release.version} is available", st.title)
+    v.text("update-about", "You have ${APP_VERSION}. The new version is installed only if the same developer signed it. The old one goes to the Trash. Your sites and settings are not touched, and running sites keep running.", st.muted)
+    v.scroll("update-notes", ui.Box { w: .Fill, h: .Fill, style: st.code_box }) { mut v =>
+        text_untrusted(mut v, "notes", if release.notes.trim().is_empty() { "No release notes." } else { release.notes.trim() }, st.body)
+    }
+    let shells: u64 = 0
+    for term in s.terminals {
+        if term.ended.is_empty() {
+            shells += 1
+        }
+    }
+    if shells > 0 {
+        v.text("update-shells", if shells == 1 { "Relaunching ends the open terminal." } else { "Relaunching ends the ${shells} open terminals." }, st.body_bold)
+    }
+    if !s.updates.problem.is_empty() {
+        text_untrusted(mut v, "update-problem", s.updates.problem, st.bad)
+    }
+    v.row("update-foot", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        draw_button(mut v, "update-page", "View on GitHub", !release.page_url.is_empty(), st.subtle, update_msg(.OpenReleasePage), st)
+        v.row("update-choice", ui.Box { w: .Hug, gap: t.space_s, align: .Center }) { mut v =>
+            v.button_styled("update-later", "Later", st.subtle, AppMsg.SetView { view: .Sites })
+            draw_button(mut v, "update-install", if installing { visible_text(update_progress(s)) } else { "Install and Relaunch" }, !installing, st.primary, update_msg(.Install), st)
+        }
+    }
+}

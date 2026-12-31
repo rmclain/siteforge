@@ -1,0 +1,231 @@
+namespace siteforge
+
+/// SiteForge's version. scripts/release.sh refuses to publish when Info.plist says another one.
+pub const APP_VERSION: str = "0.1.0"
+
+/// The site id of the update jobs, which belong to no site. No real site id starts with '_'.
+pub const UPDATE_JOB_ID: str = "_siteforge"
+
+/// The app looks for a newer release by itself once a day.
+const UPDATE_CHECK_SECONDS: u64 = 86400
+
+/// Where this copy of the app is, and which GitHub repository publishes its releases.
+pub struct UpdateSource {
+    /// The full path of SiteForge.app.
+    pub app_path: str
+    /// owner/repo
+    pub repository: str
+}
+
+/// A release that can be installed.
+@derive(Eq)
+pub struct AppRelease {
+    pub version: str
+    pub notes: str
+    pub page_url: str
+    /// The zip with the app, on GitHub.
+    pub download_url: str
+}
+
+@derive(Eq)
+pub enum UpdateCheck {
+    UpToDate { latest: str }
+    Available { release: AppRelease }
+    /// Why the answer has nothing to install.
+    NoDownload { why: str }
+}
+
+/// The numbers of a version: "v0.10.2-beta" is 0, 10, 2.
+fn version_parts(text: str) -> Vec<u64> {
+    let version = text.trim()
+    if version.starts_with("v") || version.starts_with("V") {
+        version = version[1u64..version.len()].clone()
+    }
+    let parts: Vec<u64> = []
+    for part in version.split("-")[0].split(".") {
+        let n = std.num.parse_u64(part) catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+        parts.push(n)
+    }
+    parts
+}
+
+/// Compares versions by their numbers: 0.10 is newer than 0.9. Missing parts count as 0.
+pub fn is_newer_version(candidate: str, current: str) -> bool {
+    let a = version_parts(candidate)
+    let b = version_parts(current)
+    for i in 0..(if a.len() > b.len() { a.len() } else { b.len() }) {
+        let x = if i < a.len() { a[i] } else { 0u64 }
+        let y = if i < b.len() { b[i] } else { 0u64 }
+        if x != y {
+            return x > y
+        }
+    }
+    false
+}
+
+/// Whether the address is on GitHub, over https. The install job checks every redirect the same way.
+fn is_trusted_download(url: str) -> bool {
+    let start = "https://"
+    if !url.starts_with(start) {
+        return false
+    }
+    let rest = url[start.len()..url.len()].clone()
+    let host = rest.split("/")[0].clone()
+    for i in 0..host.len() {
+        // No '@', ':', '?' or '\' that could make another host of it
+        let b = host.byte(i)
+        if !is_alnum(b) && b != 45u8 && b != 46u8 {
+            return false
+        }
+    }
+    host == "github.com" || host.ends_with(".githubusercontent.com")
+}
+
+/// Reads GitHub's answer about the newest release.
+pub fn update_from_answer(answer: str, current: str) -> UpdateCheck {
+    let unreadable = "GitHub's answer about the newest release could not be read."
+    let release = try {
+        std.json.Value.parse(answer.trim())?
+    } catch {
+        std.json.Bad { .. } => return .NoDownload { why: unreadable }
+    }
+    let tag = str_arg(release, "tag_name")
+    if tag.is_empty() {
+        return .NoDownload { why: unreadable }
+    }
+    if bool_arg(release, "draft") || bool_arg(release, "prerelease") {
+        return .NoDownload { why: "The newest release is not final yet." }
+    }
+    let numbers: Vec<str> = []
+    for n in version_parts(tag) {
+        numbers.push("${n}")
+    }
+    let version = std.text.join(numbers, ".")
+    if !is_newer_version(version, current) {
+        return .UpToDate { latest: version }
+    }
+    let download = ""
+    if release.get_view("assets") is .Some(assets) {
+        let i: u64 = 0
+        while assets.at_view(i) is .Some(asset) {
+            let name = std.text.lower(str_arg(asset, "name"))
+            let url = str_arg(asset, "browser_download_url")
+            if download.is_empty() && name.starts_with("siteforge") && name.ends_with(".zip") && is_trusted_download(url) {
+                download = url
+            }
+            i += 1
+        }
+    }
+    if download.is_empty() {
+        return .NoDownload { why: "SiteForge ${version} is out, but its release has no SiteForge zip." }
+    }
+    let page = str_arg(release, "html_url")
+    .Available { release: AppRelease {
+        version: version
+        notes: str_arg(release, "body").replace("\r", "")
+        page_url: if is_trusted_download(page) { page } else { "" }
+        download_url: download
+    } }
+}
+
+/// The text of a key in an XML property list, or "".
+fn plist_string(plist: str, key: str) -> str {
+    let after = plist.split("<key>${key}</key>")
+    if after.len() < 2 {
+        return ""
+    }
+    let value = after[1].trim()
+    if !value.starts_with("<string>") {
+        return ""
+    }
+    let rest = value["<string>".len()..value.len()].clone()
+    let text = rest.split("</string>")[0].clone()
+    text.trim()
+}
+
+/// Where the app that runs as `program` gets its updates. .None for the program outside an app
+/// bundle, and for a bundle that names no repository.
+pub fn update_source(program: str) -> Option<UpdateSource> needs { std.sys.Fs } {
+    let inside = "/Contents/MacOS/SiteForge"
+    if !program.starts_with("/") || !program.ends_with(inside) {
+        return .None
+    }
+    let app = program[0u64..(program.len() - inside.len())].clone()
+    let repository = plist_string(read_file("${app}/Contents/Info.plist") ?? "", "SiteForgeUpdateRepository")
+    match parse_repo_ref(repository) {
+        .Ok(full_name) => .Some(UpdateSource { app_path: app, repository: full_name.clone() })
+        .Err(_) => .None
+    }
+}
+
+/// Whether a day has passed since the last look. A clock that was set back does not stop them.
+pub fn update_check_due(last_unix: u64, now_unix: u64) -> bool {
+    now_unix < last_unix || now_unix - last_unix >= UPDATE_CHECK_SECONDS
+}
+
+/// Shell script that prints GitHub's answer about the newest release. It sends nothing about this
+/// Mac: no login, and with -q nothing from the person's .curlrc.
+pub fn update_check_script(repository: str) -> str {
+    let out = "exec 2>&1 </dev/null\n${script_basics()}"
+    out.push("answer=$$(mktemp) || give_up 'There is no room for a temporary file.'\ntrap 'rm -f \"$$answer\"' EXIT\n")
+    out.push("code=$$(curl -q -s --proto =https --max-time 15 -A SiteForge-Updater -H 'Accept: application/vnd.github+json' -o \"$$answer\" -w '%{http_code}' ${shell_quote("https://api.github.com/repos/${repository}/releases/latest")}) || give_up 'Could not reach GitHub.'\n")
+    out.push("case \"$$code\" in\n  200) cat \"$$answer\" ;;\n  404) give_up 'No release has been published yet.' ;;\n")
+    out.push("  403|429) give_up 'GitHub is limiting requests. Try again in an hour.' ;;\n  *) give_up \"GitHub answered $$code.\" ;;\nesac\n")
+    out
+}
+
+/// Shell script that downloads a release, checks it and puts it in the place of the app at
+/// `app_path`. The old app goes to the Trash. Until the last step the old app stays where it is.
+pub fn update_install_script(release: AppRelease, app_path: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("exec 2>&1 </dev/null\n${script_basics()}")
+    b.push_str("app=${shell_quote(app_path)}\nversion=${shell_quote(release.version)}\nurl=${shell_quote(release.download_url)}\nold=${shell_quote(APP_VERSION)}\n")
+    b.push_str("folder=$$(dirname \"$$app\")\nstaged=\"$$folder/.SiteForge-$$version-$$$$.app\"\n")
+    // The team is Apple's name for who signed it. Without one a genuine update looks like any other app
+    b.push_str("team=$$(codesign -dv --verbose=2 \"$$app\" 2>&1 | sed -n 's/^TeamIdentifier=//p')\n")
+    b.push_str("case \"$$team\" in ''|*[!A-Z0-9]*) give_up 'This copy of SiteForge is not signed by a developer team, so it cannot check an update. Install the new version by hand.' ;; esac\n")
+    b.push_str("[ -w \"$$folder\" ] && [ -w \"$$app\" ] || give_up \"SiteForge cannot be replaced in $$folder. Move it to your Applications folder and open it from there.\"\n")
+    b.push_str("work=$$(mktemp -d) || give_up 'There is no room for the download.'\ntrap 'rm -rf \"$$work\" \"$$staged\"' EXIT\n")
+    b.push_str("say \"Downloading $$version...\"\nhops=0\nwhile :; do\n")
+    // Not curl -L: it would follow a redirect to any host
+    b.push_str("  host=$${url#https://}\n  [ \"$$host\" != \"$$url\" ] || give_up 'The download is not on a secure address, so it was not installed.'\n  host=$${host%%/*}\n")
+    b.push_str("  case \"$$host\" in *[!A-Za-z0-9.-]*) host= ;; esac\n")
+    b.push_str("  case \"$$host\" in github.com|*.githubusercontent.com) ;; *) give_up 'The download is not on GitHub, so it was not installed.' ;; esac\n")
+    b.push_str("  answer=$$(curl -q -s --proto =https --connect-timeout 15 --max-time 900 -A SiteForge-Updater -o \"$$work/app.zip\" -w '%{http_code} %{redirect_url}' \"$$url\") || give_up 'The download failed. Try again later.'\n")
+    b.push_str("  code=$${answer%% *}\n  url=$${answer#* }\n  case \"$$code\" in\n    200) break ;;\n    301|302|303|307|308) hops=$$((hops+1)); [ $$hops -le 5 ] || give_up 'The download was redirected too often.' ;;\n    *) give_up \"The download failed: GitHub answered $$code.\" ;;\n  esac\ndone\n")
+    b.push_str("say 'Checking the signature...'\n")
+    b.push_str("ditto -x -k \"$$work/app.zip\" \"$$work/new\" || give_up 'The downloaded zip could not be opened.'\n")
+    b.push_str("new=$$(find \"$$work/new\" -maxdepth 3 -type d -name SiteForge.app -prune | head -n 1)\n[ -n \"$$new\" ] || give_up 'The downloaded zip has no SiteForge.app inside.'\n")
+    // Copied first, so that what is checked is what takes the app's place
+    b.push_str("ditto \"$$new\" \"$$staged\" || give_up \"There is no room for the new version in $$folder.\"\n")
+    b.push_str("codesign --verify --deep --strict \"$$staged\" || give_up 'The signature of the new version is not valid, so it was not installed.'\n")
+    b.push_str("codesign --verify -R=\"anchor apple generic and identifier \\\"org.siteforge.mac\\\" and certificate leaf[subject.OU] = \\\"$$team\\\"\" \"$$staged\" || give_up 'The new version is not signed by the developer of this one, so it was not installed.'\n")
+    b.push_str("found=$$(plutil -extract CFBundleShortVersionString raw \"$$staged/Contents/Info.plist\")\n[ \"$$found\" = \"$$version\" ] || give_up \"The download is version $$found, not $$version, so it was not installed.\"\n")
+    b.push_str("say 'Installing...'\n")
+    b.push_str("aside=\"$$folder/SiteForge $$old.app\"\n[ ! -e \"$$aside\" ] || aside=\"$$folder/SiteForge $$old $$$$.app\"\n")
+    b.push_str("mv \"$$app\" \"$$aside\" || give_up 'macOS did not let SiteForge replace itself. Install the new version by hand.'\n")
+    b.push_str("if ! mv \"$$staged\" \"$$app\"; then\n  mv \"$$aside\" \"$$app\"\n  give_up 'The new version could not be put in place, so the old one is back.'\nfi\n")
+    b.push_str("/usr/bin/trash \"$$aside\" || say \"The old version is still at $$aside\"\n")
+    b.push_str("say \"Installed SiteForge $$version\"\n")
+    b.to_str() catch { std.Malformed { .. } => "exit 1\n" }
+}
+
+/// Opens the app again as soon as this process has quit. Returns whether that is on its way.
+pub fn relaunch_after_quit(app_path: str) -> bool needs { std.sys.Process } {
+    let wait = "n=0; while /bin/kill -0 \"$$1\" 2>/dev/null && [ $$n -lt 150 ]; do sleep 0.2; n=$$((n+1)); done; exec /usr/bin/open -n $${SITEFORGE_HOME:+--env \"SITEFORGE_HOME=$$SITEFORGE_HOME\"} \"$$2\""
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    // This shell's parent is SiteForge
+    cmd.args.push("nohup /bin/sh -c ${shell_quote(wait)} relaunch \"$$PPID\" ${shell_quote(app_path)} </dev/null >/dev/null 2>&1 &")
+    cmd.timeout_ns = 5000000000u64
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}

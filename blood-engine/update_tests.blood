@@ -1,0 +1,155 @@
+namespace siteforge
+
+/// GitHub's answer about a release with one file.
+fn release_answer(tag: str, asset: str, url: str, extra: str) -> str {
+    "{\n  \"tag_name\": \"${tag}\", \"name\": null, \"draft\": false, ${extra}\n  \"html_url\": \"https://github.com/rmclain/siteforge/releases/tag/${tag}\",\n  \"body\": \"- One\\r\\n- Two\",\n  \"assets\": [{\"name\": \"notes.txt\", \"browser_download_url\": \"https://github.com/x\"}, {\"name\": \"${asset}\", \"browser_download_url\": \"${url}\"}]\n}\n"
+}
+
+const GOOD_ZIP: str = "https://github.com/rmclain/siteforge/releases/download/v9.1/SiteForge-9.1.zip"
+
+test "versions are compared by their numbers" {
+    assert is_newer_version("0.10", "0.9")
+    assert is_newer_version("v1.0.1", "1.0")
+    assert is_newer_version("1.2.0-beta", "1.1.9")
+    assert !is_newer_version("1.0", "1.0.0")
+    assert !is_newer_version("0.9.9", "0.10")
+    assert !is_newer_version("nonsense", "0.1.0")
+}
+
+test "downloads come from GitHub over https only" {
+    for url in [GOOD_ZIP, "https://objects.githubusercontent.com/a?b=c"] {
+        assert is_trusted_download(url)
+    }
+    for url in [
+        "",
+        "http://github.com/a",
+        "https://github.com.evil.example/a",
+        "https://evil.example/a.githubusercontent.com",
+        "https://evil.example?x.githubusercontent.com",
+        "https://github.com@evil.example/a",
+        "https://evil.example\\.githubusercontent.com/a",
+        "https://notgithubusercontent.com/a"
+    ] {
+        assert !is_trusted_download(url)
+    }
+}
+
+test "update_from_answer offers only a newer, final release with a SiteForge zip" {
+    let found = update_from_answer(release_answer("v9.1", "SiteForge-9.1.zip", GOOD_ZIP, ""), "0.1.0")
+    assert found == .Available { release: AppRelease {
+        version: "9.1"
+        notes: "- One\n- Two"
+        page_url: "https://github.com/rmclain/siteforge/releases/tag/v9.1"
+        download_url: GOOD_ZIP
+    } }
+    assert update_from_answer(release_answer("v9.1", "SiteForge-9.1.zip", GOOD_ZIP, ""), "9.1.0") == .UpToDate { latest: "9.1" }
+    for answer in [
+        release_answer("v9.1", "SiteForge-9.1.zip", GOOD_ZIP, "\"prerelease\": true,"),
+        release_answer("v9.1", "SiteForge-9.1.dmg", GOOD_ZIP, ""),
+        release_answer("v9.1", "Other.zip", GOOD_ZIP, ""),
+        release_answer("v9.1", "SiteForge-9.1.zip", "https://evil.example/SiteForge-9.1.zip", ""),
+        "{\"message\":\"Not Found\"}",
+        "<html>",
+        ""
+    ] {
+        assert update_from_answer(answer, "0.1.0") is .NoDownload { .. }
+    }
+}
+
+test "only an app bundle that names a repository has an update source" {
+    provide { std.sys.MemFs } {
+        let program = "/Applications/SiteForge.app/Contents/MacOS/SiteForge"
+        assert update_source(program).is_none()
+        std.sys.Fs.make_dir_all("/Applications/SiteForge.app/Contents")?
+        let plist = "/Applications/SiteForge.app/Contents/Info.plist"
+        std.sys.write_text(plist, "<dict>\n  <key>CFBundleName</key>\n  <string>SiteForge</string>\n</dict>")?
+        assert update_source(program).is_none()
+        std.sys.write_text(plist, "<dict>\n  <key>SiteForgeUpdateRepository</key>\n  <string>rmclain/siteforge</string>\n</dict>")?
+        let .Some(source) = update_source(program) else {
+            assert false
+            return
+        }
+        assert source.app_path == "/Applications/SiteForge.app"
+        assert source.repository == "rmclain/siteforge"
+        assert update_source("/Projects/siteforge/bin/siteforge").is_none()
+        std.sys.write_text(plist, "<key>SiteForgeUpdateRepository</key><string>rmclain/siteforge/../x</string>")?
+        assert update_source(program).is_none()
+    }
+}
+
+test "the app looks once a day" {
+    assert update_check_due(0, 2000000000)
+    assert !update_check_due(2000000000, 2000086399)
+    assert update_check_due(2000000000, 2000086400)
+    assert update_check_due(2000000000, 1000)
+}
+
+test "an update is found, installed by a job, and the app quits for it" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-update"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        // A copy without an update source never asks
+        update_mac_state(mut s, update_msg(.Check), mut cmds)
+        s.updates.last_check_unix = 5000000000
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        assert !update_check_running(s)
+
+        s.updates.source = .Some(UpdateSource { app_path: "/Applications/SiteForge.app", repository: "rmclain/siteforge" })
+        s.view = .Settings
+        update_mac_state(mut s, update_msg(.Check), mut cmds)
+        assert update_check_running(s)
+        assert load_settings(root).last_update_check_unix == s.updates.last_check_unix
+        let check = s.checks[s.checks.len() - 1].id.clone()
+        end_job(root, check, release_answer("v9.1", "SiteForge-9.1.zip", GOOD_ZIP, ""), 0)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.view == .Update
+        assert !path_exists(job_file(root, check, "log"))
+
+        // A second click does not start a second installation
+        update_mac_state(mut s, update_msg(.Install), mut cmds)
+        update_mac_state(mut s, update_msg(.Install), mut cmds)
+        assert s.jobs.len() == 1
+        assert s.jobs[0].kind == "update"
+
+        end_job(root, s.jobs[0].id, "Checking the signature...\nNot valid\n", 1)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.updates.problem == "Not valid"
+        assert !s.updates.quit
+
+        update_mac_state(mut s, update_msg(.Install), mut cmds)
+        assert s.updates.problem == ""
+        end_job(root, s.jobs[1].id, "Installed SiteForge 9.1\n", 0)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.updates.quit
+        let quits = false
+        while cmds.pop() is .Some(effect) {
+            if effect is .Quit {
+                quits = true
+            }
+        }
+        assert quits
+    }
+}
+
+test "the daily check is quiet unless there is an update, and can be switched off" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-update-daily"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        s.updates.source = .Some(UpdateSource { app_path: "/Applications/SiteForge.app", repository: "rmclain/siteforge" })
+        s.updates.last_check_unix = 5000000000
+        update_mac_state(mut s, update_msg(.SetAutomatic { on: false }), mut cmds)
+        assert !load_settings(root).auto_update_check
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        assert !update_check_running(s)
+
+        update_mac_state(mut s, update_msg(.SetAutomatic { on: true }), mut cmds)
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        assert update_check_running(s)
+        end_job(root, s.checks[s.checks.len() - 1].id, "No release has been published yet.\n", 1)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.toast.is_none()
+        assert s.updates.result == "No release has been published yet."
+    }
+}

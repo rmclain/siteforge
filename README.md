@@ -26,6 +26,17 @@ Run both before you call a change done: `blood build` skips the `*_tests.blood` 
 
 To try something without touching your own sites, set `SITEFORGE_HOME` to another folder. The router is shared, so also put `{"router_mode":"localhost"}` in `settings.json` there.
 
+## Updates and releases
+
+SiteForge.app updates itself from the newest GitHub release of the repository named by `SiteForgeUpdateRepository` in its Info.plist, as ForgeDeck does. It looks once a day (Settings has a switch for that, and Check for Updates), sends nothing about this Mac, and asks before it installs. An update is installed only when its signature is valid and from the same developer team as the running app; the old app goes to the Trash and the new one opens. Running sites are not touched. A copy made by `npm run build` is not signed by a team, so it says when there is an update but does not install it.
+
+To publish a version:
+
+1. Raise it in `SiteForge.app/Contents/Info.plist`, `APP_VERSION` in `blood-engine/update.blood`, `blood-engine/package.blood` and `package.json`, then commit and push.
+2. Run `NOTARY_PROFILE=<notarytool profile> scripts/release.sh`. It runs `scripts/package.sh`, which builds, signs with the Developer ID, notarizes and zips the app into `dist/`, and publishes `v<version>`. With `--draft`, installed copies do not see it.
+
+The repository has to be public, because the app asks GitHub without a login. Releases are for Apple silicon only.
+
 ## Stacks
 
 | Stack | Versions | Served by | Database | Also |
@@ -82,4 +93,5 @@ siteforge import acme/tool blueprint=my-blueprint       # when SiteForge does no
 
 - `blood-engine/`: all code. `app_state.blood` is the state of the window and what each click does, `ui_theme.blood` its colours and measures, `ui_shell.blood` its layout, and `ui_site.blood`, `ui_new_site.blood` and `ui_settings.blood` what the main pane shows. `mac_app.blood` only opens the window.
 - `stacks.blood` is the catalog, `containers.blood` writes the Compose files, `jobs.blood` runs background jobs, `services*.blood` hold the actions of each stack, `router.blood` the domains, `github.blood` and the `repo_*.blood` files the import of repositories, and `mcp.blood` the MCP server.
-- `scripts/build.mjs`: the build.
+- `scripts/build.mjs`: the build. `scripts/package.sh` and `scripts/release.sh`: a signed release.
+- `update.blood` finds, checks and installs a new version of the app, and `ui_update.blood` shows it.

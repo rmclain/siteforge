@@ -186,6 +186,15 @@ pub fn main() -> u8 {
         }
         let root_dir = default_workspace_root()
         let cmd = args[0]
+        if cmd == "version" || cmd == "--version" {
+            let wrote = try {
+                std.sys.Stdio.write_out("${APP_VERSION}\n")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            return if wrote { 0 } else { 1 }
+        }
         let sites = load_or_init_sites(root_dir)
         write_blueprints_readme(root_dir)
         let (bps, bp_errors) = all_blueprints(root_dir)

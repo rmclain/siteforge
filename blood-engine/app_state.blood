@@ -6,6 +6,7 @@ pub enum NavView {
     NewSite
     Settings
     McpHub
+    Update
 }
 
 /// The pages of the New Site sheet: choose a blueprint or stack, choose a GitHub repository,
@@ -75,6 +76,7 @@ pub enum AppMsg {
     DescribeImage
     /// From the From GitHub page.
     Github { msg: GithubMsg }
+    Update { msg: UpdateMsg }
     /// key: name | image | command | ports
     SetImageField { key: str, value: str }
     /// Saves the described image as a blueprint and opens the form for it.
@@ -216,6 +218,7 @@ pub struct MacAppState {
     pub gallery_query: str
     pub image_form: ImageForm
     pub github: GithubPage
+    pub updates: UpdatePage
     pub new_name: str
     /// Only what was typed: until then the domain follows the name (form_domain).
     pub new_domain: str
@@ -345,6 +348,7 @@ pub fn initial_mac_state_in(root_dir: str) -> MacAppState needs { std.tasks.Task
         gallery_query: ""
         image_form: ImageForm {}
         github: GithubPage {}
+        updates: UpdatePage { automatic: settings.auto_update_check, last_check_unix: settings.last_update_check_unix }
         new_name: ""
         new_domain: ""
         new_domain_typed: false
@@ -552,7 +556,7 @@ fn job_in_status(status: str) -> bool {
 
 /// Whether jobs of this kind only read something, so that their files can go once it is read.
 fn is_check(kind: str) -> bool {
-    kind == "status" || kind == "logs" || kind == "ports" || kind == "github-account" || kind == "github-repos"
+    kind == "status" || kind == "logs" || kind == "ports" || kind == "github-account" || kind == "github-repos" || kind == "update-check"
 }
 
 /// Whether the site's delete job ended after the app quit, so that only the registry still has it.
@@ -983,6 +987,10 @@ fn settle_check(mut s: MacAppState, check: Job) needs { ui.desktop.Host, std.sys
         settle_github_check(mut s, check, output)
         return
     }
+    if check.site_id == UPDATE_JOB_ID {
+        settle_update_check(mut s, check, output)
+        return
+    }
     if check.kind == "logs" {
         // The person may have asked for another site's logs since
         if check.site_id == s.logs_site_id {
@@ -1281,6 +1289,10 @@ fn settle_job(mut s: MacAppState, job: Job) needs { ui.desktop.Host, std.sys.Fs,
         settle_github_job(mut s, job)
         return
     }
+    if job.site_id == UPDATE_JOB_ID {
+        settle_update_job(mut s, job)
+        return
+    }
     push_log(mut s, job.message)
     s.status_banner = job.message.clone()
     show_toast(mut s, job.message, job.status == "ok")
@@ -1477,6 +1489,9 @@ pub fn update_mac_state(mut s: MacAppState, move msg: AppMsg, mut cmds: ui.Cmds<
     if s.toast_count != toasts {
         cmds.after(std.time.millis(TOAST_MS), AppMsg.HideToast { id: s.toast_count })
     }
+    if s.updates.quit {
+        cmds.quit()
+    }
 }
 
 fn handle_message(mut s: MacAppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
@@ -1639,6 +1654,7 @@ fn handle_message(mut s: MacAppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg
             }
             // macOS switches by itself at sunset when it is set to
             s.dark_mode = wants_dark(s.theme)
+            check_for_update_if_due(mut s, mut cmds)
             cmds.after(std.time.millis(2000), AppMsg.CheckFiles)
         }
         .RequestDeleteSelected => {
@@ -1728,6 +1744,9 @@ fn handle_message(mut s: MacAppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg
         }
         .Github { msg } => {
             handle_github(mut s, move msg, mut cmds)
+        }
+        .Update { msg } => {
+            handle_update(mut s, move msg, mut cmds)
         }
         .CancelNewSite => {
             reset_new_site(mut s)

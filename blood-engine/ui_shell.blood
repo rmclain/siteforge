@@ -113,6 +113,9 @@ fn draw_sidebar(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
                 v.text("no-match", "No site has this name or domain.", st.muted)
             }
         }
+        if s.updates.release is .Some(release) {
+            v.button_box("update", "Update to ${release.version}", .Fill, .Fixed { pt: 32.0 }, st.primary, update_msg(.Show))
+        }
         v.row("sidebar-footer", ui.Box { w: .Fill, gap: t.space_s }) { mut v =>
             v.button_box("new-site", "New Site", .Fill, .Fixed { pt: 32.0 }, st.primary, AppMsg.SetView { view: .NewSite })
             v.button_box("settings", "Settings", .Fill, .Fixed { pt: 32.0 }, st.subtle, AppMsg.SetView { view: .Settings })
@@ -187,7 +190,7 @@ fn draw_top_bar(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
     }
 }
 
-/// New Site, Settings or MCP Tools, over the rest of the window. A click beside it or Escape
+/// New Site, Settings, MCP Tools or an update, over the rest of the window. A click beside it or Escape
 /// closes it; what was typed in New Site stays for the next time.
 fn draw_sheet(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
     let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.scrim) })
@@ -214,6 +217,7 @@ fn draw_sheet(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
                     .NewSite => draw_new_site(s, mut v, t, st)
                     .Settings => draw_settings(s, mut v, t, st)
                     .McpHub => draw_mcp_hub(s, mut v, t, st)
+                    .Update => draw_update(s, mut v, t, st)
                 }
             }
         }
@@ -263,7 +267,7 @@ fn draw_jobs(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
 fn draw_job(s: MacAppState, job: Job, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
     let width = JOBS_WIDTH - 4.0 * t.space_l
     // Jobs of deleted sites, and of the router, have no site in the list
-    let site = if job.site_id == GITHUB_JOB_ID { "GitHub" } else if site_index(s.sites.view_of(), job.site_id) is .Some(i) { s.sites[i].name.clone() } else { job.site_id.clone() }
+    let site = if job.site_id == GITHUB_JOB_ID { "GitHub" } else if job.site_id == UPDATE_JOB_ID { "SiteForge" } else if site_index(s.sites.view_of(), job.site_id) is .Some(i) { s.sites[i].name.clone() } else { job.site_id.clone() }
     let running = job.status == "running"
     let failed = job.status == "failed"
     v.col("job-${job.id}", ui.Box { w: .Fill, gap: t.space_xs, style: st.card }) { mut v =>

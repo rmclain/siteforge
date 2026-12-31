@@ -42,6 +42,7 @@ fn draw_settings(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
                 AppMsg.SetTheme { theme: choice_at(theme_choices().view_of(), idx) }
             }
         }
+        draw_update_settings(s, mut v, t, st)
         v.col("settings-router", ui.Box { w: .Fill, gap: t.space_m, style: st.card }) { mut v =>
             v.text("router-title", "Site addresses", st.heading)
             ui.kit.segments(mut v, "router", ["Domains", "Localhost ports"], choice_index(router_choices().view_of(), s.router_mode), 280.0, t.kit) { idx =>

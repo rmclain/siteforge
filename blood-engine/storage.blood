@@ -31,6 +31,9 @@ pub struct AppSettings {
     pub router_mode: str = "standard"
     /// system | light | dark
     pub theme: str = "system"
+    /// Whether the app asks GitHub once a day for a newer version of itself.
+    pub auto_update_check: bool = true
+    pub last_update_check_unix: u64 = 0
 }
 
 pub fn path_exists(p: str) -> bool needs { std.sys.Fs } {

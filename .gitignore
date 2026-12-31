@@ -5,3 +5,5 @@ node_modules/
 /bin/siteforge
 /SiteForge.app/Contents/MacOS/SiteForge
 /SiteForge.app/Contents/_CodeSignature/
+# Made by scripts/package.sh
+/dist/
