@@ -7,3 +7,5 @@ node_modules/
 /SiteForge.app/Contents/_CodeSignature/
 # Made by scripts/package.sh
 /dist/
+# ForgeDeck's plans, memory and settings stay on this Mac
+/.forgedeck/
