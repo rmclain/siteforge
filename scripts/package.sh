@@ -4,8 +4,11 @@
 # Signing: uses SIGN_IDENTITY, else the first "Developer ID Application" identity, else the first
 # "Apple Development" identity, always with the hardened runtime. It never signs ad hoc: the in-app
 # updater installs only an app that is signed by the same team as the running one.
-# Notarization: only with a Developer ID identity and a notarytool keychain profile in NOTARY_PROFILE
-# (xcrun notarytool store-credentials <name>). Otherwise it is skipped, and the script says so.
+# Notarization: only with a Developer ID identity and notary credentials, either
+#   an App Store Connect API key: NOTARY_KEY (path to the AuthKey_XXXX.p8 file), NOTARY_KEY_ID and
+#     NOTARY_ISSUER (the issuer UUID; leave it out for an individual key), or
+#   a notarytool keychain profile named in NOTARY_PROFILE (xcrun notarytool store-credentials <name>).
+# The API key wins when both are set. Otherwise it is skipped, and the script says so.
 set -euo pipefail
 here=${0:A:h:h}
 name=SiteForge
@@ -42,13 +45,22 @@ ditto -c -k --keepParent "$app" "$zip"
 echo "signed:    $identity"
 echo "packaged:  $zip"
 
-if [[ "$identity" == Developer\ ID\ Application* && -n "${NOTARY_PROFILE:-}" ]]; then
-  xcrun notarytool submit "$zip" --keychain-profile "$NOTARY_PROFILE" --wait
+notary=()
+if [[ -n "${NOTARY_KEY:-}" && -n "${NOTARY_KEY_ID:-}" ]]; then
+  [[ -r "$NOTARY_KEY" ]] || { echo "NOTARY_KEY is not a readable file: $NOTARY_KEY" >&2; exit 1; }
+  notary=(--key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID")
+  [[ -n "${NOTARY_ISSUER:-}" ]] && notary+=(--issuer "$NOTARY_ISSUER")
+elif [[ -n "${NOTARY_PROFILE:-}" ]]; then
+  notary=(--keychain-profile "$NOTARY_PROFILE")
+fi
+
+if [[ "$identity" == Developer\ ID\ Application* && ${#notary} -gt 0 ]]; then
+  xcrun notarytool submit "$zip" "${notary[@]}" --wait
   xcrun stapler staple "$app"
   rm -f "$zip"
   ditto -c -k --keepParent "$app" "$zip"
   spctl --assess --type execute --verbose "$app"
   echo "notarized: yes, stapled, repackaged"
 else
-  echo "notarized: no (needs a Developer ID Application identity and NOTARY_PROFILE). Other Macs will block this build when it is downloaded in a browser."
+  echo "notarized: no (needs a Developer ID Application identity and NOTARY_KEY + NOTARY_KEY_ID, or NOTARY_PROFILE). Other Macs will block this build when it is downloaded in a browser."
 fi

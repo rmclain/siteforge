@@ -33,7 +33,7 @@ SiteForge.app updates itself from the newest GitHub release of the repository na
 To publish a version:
 
 1. Raise it in `SiteForge.app/Contents/Info.plist`, `APP_VERSION` in `blood-engine/update.blood`, `blood-engine/package.blood` and `package.json`, then commit and push.
-2. Run `NOTARY_PROFILE=<notarytool profile> scripts/release.sh`. It runs `scripts/package.sh`, which builds, signs with the Developer ID, notarizes and zips the app into `dist/`, and publishes `v<version>`. With `--draft`, installed copies do not see it.
+2. Run `scripts/release.sh`. For notarization it needs `NOTARY_KEY`, `NOTARY_KEY_ID` and `NOTARY_ISSUER` (an App Store Connect API key) or `NOTARY_PROFILE` (a notarytool keychain profile) in the environment. It runs `scripts/package.sh`, which builds, signs with the Developer ID, notarizes and zips the app into `dist/`, and publishes `v<version>`. With `--draft`, installed copies do not see it.
 
 The repository has to be public, because the app asks GitHub without a login. Releases are for Apple silicon only.
 

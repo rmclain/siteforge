@@ -32,7 +32,7 @@ gh api "repos/$repo/commits/$commit" --silent 2>/dev/null || { echo "push $commi
 tag="v$version"
 if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then echo "$tag is already released on $repo"; exit 1; fi
 
-"$here/scripts/package.sh"
+"$here/scripts/package.sh" | tee /dev/stderr | grep "^notarized: yes" >/dev/null || { echo "not published: the build is not notarized, or packaging failed"; exit 1; }
 zip="$here/dist/SiteForge-$version.zip"
 [[ -f "$zip" ]] || { echo "no $zip"; exit 1; }
 
