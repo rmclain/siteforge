@@ -87,6 +87,9 @@ pub struct SiteRepo {
     pub mounts: Vec<RepoMount> = []
     /// New code came in, and the installation has not run for it yet.
     pub setup_due: bool = false
+    /// The full path of a folder the site runs in place (link-folder), or "" for a clone in the
+    /// site's folder. `folder` is then a symbolic link to it, and deleting the site leaves it.
+    pub linked: str = ""
 }
 
 @derive(std.Json, Eq)

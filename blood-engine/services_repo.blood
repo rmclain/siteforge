@@ -6,6 +6,13 @@ fn repo_actions(site: Site) -> Vec<ServiceAction> {
     let .Some(repo) = site.repo else {
         return []
     }
+    // A folder run in place is the person's own working copy: SiteForge leaves its git alone
+    if !repo.linked.is_empty() {
+        if repo.full_name.is_empty() {
+            return []
+        }
+        return [ServiceAction { id: "open-github", label: "Open on GitHub", group: "GitHub", description: "Opens the page of the folder's branch on GitHub." }]
+    }
     [
         ServiceAction { id: "open-github", label: "Open on GitHub", group: "GitHub", description: "Opens the page of the site's branch on GitHub." }
         ServiceAction { id: "repo-status", label: "Compare with GitHub", group: "GitHub", description: "Fetches from GitHub and tells which branch the clone is on, how many commits it is ahead and behind, and which files are changed. It changes no files." }
@@ -68,6 +75,9 @@ fn github_page_url(full_name: str, branch: str) -> str {
 }
 
 fn clone_folder(root_dir: str, site: Site, repo: SiteRepo) -> str {
+    if !repo.linked.is_empty() {
+        return repo.linked.clone()
+    }
     std.path.join(std.path.join(root_dir, site.id), repo.folder)
 }
 
@@ -171,6 +181,12 @@ fn run_repo_action(root_dir: str, site: Site, action: ServiceAction, args: [Acti
     }
     if id != "open-github" && id != "repo-status" && !is_repo_work(id) {
         return .None
+    }
+    if !repo.linked.is_empty() && id != "open-github" {
+        return .Some(refused("${site.name} runs ${repo.linked} in place. Use git in that folder yourself"))
+    }
+    if repo.full_name.is_empty() {
+        return .Some(refused("${site.name} has no GitHub repository"))
     }
     let clone_dir = clone_folder(root_dir, site, repo)
     let has_clone = repo_text(clone_dir, ".git/HEAD").is_some()

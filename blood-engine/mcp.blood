@@ -390,11 +390,19 @@ pub fn mcp_tool_catalog() -> Vec<McpToolDef> {
                 McpParam { name: "ssl", kind: "boolean", description: "Whether the site uses HTTPS on its domain; true by default" }
             ]
         }
+        McpToolDef {
+            name: "create_site_from_folder"
+            description: "Creates a site that runs a project folder on this Mac where it is: nothing is moved or copied, and deleting the site leaves the folder. The containers work in the folder itself (npm install, composer install, a .env from .env.example). Only when the person asked for it. It does not start it: call start_site next."
+            params: [
+                McpParam { name: "folder", description: "Full path of the project's folder", required: true }
+                McpParam { name: "name", description: "What to call the site; the folder's name by default" }
+            ]
+        }
         McpToolDef { name: "start_site", description: "Starts a site and waits until it is up. The first start also downloads images and installs the app, which can take minutes.", params: [site_id_param()] }
         McpToolDef { name: "stop_site", description: "Stops a site's containers and waits. Its files and database stay.", params: [site_id_param()] }
         McpToolDef {
             name: "delete_site"
-            description: "Deletes a site for good: its containers, its database and all its files."
+            description: "Deletes a site for good: its containers, its database and all its files. A site made with create_site_from_folder leaves that folder as it is."
             params: [site_id_param(), McpParam { name: "confirm", kind: "boolean", description: "Must be true. Ask the person first: this cannot be undone", required: true }]
             destructive: true
         }
@@ -1051,6 +1059,12 @@ fn run_mcp_tool(root_dir: str, name: str, args: std.json.Value) -> Result<str, s
     }
     if name == "create_site_from_github" {
         return create_site_from_github(root_dir, args)
+    }
+    if name == "create_site_from_folder" {
+        return match link_folder(root_dir, load_or_init_sites(root_dir).view_of(), str_arg(args, "folder"), str_arg(args, "name"), listening_ports().view_of()) {
+            .Ok(site) => .Ok(linked_summary(root_dir, site))
+            .Err(problem) => .Err(problem.clone())
+        }
     }
     if name == "list_stacks" {
         return .Ok(stacks_json())

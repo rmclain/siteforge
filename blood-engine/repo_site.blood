@@ -205,6 +205,151 @@ pub fn import_cloned_folder(root_dir: str, sites: [Site], checkout: str, repo_re
     add_repo_site(root_dir, site, checkout)
 }
 
+/// The GitHub repository that the clone's origin points at, or "" when it has none.
+fn origin_repo(checkout: str) -> str needs { std.sys.Fs } {
+    let config = repo_text(checkout, ".git/config") ?? ""
+    let in_origin = false
+    for raw in config.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            in_origin = line == "[remote \"origin\"]"
+        } else if in_origin && line.starts_with("url") {
+            let at = line.find("=") ?? 0u64
+            if at > 0u64 {
+                match parse_repo_ref(line[(at + 1u64)..line.len()].trim()) {
+                    .Ok(name) => return name.clone()
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Whether `path` is `dir` or inside it.
+fn is_in_folder(path: str, dir: str) -> bool {
+    path == dir || path.starts_with("${dir}/")
+}
+
+/// Why SiteForge cannot run the folder `folder` (a full path without links) in place, or .None.
+fn link_problem(root_dir: str, sites: [Site], folder: str) -> Option<str> needs { std.sys.Fs } {
+    let is_dir = try {
+        std.sys.Fs.stat(folder)?.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !is_dir {
+        return .Some("There is no folder ${folder}")
+    }
+    let root = std.sys.Fs.resolve(root_dir) catch { std.sys.IoError { .. } => root_dir.clone() }
+    // This also refuses / and the home folder, which hold SiteForge's folder
+    if folder == "/" || is_in_folder(root, folder) {
+        return .Some("${folder} is not a project folder. Give the project's own folder")
+    }
+    if is_in_folder(folder, root) {
+        return .Some("${folder} is inside SiteForge's own folder")
+    }
+    for site in sites {
+        if site.repo is .Some(repo) {
+            if repo.linked == folder {
+                return .Some("${site.name} already runs ${folder}")
+            }
+        }
+    }
+    .None
+}
+
+/// The site that would run `folder` in place, from the first project found in it. It writes nothing.
+pub fn plan_linked_site(root_dir: str, sites: [Site], folder: str, name: str, listening: [u64]) -> Result<Site, str> needs { std.sys.Fs, std.sys.Random } {
+    let parts = folder.split("/")
+    let base = parts[parts.len() - 1].clone()
+    let projects = detect_repo_projects(folder, base)
+    if projects.is_empty() {
+        return .Err("SiteForge does not recognise a project in ${folder}")
+    }
+    let wanted = if name.trim().is_empty() { base.clone() } else { name.trim().clone() }
+    let (made, errors) = build_repo_site(sites, NewSiteRequest { name: wanted }, projects[0], origin_repo(folder), checked_out_branch(folder), root_dir, listening)
+    let .Some(site) = made else {
+        return .Err(std.text.join(errors, "; "))
+    }
+    if site.repo is .Some(repo) {
+        let linked = repo.clone()
+        linked.linked = folder.clone()
+        site.repo = .Some(linked)
+    }
+    .Ok(site)
+}
+
+/// Makes `link` a symbolic link to `target`. std.sys.Fs makes no links, so ln does.
+fn make_link(target: str, link: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ln")
+    for a in ["-s", "--", target.clone(), link.clone()] {
+        cmd.args.push(a.clone())
+    }
+    cmd.timeout_ns = 5000000000u64
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+/// Removes the link `link` itself, never what it points at.
+fn remove_link(link: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/rm")
+    for a in ["-f", "--", link.clone()] {
+        cmd.args.push(a.clone())
+    }
+    cmd.timeout_ns = 5000000000u64
+    let _ = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+/// Makes a site that runs the folder `given` where it is: the site's code folder becomes a link to
+/// it, so nothing is moved or copied, and deleting the site leaves the folder. The containers
+/// work in the folder itself, as `npm install` or `composer install` would on the Mac.
+pub fn link_folder(root_dir: str, sites: [Site], given: str, name: str, listening: [u64]) -> Result<Site, str> needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let folder = std.sys.Fs.resolve(given) catch { std.sys.IoError { .. } => return .Err("There is no folder ${given}") }
+    if link_problem(root_dir, sites, folder) is .Some(problem) {
+        return .Err(problem)
+    }
+    let site = match plan_linked_site(root_dir, sites, folder, name, listening) {
+        .Ok(planned) => planned.clone()
+        .Err(problem) => return .Err(problem.clone())
+    }
+    let .Some(repo) = site.repo else {
+        return .Err("SiteForge could not plan a site for ${folder}")
+    }
+    let site_root = std.path.join(root_dir, site.id)
+    let link = std.path.join(site_root, repo.folder)
+    if path_exists(link) {
+        return .Err("${link} already exists")
+    }
+    let made_root = try {
+        std.sys.Fs.make_dir_all(site_root)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !made_root || !make_link(folder, link) {
+        return .Err("Could not link ${link} to ${folder}")
+    }
+    let ready = with_current_mounts(root_dir, site)
+    let written = scaffold_site_on_disk(root_dir, ready)
+    if written.ok && add_site(root_dir, ready) {
+        return .Ok(ready)
+    }
+    remove_link(link)
+    .Err(if written.ok { "SiteForge could not save ${site.name} in ${registry_file_path(root_dir)}" } else { written.message.clone() })
+}
+
 /// The volume lines of the clone's parts.
 fn repo_volumes(site: Site) -> str {
     let out = ""
@@ -232,8 +377,12 @@ fn repo_env_step(site: Site) -> str {
 fn repo_layout(root_dir: str, site: Site, repo: SiteRepo) -> SiteLayout {
     let site_root = std.path.join(root_dir, site.id)
     let project = repo_join(repo.folder, repo.subdir)
-    let project_dir = std.path.join(site_root, project)
-    let origin = "This site is a clone of ${repo.full_name}, branch ${repo.branch}, in ${repo.folder}/."
+    let project_dir = if repo.linked.is_empty() { std.path.join(site_root, project) } else { repo_join(repo.linked, repo.subdir) }
+    let origin = if repo.linked.is_empty() {
+        "This site is a clone of ${repo.full_name}, branch ${repo.branch}, in ${repo.folder}/."
+    } else {
+        "This site runs the folder ${repo.linked} where it is: ${repo.folder}/ is a link to it."
+    }
     let public_dir = project_dir.clone()
     let secondary = project_dir.clone()
     let guide = ""

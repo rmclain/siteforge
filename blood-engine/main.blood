@@ -193,6 +193,8 @@ pub fn main() -> u8 {
         let action_failed = false
         let out: str = if cmd == "list" {
             std.json.encode(sites)
+        } else if cmd == "sites" {
+            sites_summary(root_dir, sites.view_of())
         } else if cmd == "blueprints" {
             // Not in the JSON: a skipped file must not hide the blueprints that work
             for e in bp_errors {
@@ -303,6 +305,20 @@ pub fn main() -> u8 {
             }
             match imported {
                 .Ok(site) => std.json.encode(site)
+                .Err(problem) => {
+                    action_failed = true
+                    "{\"ok\":false,\"message\":${std.json.encode(problem)}}"
+                }
+            }
+        } else if cmd == "link-folder" {
+            let name = if args.len() > 2 && args[2].starts_with("name=") { args[2][5u64..args[2].len()].clone() } else { "" }
+            let linked: Result<Site, str> = if args.len() == 2 || (args.len() == 3 && args[2].starts_with("name=")) {
+                link_folder(root_dir, sites.view_of(), args[1], name, listening_ports().view_of())
+            } else {
+                .Err("Use: siteforge link-folder <folder> [name=<name>]")
+            }
+            match linked {
+                .Ok(site) => linked_summary(root_dir, site)
                 .Err(problem) => {
                     action_failed = true
                     "{\"ok\":false,\"message\":${std.json.encode(problem)}}"

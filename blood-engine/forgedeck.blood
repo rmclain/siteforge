@@ -1,0 +1,119 @@
+namespace siteforge
+
+// ForgeDeck (a Mac app that keeps a portfolio of products) adds a site's folder as a product when
+// asked: `forgedeck product add <folder>`, the same as its Add Product sheet. ForgeDeck must be open.
+
+/// The group ForgeDeck puts a site in.
+const FORGEDECK_GROUP: str = "Sites"
+
+/// Finds ForgeDeck's command line, also when SiteForge was opened from Finder, and runs it with
+/// the arguments after the script. Prints the exit status on the first line, then what it said.
+const FORGEDECK_SCRIPT: str = "for f in \"$$HOME/.local/bin/forgedeck\" /opt/homebrew/bin/forgedeck /usr/local/bin/forgedeck /Applications/ForgeDeck.app/Contents/MacOS/ForgeDeck \"$$HOME/Applications/ForgeDeck.app/Contents/MacOS/ForgeDeck\"; do\n  if [ -x \"$$f\" ]; then out=$$(\"$$f\" \"$$@\" 2>&1 </dev/null); code=$$?; printf '%s\\n%s' \"$$code\" \"$$out\"; exit 0; fi\ndone\nprintf '127\\nForgeDeck is not installed. Get it from https://github.com/rmclain/forgedeck/releases'\n"
+
+fn forgedeck_actions(site: Site) -> Vec<ServiceAction> {
+    let _ = site
+    [ServiceAction { id: "add-to-forgedeck", label: "Add to ForgeDeck", group: "ForgeDeck", description: "Adds the site's code folder to ForgeDeck as a product in its ${FORGEDECK_GROUP} group, so its agents, plans and Git are there too. ForgeDeck must be open. A folder ForgeDeck already has keeps its product." }]
+}
+
+/// The folder ForgeDeck knows the site by: the folder it runs in place, its clone, or its app folder.
+pub fn site_code_folder(root_dir: str, site: Site) -> str {
+    let site_root = std.path.join(root_dir, site.id)
+    if site.repo is .Some(repo) {
+        return if repo.linked.is_empty() { std.path.join(site_root, repo.folder) } else { repo.linked.clone() }
+    }
+    std.path.join(site_root, "app")
+}
+
+/// The arguments of `forgedeck` that add `folder` as the product `name`.
+pub fn forgedeck_add_args(folder: str, name: str) -> Vec<str> {
+    ["product", "add", folder.clone(), "--name", name.clone(), "--group", FORGEDECK_GROUP]
+}
+
+/// What the script printed, as an outcome: ForgeDeck's own sentence, without its "error: ".
+pub fn forgedeck_outcome(printed: str) -> ActionOutcome {
+    let lines = printed.split("\n")
+    let ok = lines.len() > 0 && lines[0].trim() == "0"
+    let rest: Vec<str> = []
+    for i in 1..lines.len() {
+        rest.push(lines[i].clone())
+    }
+    let said = std.text.join(rest, "\n").trim().clone()
+    let message = if said.starts_with("error: ") { said[7u64..said.len()].clone() } else { said.clone() }
+    if message.is_empty() {
+        return ActionOutcome { ok: ok, message: if ok { "Added to ForgeDeck" } else { "ForgeDeck did not answer" } }
+    }
+    ActionOutcome { ok: ok, message: message }
+}
+
+/// Runs add-to-forgedeck, or returns .None for other actions.
+fn run_forgedeck_action(root_dir: str, site: Site, action: ServiceAction) -> Option<ActionOutcome> needs { std.sys.Process } {
+    if action.id != "add-to-forgedeck" {
+        return .None
+    }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push(FORGEDECK_SCRIPT.clone())
+    cmd.args.push("forgedeck")
+    for a in forgedeck_add_args(site_code_folder(root_dir, site), site.name) {
+        cmd.args.push(a.clone())
+    }
+    cmd.timeout_ns = 60000000000u64
+    let printed = try {
+        std.sys.Process.run(cmd)?.stdout
+    } catch {
+        std.sys.IoError { .. } => "1\nCould not run ForgeDeck"
+        std.sys.Nonzero { .. } => "1\nCould not run ForgeDeck"
+    }
+    .Some(forgedeck_outcome(printed))
+}
+
+/// A site as other apps, such as ForgeDeck, see it: no passwords, no database settings.
+@derive(std.Json, Eq)
+pub struct SiteForOtherApps {
+    pub site_id: str
+    pub name: str
+    pub url: str
+    pub status: str
+    pub stack: str
+    /// The folder of the site's code; see site_code_folder.
+    pub code_folder: str
+    /// The folder the site runs in place, or "".
+    pub linked: str
+    /// owner/repo on GitHub, or "".
+    pub repo: str
+}
+
+pub fn site_for_other_apps(root_dir: str, site: Site, router_mode: str) -> SiteForOtherApps {
+    let linked = ""
+    let repo = ""
+    if site.repo is .Some(r) {
+        linked = r.linked.clone()
+        repo = r.full_name.clone()
+    }
+    SiteForOtherApps {
+        site_id: site.id.clone()
+        name: site.name.clone()
+        url: site_url(site, router_mode)
+        status: site.status.clone()
+        stack: site.stack.clone()
+        code_folder: site_code_folder(root_dir, site)
+        linked: linked
+        repo: repo
+    }
+}
+
+/// `siteforge sites`: every site as a SiteForOtherApps, for ForgeDeck and other apps.
+pub fn sites_summary(root_dir: str, sites: [Site]) -> str needs { std.sys.Fs } {
+    let mode = load_settings(root_dir).router_mode
+    let out: Vec<SiteForOtherApps> = []
+    for site in sites {
+        out.push(site_for_other_apps(root_dir, site, mode))
+    }
+    std.json.encode(out)
+}
+
+/// What `siteforge link-folder` prints for the site it made.
+pub fn linked_summary(root_dir: str, site: Site) -> str needs { std.sys.Fs } {
+    let summary = site_for_other_apps(root_dir, site, load_settings(root_dir).router_mode)
+    "{\"ok\":true,\"site\":${std.json.encode(summary)},\"message\":${std.json.encode("Made ${site.name}, which runs ${summary.linked} where it is. Start it with: siteforge start ${site.id}")}}"
+}

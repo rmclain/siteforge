@@ -329,6 +329,9 @@ fn draw_secret(s: MacAppState, mut v: ui.View<AppMsg>, name: str, secret: str, t
 /// What Confirm Delete is about to do.
 fn delete_warning(site: Site) -> str {
     if site.repo is .Some(repo) {
+        if !repo.linked.is_empty() {
+            return "This deletes the site's containers, its database and its SiteForge folder. ${visible_text(repo.linked)} stays as it is. It cannot be undone."
+        }
         "This deletes the site's folder, its database and the clone of ${visible_text(repo.full_name)}, with every commit you have not pushed. It cannot be undone."
     } else {
         "This deletes the site's folder and its database. It cannot be undone."
@@ -355,7 +358,12 @@ fn draw_site_overview(s: MacAppState, site: Site, mut v: ui.View<AppMsg>, t: The
         draw_fact(mut v, "Web server", web_server_text(site.web_server), t, st)
         draw_fact(mut v, "Database", db_text(site.db_engine), t, st)
         if site.repo is .Some(repo) {
-            draw_fact(mut v, "Repository", if repo.subdir.is_empty() { repo.full_name.clone() } else { "${repo.full_name}, folder ${repo.subdir}" }, t, st)
+            if !repo.linked.is_empty() {
+                draw_fact(mut v, "Runs in place", if repo.subdir.is_empty() { repo.linked.clone() } else { "${repo.linked}, folder ${repo.subdir}" }, t, st)
+            }
+            if !repo.full_name.is_empty() {
+                draw_fact(mut v, "Repository", if repo.subdir.is_empty() { repo.full_name.clone() } else { "${repo.full_name}, folder ${repo.subdir}" }, t, st)
+            }
             draw_fact(mut v, "Branch", if repo.branch.is_empty() { "None: it is on a single commit" } else { repo.branch.clone() }, t, st)
             if runs_own_dockerfile(site) {
                 draw_fact(mut v, "Code changes", "Rebuild the site to show them", t, st)

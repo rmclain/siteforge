@@ -1,0 +1,122 @@
+namespace siteforge
+
+/// A WordPress plugin folder at `dir`, cloned from `origin` when it is not "".
+fn plugin_folder(dir: str, origin: str) needs { std.sys.Fs } {
+    assert write_file("${dir}/tools.php", PLUGIN_FILE)
+    if !origin.is_empty() {
+        assert write_file("${dir}/.git/HEAD", "ref: refs/heads/main\n")
+        assert write_file("${dir}/.git/config", "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = ${origin}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n")
+    }
+}
+
+fn linked_site(dir: str) -> Site needs { std.sys.Fs, std.sys.Random } {
+    let none: Vec<Site> = []
+    match plan_linked_site("/ws", none.view_of(), dir, "", []) {
+        .Ok(site) => site.clone()
+        .Err(_) => {
+            assert false
+            default_sites()[0].clone()
+        }
+    }
+}
+
+test "origin_repo reads the GitHub repository of a clone's origin" {
+    provide { std.sys.MemFs } {
+        plugin_folder("/mem/o-https", "https://github.com/acme/shop-tools.git")
+        assert origin_repo("/mem/o-https") == "acme/shop-tools"
+        plugin_folder("/mem/o-ssh", "git@github.com:acme/shop.git")
+        assert origin_repo("/mem/o-ssh") == "acme/shop"
+        plugin_folder("/mem/o-elsewhere", "https://gitlab.com/acme/shop.git")
+        assert origin_repo("/mem/o-elsewhere") == ""
+        plugin_folder("/mem/o-none", "")
+        assert origin_repo("/mem/o-none") == ""
+    }
+}
+
+test "a folder run in place keeps its path, mounts through the link, and has no git actions that change it" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        plugin_folder("/mem/Projects/shop-tools", "https://github.com/acme/shop-tools")
+        let site = linked_site("/mem/Projects/shop-tools")
+        let repo = site.repo ?? SiteRepo { full_name: "", branch: "", folder: "", subdir: "", kind: "", slug: "" }
+        assert repo.linked == "/mem/Projects/shop-tools" && repo.full_name == "acme/shop-tools" && repo.branch == "main"
+        assert site.name == "shop-tools"
+        // The containers see the link in the site's folder, as with a clone
+        assert generate_compose_yaml(site).contains("- \"./repo:/var/www/html/wp-content/plugins/shop-tools\"\n")
+        // Agents are sent to the folder itself
+        let layout = compute_site_layout("/ws", site)
+        assert layout.primary_code_dir == "/mem/Projects/shop-tools"
+        assert layout.agent_instructions.contains("runs the folder /mem/Projects/shop-tools where it is")
+        let ids = action_ids(site_actions(site).view_of())
+        assert ids.contains("open-github") && !ids.contains("repo-pull") && !ids.contains("repo-branch") && !ids.contains("repo-status")
+        assert delete_warning(site).contains("/mem/Projects/shop-tools stays as it is")
+    }
+}
+
+test "a folder without a GitHub origin runs in place without GitHub actions" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        plugin_folder("/mem/Projects/local-only", "")
+        let site = linked_site("/mem/Projects/local-only")
+        let ids = action_ids(site_actions(site).view_of())
+        assert !ids.contains("open-github") && ids.contains("add-to-forgedeck")
+    }
+}
+
+test "SiteForge refuses to run its own folder, a folder that holds it, a file, or a folder already run" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let none: Vec<Site> = []
+        plugin_folder("/mem/home/Projects/app", "")
+        assert write_file("/mem/home/SiteForge/sites.json", "[]")
+        assert link_problem("/mem/home/SiteForge", none.view_of(), "/mem/home/Projects/app").is_none()
+        assert link_problem("/mem/home/SiteForge", none.view_of(), "/mem/home").is_some()
+        assert link_problem("/mem/home/SiteForge", none.view_of(), "/").is_some()
+        assert link_problem("/mem/home/SiteForge", none.view_of(), "/mem/home/SiteForge/shop/app").is_some()
+        assert link_problem("/mem/home/SiteForge", none.view_of(), "/mem/home/Projects/app/tools.php").is_some()
+        assert link_problem("/mem/home/SiteForge", none.view_of(), "/mem/home/Projects/missing").is_some()
+        let site = linked_site("/mem/home/Projects/app")
+        let taken: Vec<Site> = [site.clone()]
+        assert (link_problem("/mem/home/SiteForge", taken.view_of(), "/mem/home/Projects/app") ?? "").contains("already runs")
+    }
+}
+
+test "ForgeDeck gets the folder a site's code is in" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        plugin_folder("/mem/Projects/shop-tools", "")
+        let linked = linked_site("/mem/Projects/shop-tools")
+        assert site_code_folder("/ws", linked) == "/mem/Projects/shop-tools"
+        let clone = linked.clone()
+        if clone.repo is .Some(repo) {
+            let moved = repo.clone()
+            moved.linked = ""
+            clone.repo = .Some(moved)
+        }
+        assert site_code_folder("/ws", clone) == "/ws/${clone.id}/repo"
+        let plain = made_site(NewSiteRequest { name: "Blog", stack: "static" }, [])
+        assert site_code_folder("/ws", plain) == "/ws/blog/app"
+        assert forgedeck_add_args("/a b/c", "My Site") == ["product", "add", "/a b/c", "--name", "My Site", "--group", "Sites"]
+    }
+}
+
+test "what ForgeDeck answers becomes the action's message" {
+    let added = forgedeck_outcome("0\nAdded Shop (shop) from /Users/me/shop.")
+    assert added.ok && added.message == "Added Shop (shop) from /Users/me/shop."
+    let refused = forgedeck_outcome("1\nerror: ForgeDeck is not running. Open it, then try again.")
+    assert !refused.ok && refused.message == "ForgeDeck is not running. Open it, then try again."
+    let missing = forgedeck_outcome("127\nForgeDeck is not installed. Get it from https://github.com/rmclain/forgedeck/releases")
+    assert !missing.ok && missing.message.contains("not installed")
+    assert !forgedeck_outcome("").ok
+}
+
+test "the list for other apps has no passwords" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        plugin_folder("/mem/Projects/shop-tools", "https://github.com/acme/shop-tools")
+        let site = linked_site("/mem/Projects/shop-tools")
+        let sites: Vec<Site> = [site.clone()]
+        let text = sites_summary("/ws", sites.view_of())
+        assert !site.db_password.is_empty() && !text.contains(site.db_password)
+        assert !text.contains("password")
+        let parsed = std.json.decode<Vec<SiteForOtherApps>>(text)?
+        assert parsed.len() == 1 && parsed[0].linked == "/mem/Projects/shop-tools" && parsed[0].repo == "acme/shop-tools"
+        assert parsed[0].code_folder == "/mem/Projects/shop-tools" && parsed[0].url.contains("localhost")
+        assert linked_summary("/ws", site).contains("\"ok\":true")
+    }
+}

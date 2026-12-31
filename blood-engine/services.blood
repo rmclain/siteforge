@@ -223,6 +223,9 @@ pub fn site_actions(site: Site) -> Vec<ServiceAction> {
     for a in repo_actions(site) {
         actions.push(a.clone())
     }
+    for a in forgedeck_actions(site) {
+        actions.push(a.clone())
+    }
     actions
 }
 
@@ -569,7 +572,7 @@ pub fn run_site_action(root_dir: str, mut site: Site, action_id: str, args: [Act
     if args_problem(action, args) is .Some(problem) {
         return refused(problem)
     }
-    let only_looks = action_id == "logs" || action_id == "open-site" || action_id == "open-mail" || action_id == "open-port" || action_id == "open-github" || action_id == "reveal-folder" || action_id == "save-as-blueprint"
+    let only_looks = action_id == "logs" || action_id == "open-site" || action_id == "open-mail" || action_id == "open-port" || action_id == "open-github" || action_id == "reveal-folder" || action_id == "save-as-blueprint" || action_id == "add-to-forgedeck"
     if !only_looks && blocking_job(root_dir, site.id) is .Some(kind) {
         return refused("The ${kind} job of ${site.name} is still running. Try again when it has finished.")
     }
@@ -583,6 +586,9 @@ pub fn run_site_action(root_dir: str, mut site: Site, action_id: str, args: [Act
         return outcome
     }
     if run_repo_action(root_dir, site, action, args) is .Some(outcome) {
+        return outcome
+    }
+    if run_forgedeck_action(root_dir, site, action) is .Some(outcome) {
         return outcome
     }
     if run_router_action(root_dir, mut site, action, args) is .Some(outcome) {
