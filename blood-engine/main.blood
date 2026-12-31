@@ -1,11 +1,10 @@
 namespace siteforge
 
-pub fn build_registry_state(root_dir: str) -> RegistryState needs { std.tasks.Tasks, std.sys.Fs } {
+pub fn build_registry_state(root_dir: str) -> RegistryState needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let sites = load_or_init_sites(root_dir)
-    let used: Vec<u64> = []
-    for s in sites {
-        used.push(s.port)
-        used.push(s.mailpit_port)
+    let used = used_host_ports(sites.view_of())
+    for p in listening_ports() {
+        used.push(p)
     }
     let next_port = allocate_next_port(used.view_of(), PORT_MIN)
     let conflicts = detect_port_conflicts(sites.view_of())
@@ -13,28 +12,174 @@ pub fn build_registry_state(root_dir: str) -> RegistryState needs { std.tasks.Ta
         app_name: "SiteForge"
         engine_version: "0.2.0"
         worker_width: std.tasks.Tasks.width()
-        router_mode: "standard"
+        router_mode: load_settings(root_dir).router_mode
         port_min: PORT_MIN
         port_blacklist: [PORT_BLACKLIST_CHROME_NAT]
         next_available_port: next_port
         port_conflicts: move conflicts
         sites: move sites
-        blueprints: default_blueprints()
+        blueprints: all_blueprints(root_dir).0
     }
 }
 
-pub fn run_mcp_stdio_loop(root_dir: str, mut sites: Vec<Site>, blueprints: [Blueprint]) needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
-    let lines = input.lines()
-    for line in lines {
-        if handle_mcp_request_stateful(line, root_dir, mut sites, blueprints) is .Some(resp) {
-            std.sys.Stdio.write_out("${resp}\n")?
+/// Reads `key=value` words. Returns the reason instead when a word has no '='.
+fn parse_action_args(words: [str]) -> Result<Vec<ActionArg>, str> {
+    let parsed: Vec<ActionArg> = []
+    for word in words {
+        let at = word.find("=") catch {
+            std.NotFound { .. } => return .Err("'${word}' is not key=value")
+        }
+        parsed.push(ActionArg { key: word[0..at].clone(), value: word[(at + 1)..word.len()].clone() })
+    }
+    .Ok(move parsed)
+}
+
+/// Runs `siteforge github [connect|repos]`. Returns whether it worked, and the JSON to print.
+fn github_command(root_dir: str, what: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let begun = if what == "" {
+        begin_github_account(root_dir)
+    } else if what == "connect" {
+        begin_github_connect(root_dir)
+    } else if what == "repos" {
+        begin_github_repos(root_dir)
+    } else {
+        refused("Use: siteforge github, siteforge github connect or siteforge github repos")
+    }
+    let .Some(job) = begun.job else {
+        if what == "" && resolve_gh_bin().is_none() {
+            return (true, std.json.encode(github_account_without_gh()))
+        }
+        return (false, "{\"ok\":false,\"message\":${std.json.encode(begun.message)}}")
+    }
+    let shown = what != "connect"
+    while !shown && !has_ended(job) {
+        if github_connect_code(job_output(root_dir, job.id)) is .Some(code) {
+            // Not in the JSON, which only comes once the person has used the code
+            std.sys.Stdio.eprintln("Type the code ${code} at ${GITHUB_DEVICE_URL}\nWaiting for GitHub...")
+            shown = true
+        } else {
+            let polls: u64 = 1
+            job = wait_for_job(root_dir, job, mut polls)
         }
     }
+    let polls = NO_WAIT_LIMIT
+    let ended = wait_for_job(root_dir, job, mut polls)
+    let output = job_output(root_dir, ended.id)
+    if is_check(ended.kind) {
+        // The list can name private repositories
+        remove_job_files(root_dir, ended.id)
+    }
+    let ok = ended.status == "ok"
+    if what == "" {
+        return (true, std.json.encode(github_account_from_output(output)))
+    }
+    if what == "repos" && ok {
+        return (true, std.json.encode(github_repos_from_output(output)))
+    }
+    (ok, "{\"ok\":${ok},\"message\":${std.json.encode(ended.message)}}")
+}
+
+fn import_option(options: [ActionArg], key: str) -> str {
+    for o in options {
+        if o.key == key {
+            return o.value.clone()
+        }
+    }
+    ""
+}
+
+const IMPORT_USAGE: str = "Use: siteforge import <owner/repo or address> [name=] [branch=] [project=<number>] [blueprint=<id>] [detect=only]"
+
+/// The project that `siteforge import` makes the site from.
+fn wanted_project(import: RepoImport, number: str, blueprint: Option<Blueprint>) -> Result<RepoProject, str> {
+    if blueprint is .Some(bp) {
+        return .Ok(manual_repo_project(bp))
+    }
+    if import.projects.is_empty() {
+        return .Err("SiteForge does not recognise this project. Say how to run it with blueprint=<id>: siteforge blueprints lists them, and the README.md in the blueprints folder says how to write one")
+    }
+    let n = std.num.parse_u64(if number.is_empty() { "1" } else { number }) catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+    if n == 0 || n > import.projects.len() {
+        return .Err("project= must be a number from 1 to ${import.projects.len()}")
+    }
+    .Ok(import.projects[n - 1].clone())
+}
+
+fn failed(message: str) -> (bool, str) {
+    (false, "{\"ok\":false,\"message\":${std.json.encode(message)}}")
+}
+
+/// Runs `siteforge import <repo> [key=value...]`. Returns whether it worked, and the JSON to
+/// print; what it finds and does meanwhile goes to the terminal at once.
+fn import_command(root_dir: str, words: [str]) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if words.is_empty() {
+        return failed(IMPORT_USAGE)
+    }
+    let options = match parse_action_args(words[1..words.len()]) {
+        .Ok(parsed) => parsed.clone()
+        .Err(problem) => return failed("${problem}. ${IMPORT_USAGE}")
+    }
+    let detect = import_option(options.view_of(), "detect")
+    for o in options {
+        if !is_one_of(o.key, ["name", "branch", "project", "blueprint", "detect"]) || (o.key == "detect" && detect != "only") {
+            return failed(IMPORT_USAGE)
+        }
+    }
+    let blueprint_id = import_option(options.view_of(), "blueprint")
+    let blueprint: Option<Blueprint> = .None
+    for bp in all_blueprints(root_dir).0 {
+        if bp.id == blueprint_id {
+            blueprint = .Some(bp.clone())
+        }
+    }
+    if !blueprint_id.is_empty() && blueprint.is_none() {
+        return failed("There is no blueprint '${blueprint_id}'. siteforge blueprints lists them")
+    }
+
+    let (id, begun) = begin_repo_clone(root_dir, words[0], import_option(options.view_of(), "branch"))
+    let .Some(job) = begun.job else {
+        return failed(begun.message)
+    }
+    std.sys.Stdio.eprintln(begun.message)
+    let polls = NO_WAIT_LIMIT
+    let cloned = wait_for_job(root_dir, job, mut polls)
+    let found: Option<RepoImport> = if cloned.status == "ok" { read_repo_import(root_dir, id) } else { .None }
+    let .Some(import) = found else {
+        drop_repo_import(root_dir, id)
+        return failed(if cloned.status == "ok" { "The clone is gone. Import it again" } else { cloned.message })
+    }
+    std.sys.Stdio.eprintln("${cloned.message}\n${import_summary(import)}")
+    if detect == "only" {
+        drop_repo_import(root_dir, id)
+        return (true, std.json.encode(import.projects))
+    }
+    // Read now: other sites can have been made during the clone
+    let sites = load_or_init_sites(root_dir)
+    let made: Result<Site, str> = match wanted_project(import, import_option(options.view_of(), "project"), blueprint) {
+        .Ok(project) => create_repo_site(root_dir, sites.view_of(), import, project, NewSiteRequest { name: import_option(options.view_of(), "name") })
+        .Err(problem) => .Err(problem.clone())
+    }
+    // The command cannot take up an import again, so nothing is left behind
+    drop_repo_import(root_dir, id)
+    let site = match made {
+        .Ok(created) => created.clone()
+        .Err(problem) => return failed(problem)
+    }
+    std.sys.Stdio.eprintln("Created the site ${site.id}. Starting it...")
+    let ended = run_action_and_wait(root_dir, mut site, "start", [], mut polls)
+    let message = if ended.ok { ended.message.clone() } else { "${ended.message}. The site ${site.id} is there; try again with: siteforge start ${site.id}" }
+    let address = site_url(site, load_settings(root_dir).router_mode)
+    if ended.ok {
+        std.sys.Stdio.eprintln("${site.name} is at ${address}")
+    }
+    (ended.ok, "{\"ok\":${ended.ok},\"message\":${std.json.encode(message)},\"site_id\":${std.json.encode(site.id)},\"address\":${std.json.encode(address)}}")
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, pty.PtySys, std.os.Libc } {
         let args = std.os.args()
         if args.len() == 0 || args[0] == "gui" {
             return run_native_mac_app()
@@ -42,56 +187,129 @@ pub fn main() -> u8 {
         let root_dir = default_workspace_root()
         let cmd = args[0]
         let sites = load_or_init_sites(root_dir)
-        let bps = default_blueprints()
+        write_blueprints_readme(root_dir)
+        let (bps, bp_errors) = all_blueprints(root_dir)
 
+        let action_failed = false
         let out: str = if cmd == "list" {
             std.json.encode(sites)
+        } else if cmd == "blueprints" {
+            // Not in the JSON: a skipped file must not hide the blueprints that work
+            for e in bp_errors {
+                std.sys.Stdio.eprintln(e)
+            }
+            std.json.encode(bps)
+        } else if cmd == "delete-blueprint" {
+            let id = if args.len() > 1 { args[1] } else { "" }
+            let deleted = delete_blueprint(root_dir, id)
+            action_failed = !deleted
+            let msg = if deleted { "Deleted the blueprint '${id}'" } else { "There is no custom blueprint '${id}' to delete" }
+            "{\"ok\":${deleted},\"message\":${std.json.encode(msg)}}"
         } else if cmd == "health" {
-            std.json.encode(health_check_all(sites.view_of()))
+            std.json.encode(health_check_all(root_dir, sites.view_of()))
         } else if cmd == "dns" {
             std.json.encode(validate_system_dns(root_dir, sites.view_of()))
-        } else if cmd == "start" {
-            let site_id = if args.len() > 1 { args[1] } else { "wp-editorial" }
+        } else if cmd == "start" || cmd == "stop" || cmd == "restart" || cmd == "rebuild" {
+            let site_id = if args.len() > 1 { args[1] } else { "" }
             if find_site(sites.view_of(), site_id) is .Some(site) {
-                let (ok, msg) = run_site_container_lifecycle(root_dir, site, true)
-                "{\"ok\":${ok},\"message\":${std.json.encode(msg)}}"
-            } else {
-                "{\"ok\":false,\"error\":\"unknown site_id\"}"
-            }
-        } else if cmd == "stop" {
-            let site_id = if args.len() > 1 { args[1] } else { "wp-editorial" }
-            if find_site(sites.view_of(), site_id) is .Some(site) {
-                let (ok, msg) = run_site_container_lifecycle(root_dir, site, false)
-                "{\"ok\":${ok},\"message\":${std.json.encode(msg)}}"
+                let copy = site.clone()
+                let polls = NO_WAIT_LIMIT
+                let ended = run_action_and_wait(root_dir, mut copy, cmd, [], mut polls)
+                "{\"ok\":${ended.ok},\"message\":${std.json.encode(ended.message)}}"
             } else {
                 "{\"ok\":false,\"error\":\"unknown site_id\"}"
             }
         } else if cmd == "delete" {
             let site_id = if args.len() > 1 { args[1] } else { "" }
             if find_site(sites.view_of(), site_id) is .Some(site) {
-                let (ok, msg) = delete_site_on_disk(root_dir, site)
-                let kept: Vec<Site> = []
-                for s in sites {
-                    if s.id != site_id {
-                        kept.push(s.clone())
-                    }
-                }
-                let _ = save_site_registry(root_dir, kept.view_of())
-                "{\"ok\":${ok},\"message\":${std.json.encode(msg)}}"
+                let copy = site.clone()
+                let polls = NO_WAIT_LIMIT
+                let ended = delete_and_wait(root_dir, mut copy, mut polls)
+                "{\"ok\":${ended.ok},\"message\":${std.json.encode(ended.message)}}"
             } else {
                 "{\"ok\":false,\"error\":\"unknown site_id\"}"
             }
-        } else if cmd == "provision-all" {
-            std.json.encode(batch_provision(sites.view_of()))
-        } else if cmd == "automate" {
-            let site_id = if args.len() > 1 { args[1] } else { "wp-editorial" }
-            if find_site(sites.view_of(), site_id) is .Some(site) {
-                std.json.encode(run_parallel_automation(site))
+        } else if cmd == "actions" || cmd == "action" {
+            let site_id = if args.len() > 1 { args[1] } else { "" }
+            if find_site(sites.view_of(), site_id) is .Some(found) {
+                if cmd == "actions" {
+                    std.json.encode(site_actions_with_files(root_dir, found))
+                } else {
+                    let site = found.clone()
+                    let words: Vec<str> = []
+                    for i in 3..args.len() {
+                        words.push(args[i].clone())
+                    }
+                    let polls = NO_WAIT_LIMIT
+                    let ended = match parse_action_args(words.view_of()) {
+                        .Err(problem) => refused(problem)
+                        .Ok(parsed) => run_action_and_wait(root_dir, mut site, if args.len() > 2 { args[2] } else { "" }, parsed.view_of(), mut polls)
+                    }
+                    action_failed = !ended.ok
+                    std.json.encode(ended)
+                }
             } else {
-                "{\"error\":\"unknown site_id\"}"
+                action_failed = true
+                "{\"ok\":false,\"error\":\"unknown site_id\"}"
+            }
+        } else if cmd == "ports" {
+            let site_id = if args.len() > 1 { args[1] } else { "" }
+            if find_site(sites.view_of(), site_id) is .Some(site) {
+                std.json.encode(discover_site_ports(root_dir, site))
+            } else {
+                action_failed = true
+                "{\"ok\":false,\"error\":\"unknown site_id\"}"
+            }
+        } else if cmd == "router" || cmd == "trust-ca" {
+            let begun = if cmd == "trust-ca" {
+                trust_router_ca(root_dir)
+            } else if args.len() > 1 {
+                set_router_mode(root_dir, sites.view_of(), args[1])
+            } else {
+                ensure_router(root_dir, sites.view_of())
+            }
+            if begun.job is .Some(job) {
+                let polls = NO_WAIT_LIMIT
+                let ended = wait_for_job(root_dir, job, mut polls)
+                begun.ok = ended.status == "ok"
+                begun.message = ended.message.clone()
+            }
+            action_failed = !begun.ok
+            "{\"ok\":${begun.ok},\"message\":${std.json.encode(begun.message)}}"
+        } else if cmd == "github" {
+            let (ok, answer) = github_command(root_dir, if args.len() > 1 { args[1] } else { "" })
+            action_failed = !ok
+            answer
+        } else if cmd == "detect" {
+            let dir = if args.len() > 1 { args[1] } else { "." }
+            if path_exists(dir) {
+                let full = std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => dir.clone() }
+                let parts = full.split("/")
+                std.json.encode(detect_repo_projects(full, parts[parts.len() - 1]))
+            } else {
+                action_failed = true
+                "{\"ok\":false,\"message\":${std.json.encode("There is no folder '${dir}'")}}"
+            }
+        } else if cmd == "import" {
+            let (ok, answer) = import_command(root_dir, args.view_of()[1..args.len()])
+            action_failed = !ok
+            answer
+        } else if cmd == "import-folder" {
+            let imported: Result<Site, str> = if args.len() == 3 {
+                let full = std.sys.Fs.resolve(args[1]) catch { std.sys.IoError { .. } => args[1].clone() }
+                import_cloned_folder(root_dir, sites.view_of(), full, args[2], listening_ports().view_of())
+            } else {
+                .Err("Use: siteforge import-folder <folder of a clone> <owner/repo>")
+            }
+            match imported {
+                .Ok(site) => std.json.encode(site)
+                .Err(problem) => {
+                    action_failed = true
+                    "{\"ok\":false,\"message\":${std.json.encode(problem)}}"
+                }
             }
         } else if cmd == "compose" {
-            let site_id = if args.len() > 1 { args[1] } else { "wp-editorial" }
+            let site_id = if args.len() > 1 { args[1] } else { "" }
             if find_site(sites.view_of(), site_id) is .Some(site) {
                 generate_compose_yaml(site)
             } else {
@@ -99,11 +317,10 @@ pub fn main() -> u8 {
             }
         } else if cmd == "mcp" {
             let ok = try {
-                run_mcp_stdio_loop(root_dir, mut sites, bps.view_of())?
+                run_mcp_stdio_loop(root_dir)?
                 true
             } catch {
                 std.sys.IoError { .. } => false
-                std.Malformed { .. } => false
             }
             if ok { return 0 } else { return 1 }
         } else {
@@ -116,27 +333,6 @@ pub fn main() -> u8 {
         } catch {
             std.sys.IoError { .. } => false
         }
-        if wrote { 0 } else { 1 }
-    }
-}
-
-test "mcp stdio loop processes batched json-rpc lines with persistent disk state" {
-    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test } {
-        let root = "/mem/stdio-test"
-        let sites = load_or_init_sites(root)
-        let bps = default_blueprints()
-        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"batch_health_check\"}}\n")
-        let ok = try {
-            run_mcp_stdio_loop(root, mut sites, bps.view_of())?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-            std.Malformed { .. } => false
-        }
-        assert ok
-        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "malformed" }
-        assert out.contains("\"id\":10")
-        assert out.contains("\"id\":11")
-        assert out.contains("editorial.local")
+        if wrote && !action_failed { 0 } else { 1 }
     }
 }

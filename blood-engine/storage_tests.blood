@@ -1,0 +1,107 @@
+namespace siteforge
+
+test "scaffolds every kind of site, and later rewrites only the generated files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/siteforge-test"
+        let sites: Vec<Site> = []
+        for s in default_sites() {
+            sites.push(migrate_site(s))
+        }
+        for s in sites {
+            let res = scaffold_site_on_disk(root, s)
+            assert res.ok
+            assert res.created_files.len() >= 2
+            for f in res.created_files {
+                assert path_exists(f)
+            }
+            for f in generate_stack_files(s, "standard") {
+                assert std.sys.Fs.read_text(std.path.join(res.layout.site_root, f.rel_path))? == f.body
+            }
+            assert !res.layout.agent_instructions.is_empty()
+        }
+
+        // The person's page survives a rebuild
+        let index = "${root}/laravel-billing/app/public/index.php"
+        let compose = "${root}/laravel-billing/docker-compose.yml"
+        std.sys.write_text(index, "mine")?
+        std.sys.write_text(compose, "${COMPOSE_HEADER}\nedited")?
+        for s in sites {
+            assert scaffold_site_on_disk(root, s).ok
+        }
+        assert std.sys.Fs.read_text(index)? == "mine"
+        assert !path_exists("${root}/next-docs/app/server.mjs")
+        assert std.sys.Fs.read_text(compose)? == generate_compose_yaml(sites[1])
+
+        assert save_site_registry(root, sites.view_of())
+        let reloaded = load_or_init_sites(root)
+        assert reloaded.len() == sites.len()
+        assert reloaded[0].id == sites[0].id
+    }
+}
+
+test "scaffolding refuses a site it cannot run" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let site = default_sites()[0].clone()
+        site.db_engine = "mysql"
+        assert !scaffold_site_on_disk("/mem/x", site).ok
+        site = migrate_site(site)
+        site.stack = "rails"
+        assert !scaffold_site_on_disk("/mem/x", site).ok
+        assert !path_exists("/mem/x")
+    }
+}
+
+test "one site is changed in the registry without touching what another process saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/shared-registry"
+        let first = migrate_site(default_sites()[0])
+        let second = migrate_site(default_sites()[1])
+        assert add_site(root, first)
+        assert add_site(root, second)
+        assert !add_site(root, second)
+
+        first.xdebug_enabled = true
+        assert save_site(root, first)
+        assert load_or_init_sites(root) == [first.clone(), second.clone()]
+
+        assert remove_site(root, first.id)
+        assert remove_site(root, first.id)
+        // A deleted site does not come back
+        assert !save_site(root, first)
+        assert load_or_init_sites(root) == [second.clone()]
+
+        // A file that cannot be read is neither replaced nor moved
+        std.sys.write_text(registry_file_path(root), "{not json")?
+        assert read_registry(root).is_none()
+        assert !save_site(root, second)
+        assert !add_site(root, first)
+        assert std.sys.Fs.read_text(registry_file_path(root))? == "{not json"
+    }
+}
+
+test "save_changes writes only the fields that differ, on top of the site on disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/save-changes"
+        let before = migrate_site(default_sites()[0])
+        assert add_site(root, before)
+        let elsewhere = before.clone()
+        elsewhere.xdebug_enabled = !before.xdebug_enabled
+        elsewhere.name = "Say \"hi\""
+        elsewhere.tools_port = 10050
+        assert save_changes(root, before, elsewhere)
+
+        let after = before.clone()
+        after.installed = !before.installed
+        after.tools_port = 10060
+        after.ports.push(mail_site_port(10070))
+        assert save_changes(root, before, after)
+        let wanted = elsewhere.clone()
+        wanted.installed = after.installed
+        wanted.tools_port = 10060
+        wanted.ports = after.ports.clone()
+        assert load_or_init_sites(root) == [wanted]
+
+        assert remove_site(root, before.id)
+        assert !save_changes(root, before, after)
+    }
+}

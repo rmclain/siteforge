@@ -1,0 +1,7 @@
+namespace siteforge
+
+test "parse_action_args splits at the first '='" {
+    let parsed = parse_action_args(["command=FOO=1 env", "empty="])
+    assert parsed == .Ok([ActionArg { key: "command", value: "FOO=1 env" }, ActionArg { key: "empty", value: "" }])
+    assert parse_action_args(["oops"]).is_err()
+}

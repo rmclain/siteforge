@@ -1,0 +1,270 @@
+namespace siteforge
+
+fn php_site(stack: str) -> Site needs { std.sys.Random } {
+    let site = migrate_site(default_sites()[1])
+    site.stack = stack.clone()
+    if stack == "symfony" {
+        site.app_version = "7"
+    }
+    site.xdebug_enabled = false
+    site
+}
+
+/// An installed site with its files written and a docker binary that SiteForge can find.
+fn php_site_on_disk(root: str, stack: str) -> Site needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/usr/local/bin")?
+    std.sys.write_text("/usr/local/bin/docker", "")?
+    let site = php_site(stack)
+    site.installed = true
+    assert scaffold_site_on_disk(root, site).ok
+    site
+}
+
+test "Laravel and Symfony each have their own actions" {
+    provide { std.sys.Random.Fixed } {
+        let laravel = php_site("laravel")
+        for id in ["php-install", "set-php-version", "set-db-engine", "artisan", "migrate", "migrate-fresh", "cache-clear", "queue-worker", "composer", "toggle-xdebug"] {
+            assert wp_action(laravel, id).id == id
+        }
+        assert wp_action(laravel, "console").id == "missing"
+        assert wp_action(laravel, "migrate-fresh").destructive
+        assert wp_action(laravel, "set-db-engine").destructive
+        assert wp_action(laravel, "set-db-engine").params[0].choices == ["mysql", "postgres"]
+        let symfony = php_site("symfony")
+        for id in ["console", "migrate", "cache-clear", "composer"] {
+            assert wp_action(symfony, id).id == id
+        }
+        for id in ["artisan", "migrate-fresh", "queue-worker", "wp-admin"] {
+            assert wp_action(symfony, id).id == "missing"
+        }
+        symfony.installed = true
+        assert wp_action(symfony, "php-install").id == "missing"
+    }
+}
+
+test "merge_env replaces its keys and keeps everything else" {
+    let old = "APP_NAME=Shop\nAPP_KEY=base64:abc=\n\n# Database\nDB_CONNECTION=sqlite\n# DB_HOST=127.0.0.1\nDB_HOST_READ=x\nMAIL_HOST=a\nMAIL_HOST=b\n"
+    let new = merge_env(old, [
+        ActionArg { key: "DB_CONNECTION", value: "pgsql" }
+        ActionArg { key: "DB_HOST", value: "db" }
+        ActionArg { key: "MAIL_HOST", value: "mailpit" }
+        ActionArg { key: "DB_PASSWORD", value: "a b$$c\"" }
+    ])
+    assert new == "APP_NAME=Shop\nAPP_KEY=base64:abc=\n\n# Database\nDB_CONNECTION=pgsql\nDB_HOST=db\nDB_HOST_READ=x\nMAIL_HOST=mailpit\nDB_PASSWORD=\"a b\\$$c\\\"\"\n"
+    // The value in use is replaced, not the example in a comment above it
+    assert merge_env("# DB_HOST=x\nDB_HOST=127.0.0.1", [ActionArg { key: "DB_HOST", value: "db" }]) == "# DB_HOST=x\nDB_HOST=db\n"
+    assert merge_env("", [ActionArg { key: "DB_HOST", value: "db" }]) == "DB_HOST=db\n"
+}
+
+test "set-db-engine refuses sqlite, and rewrites app/.env with the new engine" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/php-db"
+        let site = php_site_on_disk(root, "laravel")?
+        let env_file = "${root}/laravel-billing/app/.env"
+        std.sys.write_text(env_file, "APP_KEY=keep\nDB_CONNECTION=pgsql\nDB_HOST=old\n")?
+        let bad = run_site_action(root, mut site, "set-db-engine", [ActionArg { key: "engine", value: "sqlite" }])
+        assert !bad.ok
+        assert bad.message.contains("mysql")
+        assert site.db_engine == "postgres"
+
+        let out = run_site_action(root, mut site, "set-db-engine", [ActionArg { key: "engine", value: "mysql" }])
+        assert out.ok
+        assert out.site_changed
+        assert out.message.contains("not moved")
+        assert site.db_engine == "mysql"
+        assert site.db_version == db_engine_version("mysql")
+        assert outcome_job(out).kind == "rebuild"
+        let env = std.sys.Fs.read_text(env_file)?
+        assert env.contains("APP_KEY=keep\n")
+        assert env.contains("DB_CONNECTION=mysql\nDB_HOST=db\n")
+        assert !env.contains("DATABASE_URL")
+        // The new database is empty
+        assert std.sys.Fs.read_text(job_file(root, outcome_job(out).id, "sh"))?.contains("artisan migrate --force")
+    }
+}
+
+test "queue-worker adds and removes the worker service" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/php-queue"
+        let site = php_site_on_disk(root, "laravel")?
+        let compose = "${root}/laravel-billing/docker-compose.yml"
+        assert !std.sys.Fs.read_text(compose)?.contains("queue:work")
+        assert run_site_action(root, mut site, "queue-worker", [ActionArg { key: "mode", value: "off" }]).job.is_none()
+        let on = run_site_action(root, mut site, "queue-worker", [ActionArg { key: "mode", value: "on" }])
+        assert on.site_changed
+        let yaml = std.sys.Fs.read_text(compose)?
+        assert yaml.contains("\n  worker:\n")
+        assert yaml.contains("php artisan queue:work")
+        std.sys.write_text(job_file(root, outcome_job(on).id, "exit"), "0")?
+        let off = run_site_action(root, mut site, "queue-worker", [ActionArg { key: "mode", value: "off" }])
+        assert off.site_changed
+        std.sys.write_text(job_file(root, outcome_job(off).id, "exit"), "0")?
+        assert !std.sys.Fs.read_text(compose)?.contains("queue:work")
+
+        site.installed = false
+        let early = run_site_action(root, mut site, "queue-worker", [ActionArg { key: "mode", value: "on" }])
+        assert !early.ok
+        assert early.message.contains("not installed")
+    }
+}
+
+test "the install job runs the stack's scaffold, then the blueprint's steps" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/php-install"
+        let site = php_site_on_disk(root, "laravel")?
+        site.installed = false
+        site.post_install = ["filament-user", "unknown-step"]
+        let script = php_install_script(root, site)
+        assert script.find("create-project laravel/laravel:^12 .")? < script.find("key:generate")?
+        assert script.find("artisan migrate --force")? < script.find("make:filament-user")?
+        assert script.contains("no such step")
+        assert !script.contains(site.admin_password)
+
+        let begun = begin_install(root, site)
+        assert begun.ok
+        let job = outcome_job(begun)
+        assert job.kind == "php-install"
+        assert std.sys.Fs.read_text(secret_file(root, site))? == site.admin_password
+
+        let env_file = "${root}/laravel-billing/app/.env"
+        std.sys.write_text(env_file, "APP_KEY=keep\n# DB_HOST=127.0.0.1\n")?
+        std.sys.write_text(new_app_marker(root, site), "")?
+        job.status = "failed"
+        assert settle_site_job(root, mut site, job).is_none()
+        assert !site.installed
+        assert !path_exists(secret_file(root, site))
+        // The marker stays, so that the next try goes on with SiteForge's own app
+        assert path_exists(new_app_marker(root, site))
+
+        job.status = "ok"
+        assert settle_site_job(root, mut site, job).is_none()
+        assert site.installed
+        assert !path_exists(new_app_marker(root, site))
+        assert std.sys.Fs.read_text(env_file)?.starts_with("APP_KEY=keep\nDB_HOST=db\n")
+
+        // Settled again at the next launch: the person's changes since then stay
+        std.sys.write_text(env_file, "DB_HOST=mine\n")?
+        assert settle_site_job(root, mut site, job).is_none()
+        assert std.sys.Fs.read_text(env_file)? == "DB_HOST=mine\n"
+
+        let symfony = php_install_script(root, php_site("symfony"))
+        assert symfony.contains("create-project symfony/skeleton:^7 .")
+        assert symfony.contains("composer require webapp")
+        assert symfony.contains("doctrine:migrations:migrate -n")
+        assert !symfony.contains("artisan")
+        assert php_app_env(php_site("symfony"), "standard").contains("@db:5432/app?serverVersion=16&charset=utf8\n")
+    }
+}
+
+test "an app that was already in the folder keeps its .env" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/php-existing"
+        let site = php_site_on_disk(root, "laravel")?
+        site.installed = false
+        let env_file = "${root}/laravel-billing/app/.env"
+        std.sys.write_text(env_file, "DB_HOST=mine\n")?
+        let job = outcome_job(begin_install(root, site))
+        job.status = "ok"
+        assert settle_site_job(root, mut site, job).is_none()
+        assert site.installed
+        assert std.sys.Fs.read_text(env_file)? == "DB_HOST=mine\n"
+    }
+}
+
+test "typed commands run as one quoted word, with or without their program's name" {
+    provide { std.sys.Random.Fixed } {
+        let site = php_site("laravel")
+        assert typed_command("php artisan", " php artisan about ") == "php artisan about"
+        assert typed_command("php artisan", "artisan about") == "php artisan about"
+        assert typed_command("php artisan", "about --only=drivers") == "php artisan about --only=drivers"
+        assert typed_command("php bin/console", "bin/console about") == "php bin/console about"
+        assert typed_command("composer", "composer show") == "composer show"
+        assert php_command_script("/ws", site, "php artisan tinker --execute='echo 1'", "done").contains("'php artisan tinker --execute='\\''echo 1'\\'''")
+    }
+}
+
+fn php_repo_site(stack: str) -> Site needs { std.sys.Random } {
+    let site = php_site(stack)
+    site.repo = .Some(SiteRepo { full_name: "acme/shop", branch: "main", folder: "app", subdir: "", kind: stack.clone(), slug: "shop" })
+    site
+}
+
+test "a cloned Laravel app gets packages, .env, key, tables and assets, in this order" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/php-repo"
+        let site = php_repo_site("laravel")
+        let app = "${root}/laravel-billing/app"
+        std.sys.Fs.make_dir_all("${app}/database/seeders")?
+        let bare = php_install_script(root, site)
+        // Without a package.json nothing needs Node, so its image is not built
+        assert bare.contains("app 'composer install' ||")
+        assert !bare.contains("with_node")
+        assert !bare.contains("db:seed")
+
+        std.sys.write_text("${app}/package.json", "{\"scripts\":{\"build\":\"vite build\"}}")?
+        std.sys.write_text("${app}/pnpm-lock.yaml", "")?
+        std.sys.write_text("${app}/database/seeders/DatabaseSeeder.php", "<?php")?
+        let script = php_install_script(root, site)
+        assert script.find("build setup")? < script.find("composer install")?
+        assert script.find("composer install")? < script.find("cp .env.example .env")?
+        assert script.find("cp .env.example .env")? < script.find("key:generate")?
+        assert script.find("key:generate")? < script.find("storage:link")?
+        assert script.find("storage:link")? < script.find("artisan migrate --force")?
+        assert script.find("artisan migrate --force")? < script.find("pnpm run build")?
+        // Composer scripts can call npm, and a Vite build can call artisan
+        assert script.contains("with_node() { compose --profile tools run --rm --no-deps -T ")
+        assert script.contains("COMPOSER_NO_INTERACTION=1 setup sh -c")
+        assert script.contains("corepack enable pnpm && composer install' ||")
+        assert script.contains("corepack enable pnpm && pnpm install && pnpm run build' ||")
+        assert !script.contains("app 'composer install'")
+        assert !script.contains("docker run")
+        assert script.contains("run artisan db:seed")
+        assert script.contains("migrations failed. Run Install Laravel to try again")
+        // The person's own app: nothing is created and no blueprint step or seeder runs
+        assert !script.contains("create-project")
+        assert !script.contains("php artisan db:seed")
+    }
+}
+
+test "a cloned Symfony app gets packages and migrations, but no Laravel steps" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let script = php_install_script("/mem/php-repo-sf", php_repo_site("symfony"))
+        assert script.find("composer install")? < script.find("doctrine:migrations:migrate -n")?
+        assert script.contains("if its tables are missing, run console doctrine:schema:create")
+        assert !script.contains("artisan")
+        assert !script.contains("key:generate")
+        assert !script.contains(".env.example")
+    }
+}
+
+test "a site without a repository keeps its install script" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/php-no-repo"
+        let site = php_site("laravel")
+        // What is in the folder makes no difference
+        let before = php_install_script(root, site)
+        std.sys.Fs.make_dir_all("${root}/laravel-billing/app/database/seeders")?
+        std.sys.write_text("${root}/laravel-billing/app/package.json", "{\"scripts\":{\"build\":\"vite build\"}}")?
+        std.sys.write_text("${root}/laravel-billing/app/database/seeders/DatabaseSeeder.php", "<?php")?
+        assert php_install_script(root, site) == before
+        assert before.contains("  [ -d \"$$folder/vendor\" ] || app 'composer install' || give_up \"Could not install the Composer packages of $$name\"\n  say \"$$name already has an app in its folder, so SiteForge did not create one\"\n  exit 0\nfi\n")
+        assert before.contains("app '[ -f .env ] || cp .env.example .env; grep -q '\\''^APP_KEY=.'\\'' .env || php artisan key:generate --force' ||")
+        assert !before.contains("storage:link")
+        assert !before.contains("db:seed")
+    }
+}
+
+test "SiteForge never writes the .env of a cloned app" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/php-repo-env"
+        let site = php_site_on_disk(root, "laravel")?
+        site.repo = php_repo_site("laravel").repo
+        let env_file = "${root}/laravel-billing/app/.env"
+        std.sys.write_text(env_file, "DB_HOST=mine\n")?
+        assert update_app_env(root, site)
+        assert std.sys.Fs.read_text(env_file)? == "DB_HOST=mine\n"
+        assert run_site_action(root, mut site, "set-db-engine", [ActionArg { key: "engine", value: "mysql" }]).ok
+        assert site.db_engine == "mysql"
+        assert std.sys.Fs.read_text(env_file)? == "DB_HOST=mine\n"
+    }
+}

@@ -1,0 +1,21 @@
+namespace siteforge
+
+test "health on a stopped site reports no container and no HTTP status" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let sites = default_sites()
+        sites[0].status = "running"
+        let h = check_single_site_health(sites[0])
+        assert !h.container_ok
+        assert h.http_status == 0
+        assert h.response_ms == 0
+        let health = health_check_all("/mem/health", sites.view_of())
+        assert health.len() == 4
+        for x in health {
+            assert !x.container_ok
+            assert x.http_status == 0
+            for p in x.ports {
+                assert !p.published && !p.listening
+            }
+        }
+    }
+}

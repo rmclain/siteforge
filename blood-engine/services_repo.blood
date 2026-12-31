@@ -1,0 +1,261 @@
+namespace siteforge
+
+/// What an action wants, and what the site page and MCP show of it, for a site made from a
+/// GitHub repository. Other sites have none of these.
+fn repo_actions(site: Site) -> Vec<ServiceAction> {
+    let .Some(repo) = site.repo else {
+        return []
+    }
+    [
+        ServiceAction { id: "open-github", label: "Open on GitHub", group: "GitHub", description: "Opens the page of the site's branch on GitHub." }
+        ServiceAction { id: "repo-status", label: "Compare with GitHub", group: "GitHub", description: "Fetches from GitHub and tells which branch the clone is on, how many commits it is ahead and behind, and which files are changed. It changes no files." }
+        ServiceAction { id: "repo-pull", label: "Pull", group: "GitHub", description: "Gets the new commits of the branch from GitHub. A running site then restarts and gets its packages, migrations and build. It stops when files are changed, and never merges." }
+        ServiceAction {
+            id: "repo-branch"
+            label: "Switch branch"
+            group: "GitHub"
+            description: "Switches ${repo.full_name} to another branch. A running site then restarts and gets its packages, migrations and build. It stops when files are changed."
+            params: [ActionParam { key: "branch", label: "Branch", kind: "text" }]
+        }
+    ]
+}
+
+/// Jobs that change the files of the clone.
+fn is_repo_work(kind: str) -> bool {
+    kind == "repo-pull" || kind == "repo-branch"
+}
+
+/// Why git would refuse `name` as a branch, or .None when it is fine.
+fn branch_problem(name: str) -> Option<str> {
+    let ok = !name.is_empty() && name != "HEAD" && name != "@" && !name.starts_with("-") && !name.ends_with(".")
+    for bad in ["..", "@{", " ", "~", "^", ":", "?", "*", "[", "\\"] {
+        if name.contains(bad) {
+            ok = false
+        }
+    }
+    for i in 0..name.len() {
+        if name.byte(i) < 32u8 || name.byte(i) == 127u8 {
+            ok = false
+        }
+    }
+    for part in name.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".lock") {
+            ok = false
+        }
+    }
+    if ok { .None } else { .Some("'${name}' cannot be the name of a branch") }
+}
+
+/// The page of a branch on GitHub, or of the repository when `branch` is empty.
+fn github_page_url(full_name: str, branch: str) -> str {
+    let url = "https://github.com/${full_name}"
+    if branch.is_empty() {
+        return url
+    }
+    url.push("/tree/")
+    let digits = "0123456789ABCDEF"
+    for i in 0..branch.len() {
+        let b = branch.byte(i)
+        if is_alnum(b) || b == 45u8 || b == 46u8 || b == 47u8 || b == 95u8 {
+            url.push(branch[i..(i + 1)])
+        } else {
+            let high = (b / 16u8).to_u64()
+            let low = (b % 16u8).to_u64()
+            url.push("%${digits[high..(high + 1)]}${digits[low..(low + 1)]}")
+        }
+    }
+    url
+}
+
+fn clone_folder(root_dir: str, site: Site, repo: SiteRepo) -> str {
+    std.path.join(std.path.join(root_dir, site.id), repo.folder)
+}
+
+/// The settings of a clone that make git run a program, send the login elsewhere or write outside
+/// the clone. The site's containers can write .git/config, and their code must not run on the Mac.
+const UNSAFE_GIT_SETTINGS: str = "include\\.|includeif\\.|filter\\.|hook\\.|gpg\\.|url\\.|core\\.(worktree|gitproxy|alternaterefscommand)|gc\\.recentobjectshook|http\\.(.*\\.)?(proxy|ssl)"
+
+/// The first lines of a script that uses git on the site's clone. remote_git runs a git command
+/// with the login of the GitHub CLI and leaves its output in the file $output.
+fn repo_script_head(root_dir: str, site: Site, repo: SiteRepo, has_gh: bool) -> str {
+    let out = git_script_head(has_gh)
+    out.push("name=${shell_quote(site.name)}\nrepo=${shell_quote(repo.full_name)}\nclone=${shell_quote(clone_folder(root_dir, site, repo))}\n")
+    out.push("[ -d \"$$clone/.git\" ] && [ ! -L \"$$clone/.git\" ] || give_up \"The clone of $$repo is not in $$clone any more\"\n")
+    out.push("unsafe=$$(git -C \"$$clone\" config --list --show-scope --name-only --includes | grep -iE ${shell_quote("^(local|worktree)[[:space:]]+(${UNSAFE_GIT_SETTINGS})")} | head -n 1 | cut -f 2)\n")
+    out.push("[ -z \"$$unsafe\" ] || give_up \"The clone has its own git setting $$unsafe, which can run programs on this Mac or change where git reads and writes, so SiteForge does not use git on it. Use git in Terminal, or remove the setting from $$clone/.git/config\"\n")
+    // Also keeps addresses such as ext::, which run a command, from working
+    out.push("export GIT_ALLOW_PROTOCOL=https:ssh\n")
+    out.push("output=$$(mktemp) || give_up 'Could not make a temporary file'\ntrap 'rm -f \"$$output\"' EXIT\n")
+    out.push("repo_git() { git -C \"$$clone\" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.quotePath=false -c submodule.recurse=false -c gc.auto=0 -c maintenance.auto=false \"$$@\"; }\n")
+    out.push("remote_git() {\n${github_git_args(has_gh)}  repo_git \"$$@\" >\"$$output\" 2>&1\n  code=$$?\n  cat \"$$output\"\n  return $$code\n}\n")
+    out.push(git_failure_functions())
+    // Submodules have a git configuration of their own, so nothing looks into them
+    out.push("changes() { GIT_OPTIONAL_LOCKS=0 repo_git status --porcelain --ignore-submodules=all \"$$@\"; }\n")
+    out.push("count_lines() { printf '%s' \"$$1\" | awk 'END { print NR }'; }\n")
+    out.push("first_files() { printf '%s\\n' \"$$1\" | awk 'NR <= 5 { printf \"%s%s\", (NR > 1 ? \", \" : \"\"), substr($$0, 4) } END { if (NR > 5) printf \" and %d more\", NR - 5 }'; }\n")
+    out.push("commits() { if [ \"$$1\" = 1 ]; then echo '1 commit'; else echo \"$$1 commits\"; fi; }\n")
+    out.push("on_branch() { repo_git symbolic-ref --quiet --short HEAD; }\n")
+    out
+}
+
+/// Shell lines for the actions that change files: they stop when tracked files are changed, and
+/// define `failed` for a git command that went wrong. Git itself refuses to overwrite a file that
+/// it does not track, such as a lockfile that npm made.
+fn repo_change_lines() -> str {
+    let out = "dirty=$$(changes --untracked-files=no) || give_up \"Could not look for changed files in the clone of $$repo\"\n"
+    out.push("[ -z \"$$dirty\" ] || give_up \"Nothing was done, because the clone of $$repo has changed files: $$(first_files \"$$dirty\"). Commit or undo the changes first\"\n")
+    out.push("old=$$(repo_git rev-parse HEAD) || give_up \"Could not read the clone of $$repo\"\n")
+    out.push("failed() {\n")
+    out.push("  if said 'no tracking information'; then give_up \"The branch $$branch follows no branch on GitHub. Push it first, or switch to another branch\"; fi\n")
+    out.push("  if said 'not possible to fast-forward|diverging branches'; then give_up \"The branch $$branch has commits that are not on GitHub, and GitHub has new ones too. Merge or rebase it with git in Terminal\"; fi\n")
+    out.push("  if said 'no such ref was fetched|find remote ref'; then give_up \"GitHub has no branch $$branch any more. Switch to another branch\"; fi\n")
+    out.push("  if said 'untracked working tree files'; then give_up \"Nothing was done, because git does not track these files and would overwrite them: $$(grep '^\t' \"$$output\" | head -n 5 | awk '{ sub(/^\\t/, \"\"); printf \"%s%s\", (NR > 1 ? \", \" : \"\"), $$0 }'). Move them away first\"; fi\n")
+    out.push("  github_failure\n  give_up \"Git could not do it: $$(why)\"\n}\n")
+    out.push("submodule_note() {\n  if repo_git diff-tree -r \"$$old\" HEAD | grep -qE '^:[0-7]+ 160000 '; then echo '. Its submodules changed too: run git submodule update --init --recursive in the clone'; fi\n}\n")
+    out
+}
+
+/// The beginning of the last line of a job that found nothing new, so that the site can stay as
+/// it is.
+const NOTHING_NEW: str = "Already "
+
+fn pull_script(root_dir: str, site: Site, repo: SiteRepo, has_gh: bool) -> str {
+    let out = repo_script_head(root_dir, site, repo, has_gh)
+    out.push("branch=$$(on_branch) || give_up \"The clone of $$repo is on a single commit, not on a branch. Switch to a branch first\"\n")
+    out.push(repo_change_lines())
+    out.push("say \"Pulling $$branch of $$repo\"\n")
+    // Whatever the person's own settings say about pulling
+    out.push("remote_git -c pull.rebase=false -c merge.autoStash=false pull --ff-only || failed\n")
+    out.push("count=$$(repo_git rev-list --count \"$$old..HEAD\") || give_up \"Could not read the clone of $$repo\"\n")
+    out.push("if [ \"$$count\" = 0 ]; then say \"${NOTHING_NEW}up to date: $$branch has every commit GitHub has\"; exit 0; fi\n")
+    out.push("say \"Pulled $$(commits \"$$count\") into $$branch$$(submodule_note)\"\n")
+    out
+}
+
+fn branch_script(root_dir: str, site: Site, repo: SiteRepo, branch: str, has_gh: bool) -> str {
+    let out = repo_script_head(root_dir, site, repo, has_gh)
+    out.push("branch=${shell_quote(branch)}\n")
+    out.push(repo_change_lines())
+    out.push("say \"Fetching $$repo\"\nremote_git fetch origin || failed\n")
+    out.push("if [ \"$$(on_branch)\" = \"$$branch\" ]; then say \"${NOTHING_NEW}on $$branch\"; exit 0; fi\n")
+    out.push("if repo_git show-ref --verify --quiet \"refs/heads/$$branch\"; then\n  remote_git switch --no-guess \"$$branch\" || failed\n")
+    out.push("elif repo_git show-ref --verify --quiet \"refs/remotes/origin/$$branch\"; then\n  remote_git switch --create \"$$branch\" --track \"origin/$$branch\" || failed\n")
+    out.push("else\n  give_up \"$$repo has no branch '$$branch'\"\nfi\n")
+    out.push("behind=$$(repo_git rev-list --count 'HEAD..@{upstream}' 2>/dev/null) || behind=0\nnote=\n")
+    out.push("[ \"$$behind\" = 0 ] || note=\". It is $$(commits \"$$behind\") behind GitHub: pull to get them\"\n")
+    out.push("say \"Switched to $$branch$$note$$(submodule_note)\"\n")
+    out
+}
+
+fn repo_status_script(root_dir: str, site: Site, repo: SiteRepo, has_gh: bool) -> str {
+    let out = repo_script_head(root_dir, site, repo, has_gh)
+    out.push("say \"Fetching $$repo\"\nstale=\nremote_git fetch origin || stale='. GitHub could not be asked, so this is from the last time'\n")
+    out.push("GIT_OPTIONAL_LOCKS=0 repo_git status --short --branch --ignore-submodules=all\n")
+    out.push("branch=$$(on_branch) || branch=\"The single commit $$(repo_git rev-parse --short HEAD)\"\n")
+    out.push("if upstream=$$(repo_git rev-parse --abbrev-ref '@{upstream}' 2>/dev/null); then\n")
+    out.push("  ahead=$$(repo_git rev-list --count '@{upstream}..HEAD')\n  behind=$$(repo_git rev-list --count 'HEAD..@{upstream}')\n")
+    out.push("  place=\"$$(commits \"$$ahead\") ahead of $$upstream and $$(commits \"$$behind\") behind\"\n")
+    out.push("else\n  place='follows no branch on GitHub'\nfi\n")
+    out.push("files=$$(changes) || give_up \"Could not look for changed files in the clone of $$repo\"\n")
+    out.push("if [ -z \"$$files\" ]; then list='no changed files'; else\n  count=$$(count_lines \"$$files\")\n")
+    out.push("  list=\"$$count changed $$([ \"$$count\" = 1 ] && echo file || echo files): $$(first_files \"$$files\")\"\nfi\n")
+    out.push("say \"$$branch: $$place, $$list$$stale\"\n")
+    out
+}
+
+/// Runs one of repo_actions, or returns .None when `action` is not one of them.
+fn run_repo_action(root_dir: str, site: Site, action: ServiceAction, args: [ActionArg]) -> Option<ActionOutcome> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let id = action.id.clone()
+    let .Some(repo) = site.repo else {
+        return .None
+    }
+    if id != "open-github" && id != "repo-status" && !is_repo_work(id) {
+        return .None
+    }
+    let clone_dir = clone_folder(root_dir, site, repo)
+    let has_clone = repo_text(clone_dir, ".git/HEAD").is_some()
+    if id == "open-github" {
+        // The person can have switched with git
+        let url = github_page_url(repo.full_name, if has_clone { checked_out_branch(clone_dir) } else { repo.branch.clone() })
+        return .Some(ActionOutcome { ok: true, message: url.clone(), open_url: .Some(url) })
+    }
+    if !has_clone {
+        return .Some(refused("The clone of ${repo.full_name} is not in ${clone_dir} any more"))
+    }
+    let has_gh = resolve_gh_bin().is_some()
+    if id == "repo-status" {
+        return .Some(job_outcome(root_dir, site, id, repo_status_script(root_dir, site, repo, has_gh), "Comparing ${site.name} with GitHub..."))
+    }
+    if id == "repo-pull" {
+        return .Some(job_outcome(root_dir, site, id, pull_script(root_dir, site, repo, has_gh), "Pulling ${repo.full_name}..."))
+    }
+    let branch = action_value(action, args, "branch").trim().clone()
+    if branch_problem(branch) is .Some(problem) {
+        return .Some(refused(problem))
+    }
+    .Some(job_outcome(root_dir, site, id, branch_script(root_dir, site, repo, branch, has_gh), "Switching ${site.name} to ${branch}..."))
+}
+
+/// Whether the job left other code in the clone than there was.
+fn brought_new_code(job: Job) -> bool {
+    is_repo_work(job.kind) && job.status == "ok" && !job.message.starts_with(NOTHING_NEW)
+}
+
+/// See settle_site_job. A job that failed can have come as far as switching, so the branch and
+/// the mounts are read from the clone either way.
+fn settle_repo_job(root_dir: str, mut site: Site, job: Job) -> Option<str> needs { std.sys.Fs } {
+    let .Some(saved) = site.repo else {
+        return .None
+    }
+    let repo = saved.clone()
+    let clone_dir = clone_folder(root_dir, site, repo)
+    if repo_text(clone_dir, ".git/HEAD").is_none() {
+        return .None
+    }
+    repo.branch = checked_out_branch(clone_dir)
+    repo.mounts = repo_mounts(root_dir, site)
+    if brought_new_code(job) {
+        // A site without an installation gets the new code by its restart
+        let due = site.clone()
+        repo.setup_due = true
+        due.repo = .Some(repo.clone())
+        repo.setup_due = needs_install(due)
+    }
+    let missing = repo_path(clone_dir, repo.subdir).is_none()
+    let subdir = repo.subdir.clone()
+    site.repo = .Some(repo)
+    if missing { .Some("${job.message}. The folder ${subdir}, which ${site.name} shows, is not in this branch") } else { .None }
+}
+
+/// Whether the packages, migrations and builds of new code in the clone are still to be done.
+fn setup_is_due(site: Site) -> bool {
+    if site.repo is .Some(repo) { repo.setup_due } else { false }
+}
+
+/// Shell lines that set `verb` for new_code_command, for the project in `folder`; "" when there is
+/// no new code. A composer.lock that is not in the repository comes from the first installation.
+/// New code can ask for other packages than it has, which composer install refuses, so those are
+/// chosen anew, as in a fresh clone.
+fn composer_verb_lines(site: Site, folder: str) -> str {
+    if !setup_is_due(site) {
+        return ""
+    }
+    "verb=update\n[ -z \"$$(git -C ${shell_quote(folder)} -c core.fsmonitor=false ls-files -- composer.lock)\" ] || verb=install\n"
+}
+
+/// `quoted`, a command in single quotes, with its composer install as composer $verb after new
+/// code came in.
+fn new_code_command(site: Site, quoted: str) -> str {
+    if setup_is_due(site) { std.text.join(quoted.split("composer install"), "composer '\"$$verb\"'") } else { quoted.clone() }
+}
+
+/// Restarts a running site after a job that brought new code. The end of the restart begins the
+/// installation, as after a first start, so the caller must have saved the settled site: another
+/// process can be the one that sees that end. .None when there is nothing to restart.
+fn begin_code_restart(root_dir: str, site: Site, job: Job) -> Option<ActionOutcome> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !brought_new_code(job) || !is_container_running(site.container_id) {
+        return .None
+    }
+    let (ready, script) = prepare_lifecycle(root_dir, site, "restart")
+    .Some(if ready { job_outcome(root_dir, site, "restart", script, "Restarting ${site.name} with the new code...") } else { refused(script) })
+}

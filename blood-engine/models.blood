@@ -4,6 +4,9 @@ pub const PORT_MIN: u64 = 10000
 pub const PORT_MAX: u64 = 65535
 pub const PORT_BLACKLIST_CHROME_NAT: u64 = 10080
 
+/// A site as saved in sites.json. Stack, web server, database and service fields hold ids from
+/// stacks.blood and `runtime_version` a bare version. The commands, ports and other values copied
+/// from the blueprint or stack at creation are the ones that count from then on.
 @derive(std.Json, Eq)
 pub struct Site {
     pub id: str
@@ -26,20 +29,64 @@ pub struct Site {
     pub path: str
     pub memory_mb: u64
     pub cpu_cores: u64
+    pub schema_version: u64 = 2
+    pub template: str = ""
+    pub image: str = ""
+    pub scaffold: Vec<str> = []
+    pub install_command: str = ""
+    pub dev_command: str = ""
+    pub env: Vec<ActionArg> = []
+    pub mount: str = "/app"
+    pub same_port: bool = true
+    pub admin_path: str = ""
+    pub extra_services: Vec<str> = []
+    pub db_password: str = ""
+    pub admin_user: str = "admin"
+    pub admin_password: str = ""
+    pub admin_email: str = "admin@example.test"
+    pub installed: bool = false
+    pub blueprint_id: str = ""
+    /// The blueprint's steps after the app's own installation.
+    pub post_install: Vec<str> = []
+    /// `port` and `mailpit_port` mirror the primary and mail entries.
+    pub ports: Vec<SitePort> = []
+    /// Container port the app is told to listen on once another port has been made primary; 0
+    /// while that is the primary port (see listen_port).
+    pub app_port: u64 = 0
+    /// Host port of the database browser (the open-db action); 0 until it is first opened.
+    pub tools_port: u64 = 0
+    /// Whether a Laravel site also runs a queue worker container.
+    pub queue_worker: bool = false
+    /// The repository the site was made from, whose clone is in the site's folder.
+    pub repo: Option<SiteRepo> = .None
 }
 
+/// A part of the site's folder that its web containers mount.
 @derive(std.Json, Eq)
-pub struct Blueprint {
-    pub id: str
-    pub name: str
-    pub category: str
-    pub stack: str
-    pub description: str
-    pub web_server: str
-    pub runtime_version: str
-    pub db_engine: str
-    pub db_version: str
-    pub automation_hooks: Vec<str>
+pub struct RepoMount {
+    /// Relative to the site's folder.
+    pub from: str
+    /// The full path in the container.
+    pub to: str
+}
+
+/// What a site remembers of its repository. See RepoProject for `kind`, `subdir`, `slug`,
+/// `parent_theme` and `required_plugins`.
+@derive(std.Json, Eq)
+pub struct SiteRepo {
+    pub full_name: str
+    pub branch: str
+    /// The clone's folder in the site's folder: app or repo.
+    pub folder: str
+    pub subdir: str
+    pub kind: str
+    pub slug: str
+    pub parent_theme: str = ""
+    pub required_plugins: Vec<str> = []
+    /// The mounts as last saved; writing the compose file reads them anew with repo_mounts.
+    pub mounts: Vec<RepoMount> = []
+    /// New code came in, and the installation has not run for it yet.
+    pub setup_due: bool = false
 }
 
 @derive(std.Json, Eq)
@@ -53,33 +100,8 @@ pub struct SiteHealth {
     pub db_ok: bool
     pub ssl_valid: bool
     pub response_ms: u64
-}
-
-@derive(std.Json, Eq)
-pub struct ProvisionResult {
-    pub site_id: str
-    pub domain: str
-    pub container_id: str
-    pub compose_bytes: u64
-    pub ok: bool
-    pub message: str
-}
-
-@derive(std.Json, Eq)
-pub struct AutomationStep {
-    pub name: str
-    pub ok: bool
-    pub detail: str
-    pub duration_ms: u64
-}
-
-@derive(std.Json, Eq)
-pub struct AutomationReport {
-    pub site_id: str
-    pub domain: str
-    pub worker_width: u64
-    pub steps: Vec<AutomationStep>
-    pub all_ok: bool
+    /// Empty when the check did not look at the ports one by one.
+    pub ports: Vec<LivePort> = []
 }
 
 @derive(std.Json)
@@ -94,6 +116,13 @@ pub struct RegistryState {
     pub port_conflicts: Vec<u64>
     pub sites: Vec<Site>
     pub blueprints: Vec<Blueprint>
+}
+
+/// The site's address on this Mac, without a local domain. A WordPress subdomain network needs a
+/// name: browsers find every *.localhost on this Mac, while an IP address has no subdomains.
+pub fn site_address(site: Site) -> str {
+    let host = if site.post_install.contains("multisite-init") { "localhost" } else { "127.0.0.1" }
+    "http://${host}:${site.port}"
 }
 
 /// Allocates the first available port starting at PORT_MIN (10000), skipping
@@ -122,13 +151,127 @@ pub fn allocate_next_port(used_ports: [u64], start_port: u64) -> u64 {
     }
 }
 
+/// The host ports a site holds. A site from before named ports has only the two old fields.
+pub fn site_host_ports(site: Site) -> Vec<u64> {
+    let held: Vec<u64> = []
+    if site.tools_port != 0 {
+        held.push(site.tools_port)
+    }
+    if site.ports.is_empty() {
+        held.push(site.port)
+        held.push(site.mailpit_port)
+    }
+    for p in site.ports {
+        held.push(p.host_port)
+    }
+    held
+}
+
+/// The entry every site has for its Mailpit inbox.
+pub fn mail_site_port(host_port: u64) -> SitePort {
+    SitePort { name: "mail", host_port: host_port, container_port: 8025, protocol: "http", primary: false, path: "/" }
+}
+
+/// Turns an old display label such as "Apache 2.4" or "PostgreSQL" into its id.
+fn component_id(label: str) -> str {
+    let first = for word in label.trim().split(" ") {
+        break word.clone()
+    } else {
+        ""
+    }
+    for id in ["nginx", "apache", "frankenphp", "caddy", "mysql", "mariadb", "postgres", "mongodb", "none"] {
+        if first == id || first == component_label(id) {
+            return id.clone()
+        }
+    }
+    if first == "None" { "none" } else { "" }
+}
+
+/// "PHP 8.3.14" -> "8.3", "Node 22.12" -> "22", "Static" -> "".
+fn bare_runtime_version(label: str) -> str {
+    let number = ""
+    for word in label.split(" ") {
+        if number.is_empty() && !word.is_empty() && word.byte(0) >= 48u8 && word.byte(0) <= 57u8 {
+            number = word.clone()
+        }
+    }
+    let parts = number.split(".")
+    if label.trim().starts_with("Node") || parts.len() < 2 {
+        parts[0].clone()
+    } else {
+        "${parts[0]}.${parts[1]}"
+    }
+}
+
+/// `value` if the stack lists it, else the stack's default.
+fn listed_or(choices: [str], value: str, fallback: str) -> str {
+    for c in choices {
+        if c == value {
+            return value.clone()
+        }
+    }
+    fallback.clone()
+}
+
+/// Brings a saved site to schema 2. Old files decode with schema_version 2 (the field's
+/// default), so a site without named ports is what marks an old one. Safe to run again.
+pub fn migrate_site(s: Site) -> Site needs { std.sys.Random } {
+    let out = s.clone()
+    if s.ports.is_empty() || s.schema_version < 2 {
+        out.web_server = component_id(s.web_server)
+        out.runtime_version = bare_runtime_version(s.runtime_version)
+        out.db_engine = component_id(s.db_engine)
+        let web_container_port: u64 = 80
+        if stack_spec(s.stack) is .Some(spec) {
+            out.web_server = listed_or(spec.web_servers.view_of(), out.web_server, spec.default_web_server)
+            out.runtime_version = listed_or(spec.runtime_versions.view_of(), out.runtime_version, spec.default_runtime)
+            out.db_engine = listed_or(spec.db_engines.view_of(), out.db_engine, spec.default_db_engine)
+            // The old builders could save any WordPress version, and wrong ones for other stacks
+            if s.stack != "wordpress" {
+                out.app_version = listed_or(spec.app_versions.view_of(), s.app_version, spec.default_app_version)
+            }
+            out.admin_path = spec.admin_path.clone()
+            web_container_port = spec.container_port
+        }
+        out.db_version = db_engine_version(out.db_engine)
+        // Old sites listen on a fixed container port, and Next.js ones run the generated server.mjs
+        out.same_port = false
+        if s.stack == "nextjs" && s.dev_command.is_empty() {
+            out.dev_command = OLD_NEXT_COMMAND
+        }
+        if s.ports.is_empty() {
+            out.ports = [
+                SitePort { name: "web", host_port: s.port, container_port: web_container_port, protocol: "http", primary: true, path: "/" }
+                mail_site_port(s.mailpit_port)
+            ]
+        }
+        // Their compose file always ran Redis
+        if (s.stack == "laravel" || s.stack == "symfony") && s.extra_services.is_empty() {
+            out.extra_services = ["redis"]
+        }
+        out.schema_version = 2
+    }
+    // If the random source fails the passwords stay empty, and the next load tries again
+    let _filled = try {
+        if out.db_password.is_empty() {
+            out.db_password = random_password()?
+        }
+        if out.admin_password.is_empty() {
+            out.admin_password = random_password()?
+        }
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    out
+}
+
 /// Detects duplicate ports across all managed sites (matching Local's calculatePortRequests.js).
 pub fn detect_port_conflicts(sites: [Site]) -> Vec<u64> {
     let seen: Vec<u64> = []
     let conflicts: Vec<u64> = []
     for s in sites {
-        let ports = [s.port, s.mailpit_port]
-        for p in ports {
+        for p in site_host_ports(s) {
             if seen.contains(p) {
                 if !conflicts.contains(p) {
                     conflicts.push(p)
@@ -141,248 +284,6 @@ pub fn detect_port_conflicts(sites: [Site]) -> Vec<u64> {
     conflicts
 }
 
-pub fn default_sites() -> Vec<Site> {
-    let sites: Vec<Site> = []
-    sites.push(Site {
-        id: "wp-editorial"
-        name: "Editorial Studio"
-        domain: "editorial.local"
-        stack: "wordpress"
-        app_version: "6.7"
-        status: "stopped"
-        web_server: "Apache 2.4"
-        runtime_version: "PHP 8.3"
-        db_engine: "MySQL"
-        db_version: "8.4.0"
-        port: 10000
-        mailpit_port: 10001
-        ssl_enabled: true
-        xdebug_enabled: false
-        mcp_enabled: true
-        auto_start: true
-        container_id: "sf-wp-editorial"
-        path: "~/SiteForge/wp-editorial"
-        memory_mb: 1024
-        cpu_cores: 2
-    })
-    sites.push(Site {
-        id: "laravel-billing"
-        name: "Billing API"
-        domain: "billing.local"
-        stack: "laravel"
-        app_version: "11"
-        status: "stopped"
-        web_server: "FrankenPHP"
-        runtime_version: "PHP 8.4"
-        db_engine: "PostgreSQL"
-        db_version: "16.6"
-        port: 10002
-        mailpit_port: 10003
-        ssl_enabled: true
-        xdebug_enabled: true
-        mcp_enabled: true
-        auto_start: true
-        container_id: "sf-laravel-billing"
-        path: "~/SiteForge/laravel-billing"
-        memory_mb: 2048
-        cpu_cores: 4
-    })
-    sites.push(Site {
-        id: "wp-commerce"
-        name: "Storefront Pro"
-        domain: "storefront.local"
-        stack: "wordpress"
-        app_version: "6.6"
-        status: "stopped"
-        web_server: "Apache 2.4"
-        runtime_version: "PHP 8.2"
-        db_engine: "MariaDB"
-        db_version: "10.11.18"
-        port: 10004
-        mailpit_port: 10005
-        ssl_enabled: true
-        xdebug_enabled: false
-        mcp_enabled: true
-        auto_start: false
-        container_id: "sf-wp-commerce"
-        path: "~/SiteForge/wp-commerce"
-        memory_mb: 1536
-        cpu_cores: 2
-    })
-    sites.push(Site {
-        id: "next-docs"
-        name: "Developer Portal"
-        domain: "docs.local"
-        stack: "nextjs"
-        app_version: "15"
-        status: "stopped"
-        web_server: "Node"
-        runtime_version: "Node 22"
-        db_engine: "PostgreSQL"
-        db_version: "16.6"
-        port: 10006
-        mailpit_port: 10007
-        ssl_enabled: true
-        xdebug_enabled: false
-        mcp_enabled: true
-        auto_start: true
-        container_id: "sf-next-docs"
-        path: "~/SiteForge/next-docs"
-        memory_mb: 1024
-        cpu_cores: 2
-    })
-    sites
-}
-
-pub fn default_blueprints() -> Vec<Blueprint> {
-    let bps: Vec<Blueprint> = []
-    bps.push(Blueprint {
-        id: "bp-wp-standard"
-        name: "WordPress Standard"
-        category: "WordPress"
-        stack: "wordpress"
-        description: "Classic local WordPress stack with Nginx, PHP 8.2, MySQL 8.4, WP-CLI, and Mailpit."
-        web_server: "Nginx 1.26.1"
-        runtime_version: "PHP 8.2.29"
-        db_engine: "MySQL"
-        db_version: "8.4.0"
-        automation_hooks: ["trust-ssl", "sync-hosts", "wp-core-verify", "register-mcp"]
-    })
-    bps.push(Blueprint {
-        id: "bp-wp-woo"
-        name: "WordPress + WooCommerce"
-        category: "WordPress"
-        stack: "wordpress"
-        description: "High-throughput storefront with WooCommerce pre-wired, Redis object cache, and Xdebug."
-        web_server: "Nginx 1.26.1"
-        runtime_version: "PHP 8.3.14"
-        db_engine: "MySQL"
-        db_version: "8.4.0"
-        automation_hooks: ["trust-ssl", "sync-hosts", "woo-seed-products", "register-mcp"]
-    })
-    bps.push(Blueprint {
-        id: "bp-wp-multisite"
-        name: "WordPress Multisite"
-        category: "WordPress"
-        stack: "wordpress"
-        description: "Subdomain network installation with wildcard local HTTPS certificates and MariaDB."
-        web_server: "Nginx 1.26.1"
-        runtime_version: "PHP 8.2.29"
-        db_engine: "MariaDB"
-        db_version: "10.11.18"
-        automation_hooks: ["trust-wildcard-ssl", "sync-hosts", "wp-multisite-init", "register-mcp"]
-    })
-    bps.push(Blueprint {
-        id: "bp-wp-headless"
-        name: "Headless WP + Next.js"
-        category: "WordPress"
-        stack: "wordpress"
-        description: "Decoupled WordPress CMS with WPGraphQL paired with a Node 22 Next.js frontend."
-        web_server: "Nginx 1.26.1"
-        runtime_version: "PHP 8.3 + Node 22"
-        db_engine: "MySQL"
-        db_version: "8.4.0"
-        automation_hooks: ["trust-ssl", "sync-hosts", "wpgraphql-enable", "register-mcp"]
-    })
-    bps.push(Blueprint {
-        id: "bp-wp-bedrock"
-        name: "Roots Bedrock + Sage"
-        category: "WordPress"
-        stack: "wordpress"
-        description: "Modern Composer-managed WordPress structure with Vite asset bundling and MariaDB."
-        web_server: "Nginx 1.26.1"
-        runtime_version: "PHP 8.3.14"
-        db_engine: "MariaDB"
-        db_version: "10.11.18"
-        automation_hooks: ["trust-ssl", "composer-install", "vite-ready", "register-mcp"]
-    })
-    bps.push(Blueprint {
-        id: "bp-laravel-saas"
-        name: "Laravel SaaS Starter"
-        category: "PHP & Laravel"
-        stack: "laravel"
-        description: "FrankenPHP worker mode with PostgreSQL 16, Redis queues, Horizon, and Mailpit."
-        web_server: "Caddy 2.9"
-        runtime_version: "PHP 8.4.2"
-        db_engine: "PostgreSQL"
-        db_version: "16.6"
-        automation_hooks: ["trust-ssl", "sync-hosts", "artisan-migrate", "register-mcp"]
-    })
-    bps.push(Blueprint {
-        id: "bp-laravel-inertia"
-        name: "Laravel + Inertia + React"
-        category: "PHP & Laravel"
-        stack: "laravel"
-        description: "Full-stack monolith with Inertia.js, Vite HMR, MySQL 8.4, and Redis sessions."
-        web_server: "Caddy 2.9"
-        runtime_version: "PHP 8.4.2"
-        db_engine: "MySQL"
-        db_version: "8.4.0"
-        automation_hooks: ["trust-ssl", "artisan-migrate", "vite-hmr", "register-mcp"]
-    })
-    bps.push(Blueprint {
-        id: "bp-laravel-filament"
-        name: "Laravel Filament Admin"
-        category: "PHP & Laravel"
-        stack: "laravel"
-        description: "Rapid admin panels and internal dashboards powered by Filament, Livewire, and Postgres."
-        web_server: "Caddy 2.9"
-        runtime_version: "PHP 8.4.2"
-        db_engine: "PostgreSQL"
-        db_version: "16.6"
-        automation_hooks: ["trust-ssl", "artisan-migrate", "filament-user", "register-mcp"]
-    })
-    bps.push(Blueprint {
-        id: "bp-symfony-api"
-        name: "Symfony 7 + API Platform"
-        category: "PHP & Laravel"
-        stack: "symfony"
-        description: "Enterprise PHP 8.4 API with FrankenPHP, PostgreSQL 16, Mercure real-time hub, and Mailpit."
-        web_server: "Caddy 2.9"
-        runtime_version: "PHP 8.4.2"
-        db_engine: "PostgreSQL"
-        db_version: "16.6"
-        automation_hooks: ["trust-ssl", "doctrine-migrate", "mercure-ready", "register-mcp"]
-    })
-    bps.push(Blueprint {
-        id: "bp-next-fullstack"
-        name: "Next.js Full-Stack"
-        category: "Node & Web"
-        stack: "nextjs"
-        description: "App Router Next.js with Node 22, PostgreSQL 16, Prisma ORM, and local HTTPS."
-        web_server: "Caddy 2.9"
-        runtime_version: "Node 22.12"
-        db_engine: "PostgreSQL"
-        db_version: "16.6"
-        automation_hooks: ["trust-ssl", "sync-hosts", "prisma-push", "register-mcp"]
-    })
-    bps.push(Blueprint {
-        id: "bp-ghost-cms"
-        name: "Ghost Publishing"
-        category: "Node & Web"
-        stack: "ghost"
-        description: "Modern headless & newsletter publishing platform with Node 22, MySQL 8.4, and Mailpit."
-        web_server: "Caddy 2.9"
-        runtime_version: "Node 22.12"
-        db_engine: "MySQL"
-        db_version: "8.4.0"
-        automation_hooks: ["trust-ssl", "sync-hosts", "ghost-init", "register-mcp"]
-    })
-    bps.push(Blueprint {
-        id: "bp-astro-static"
-        name: "Astro / Static Jamstack"
-        category: "Node & Web"
-        stack: "static"
-        description: "Zero-database static & Jamstack container with Caddy 2.9, automatic HTTPS, and instant reload."
-        web_server: "Caddy 2.9"
-        runtime_version: "Static"
-        db_engine: "None"
-        db_version: "-"
-        automation_hooks: ["trust-ssl", "sync-hosts", "register-mcp"]
-    })
-    bps
-}
-
 pub fn find_site(sites: [Site], id: str) -> Option<Site> {
     for s in sites {
         if s.id == id {
@@ -392,11 +293,66 @@ pub fn find_site(sites: [Site], id: str) -> Option<Site> {
     .None
 }
 
-test "port allocator follows Local base 10000 and skips blacklisted port 10080" {
-    let used: Vec<u64> = [10000, 10001, 10079]
-    assert allocate_next_port(used.view_of(), 10000) == 10002
-    assert allocate_next_port(used.view_of(), 10079) == 10081
+/// Lowercases `name`, turns every run of other characters into one '-', and trims '-'.
+pub fn slugify_site_id(name: str, fallback: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending_dash = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let c: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        let keep = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        if keep {
+            if pending_dash && out.len() > 0 {
+                out.push_byte(45u8)
+            }
+            pending_dash = false
+            out.push_byte(c)
+        } else {
+            pending_dash = true
+        }
+    }
+    let res = out.to_str() catch { std.Malformed { .. } => fallback.clone() }
+    if res.is_empty() { fallback.clone() } else { res }
+}
 
-    let sites = default_sites()
-    assert detect_port_conflicts(sites.view_of()).len() == 0
+/// A site id for `name` that no site in `sites` uses yet: the slug, or slug-2, slug-3 …
+pub fn unique_site_id(sites: [Site], name: str) -> str {
+    let base = slugify_site_id(name, "site")
+    loop (n: u64 = 1) {
+        let candidate = if n == 1 { base.clone() } else { "${base}-${n}" }
+        let taken = false
+        for s in sites {
+            if s.id == candidate {
+                taken = true
+            }
+        }
+        if !taken {
+            return candidate
+        }
+        continue(n + 1)
+    }
+}
+
+/// Returns why `domain` cannot be used, or .None when it is valid and no other site
+/// (other than the one with id `except_id`) uses it.
+pub fn validate_domain(sites: [Site], domain: str, except_id: str) -> Option<str> {
+    if domain.is_empty() {
+        return .Some("Domain is required")
+    }
+    for i in 0..domain.len() {
+        let c = domain.byte(i)
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 45u8
+        if !ok {
+            return .Some("Domain may only contain a-z, 0-9, '.' and '-': ${domain}")
+        }
+    }
+    if !domain.contains(".") {
+        return .Some("Domain needs a dot, such as mysite.localhost: ${domain}")
+    }
+    for s in sites {
+        if s.domain == domain && s.id != except_id {
+            return .Some("Domain ${domain} is already used by ${s.id}")
+        }
+    }
+    .None
 }

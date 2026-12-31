@@ -1,0 +1,163 @@
+namespace siteforge
+
+/// Clones nothing: it begins the job and puts `files` where the job would.
+fn prepared_import(root: str, branch: str, files: [(str, str)]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (id, begun) = begin_repo_clone(root, "acme/shop", branch)
+    assert begun.ok && read_repo_import(root, id).is_none()
+    write_all_files(import_checkout(root, id), files)
+    assert write_file("${import_checkout(root, id)}/.git/HEAD", "ref: refs/heads/trunk\n")
+    id
+}
+
+fn script_of(root: str, begun: ActionOutcome) -> str needs { std.sys.Fs } {
+    let .Some(job) = begun.job else {
+        assert false
+        return ""
+    }
+    assert job.kind == "github-clone" && job.site_id == GITHUB_JOB_ID
+    read_file(job_file(root, job.id, "sh")) ?? ""
+}
+
+test "the clone script asks nothing, quotes the branch and uses gh only when it is there" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let root = "/mem/import-script"
+        let (_, plain) = begin_repo_clone(root, "https://github.com/acme/shop.git", "it's; id")
+        let script = script_of(root, plain)
+        assert script.contains("GIT_TERMINAL_PROMPT=0") && script.contains("GIT_LFS_SKIP_SMUDGE=0")
+        assert script.contains("branch='it'\\''s; id'\n") && script.contains(" \"--branch=$$branch\"")
+        assert script.contains("repo=acme/shop\n") && script.contains("submodule update --init --recursive")
+        assert script.contains("-c credential.helper= ") && !script.contains("git-credential")
+        assert !script.contains("--depth")
+        // A dropped import stops its clone
+        assert script.contains("[ -f \"$$work/import.json\" ] || kill $$pid")
+
+        assert write_file("/opt/homebrew/bin/gh", "")
+        let (_, with_gh) = begin_repo_clone(root, "acme/shop", "")
+        let other = script_of(root, with_gh)
+        assert other.contains("-c 'credential.helper=!gh auth git-credential'")
+        assert !other.contains("--branch=")
+        for text in [script, other] {
+            assert !text.contains("auth token") && !text.contains("--show-token") && !text.contains("@github.com/acme")
+        }
+        std.sys.Fs.remove("/opt/homebrew/bin/gh")?
+    }
+}
+
+test "a name that is no repository starts nothing" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let (id, begun) = begin_repo_clone("/mem/import-bad", "a/b;id", "")
+        assert id == "" && !begun.ok && begun.job.is_none()
+        assert !path_exists("/mem/import-bad")
+    }
+}
+
+test "read_repo_import detects the projects and reads the branch from git" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let root = "/mem/import-read"
+        let id = prepared_import(root, "", [("index.html", "hi")])
+        let .Some(import) = read_repo_import(root, id) else {
+            assert false
+            return
+        }
+        assert import.full_name == "acme/shop" && import.branch == "trunk"
+        assert import.projects.len() == 1 && import.projects[0].kind == "static"
+        assert import_summary(import).contains("  1. ")
+        // A tag has no branch in .git/HEAD
+        let asked = prepared_import(root, "v2", [("index.html", "hi")])
+        assert asked != id
+        if read_repo_import(root, asked) is .Some(other) {
+            assert other.branch == "v2"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "ids that lead elsewhere are refused, and dropping one removes only that import" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let root = "/mem/import-drop"
+        let id = prepared_import(root, "", [("index.html", "hi")])
+        let kept = prepared_import(root, "", [("index.html", "hi")])
+        for bad in ["", "..", "../imports", ".", "${kept}/../${id}"] {
+            assert read_repo_import(root, bad).is_none()
+            drop_repo_import(root, bad)
+        }
+        assert read_repo_import(root, id).is_some()
+        drop_repo_import(root, id)
+        assert read_repo_import(root, id).is_none() && read_repo_import(root, kept).is_some()
+    }
+}
+
+test "the next clone removes imports older than a day" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let root = "/mem/import-old"
+        let now = (std.time.wall_ns() / 1000000000i64).to_u64() + 1000000
+        for age in [IMPORT_MAX_AGE_SECS + 1, IMPORT_MAX_AGE_SECS - 1] {
+            assert write_file("${import_dir(root, "${now - age}-shop")}/import.json", "{}")
+        }
+        drop_old_imports(root, now)
+        assert !path_exists(import_dir(root, "${now - IMPORT_MAX_AGE_SECS - 1}-shop"))
+        assert path_exists(import_dir(root, "${now - IMPORT_MAX_AGE_SECS + 1}-shop"))
+    }
+}
+
+test "a site that cannot be saved leaves the clone in the import" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/import-fail"
+        let none: Vec<Site> = []
+        let id = prepared_import(root, "", [("index.html", "hi")])
+        let .Some(import) = read_repo_import(root, id) else {
+            assert false
+            return
+        }
+        assert write_file(registry_file_path(root), "{not json")
+        assert create_repo_site(root, none.view_of(), import, import.projects[0], NewSiteRequest { name: "" }).is_err()
+        assert path_exists("${import_checkout(root, id)}/index.html")
+        assert read_file(registry_file_path(root)) == .Some("{not json")
+
+        std.sys.Fs.remove(registry_file_path(root))?
+        assert create_repo_site(root, none.view_of(), import, import.projects[0], NewSiteRequest { name: "" }).is_ok()
+        assert !path_exists(import_dir(root, id))
+        assert path_exists("${root}/shop/repo/index.html")
+    }
+}
+
+test "two sites from one repository get their own ids and ports" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/import-two"
+        for _ in 0..2 {
+            let id = prepared_import(root, "", [("index.html", "hi")])
+            let .Some(import) = read_repo_import(root, id) else {
+                assert false
+                return
+            }
+            assert create_repo_site(root, (read_registry(root) ?? []).view_of(), import, import.projects[0], NewSiteRequest { name: "" }).is_ok()
+        }
+        let saved = read_registry(root) ?? []
+        assert saved.len() == 2 && saved[0].id != saved[1].id
+        assert detect_port_conflicts(saved.view_of()).is_empty() && saved[0].port != saved[1].port
+        assert path_exists("${root}/${saved[0].id}/repo/index.html") && path_exists("${root}/${saved[1].id}/repo/index.html")
+    }
+}
+
+test "a blueprint runs a repository that nothing recognised" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/import-manual"
+        let none: Vec<Site> = []
+        let id = prepared_import(root, "", [("main.zig", "")])
+        let .Some(import) = read_repo_import(root, id) else {
+            assert false
+            return
+        }
+        assert import.projects.is_empty() && import_summary(import).contains("does not recognise")
+        let project = manual_repo_project(django_blueprint())
+        assert project.kind == "custom"
+        // These would serve their own files instead of the clone
+        for stack in ["wordpress", "static"] {
+            let other = manual_repo_project(Blueprint { id: "other", name: "Other", stack: stack.clone() })
+            assert create_repo_site(root, none.view_of(), import, other, NewSiteRequest { name: "" }).is_err()
+        }
+        let made = create_repo_site(root, none.view_of(), import, project, NewSiteRequest { name: "Mine" })
+        assert made.is_ok() && path_exists("${root}/mine/app/main.zig")
+    }
+}

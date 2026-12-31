@@ -1,0 +1,631 @@
+namespace siteforge
+
+/// The tabs of a site's page. A site without a database has no Database tab.
+pub fn site_tabs(site: Site) -> Vec<SiteTab> {
+    if has_database(site) { [.Overview, .Services, .Database, .Terminal, .Logs] } else { [.Overview, .Services, .Terminal, .Logs] }
+}
+
+fn tab_label(tab: SiteTab) -> str {
+    match tab {
+        .Overview => "Overview"
+        .Services => "Services"
+        .Database => "Database"
+        .Terminal => "Terminal"
+        .Logs => "Logs"
+    }
+}
+
+/// The tab the page is on. The last site's tab can be one that this site does not have.
+fn shown_tab(s: MacAppState, site: Site) -> SiteTab {
+    if site_tabs(site).contains(s.tab) { s.tab } else { .Overview }
+}
+
+/// What the button of a row in the Ports list does.
+@derive(Copy, Eq)
+pub enum PortAction {
+    Nothing
+    Open
+    OpenDatabase
+    Publish
+}
+
+@derive(Copy, Eq)
+pub enum PortState {
+    Answers
+    /// Docker publishes it, but nothing has answered there.
+    Silent
+    /// Something listens in the app container, and this Mac cannot reach it.
+    Unpublished
+    Closed
+}
+
+/// A row of the Ports list.
+pub struct PortRowVm {
+    pub name: str
+    pub host_port: u64
+    pub container_port: u64
+    pub state: PortState
+    pub action: PortAction
+}
+
+/// The site's own ports, and after them what else was found in `live`: ports of other containers,
+/// and those that only listen inside the app container.
+pub fn ports_view_model(site: Site, live: [LivePort]) -> Vec<PortRowVm> {
+    let rows: Vec<PortRowVm> = []
+    for p in site.ports {
+        let state: PortState = .Closed
+        for l in live {
+            if l.host_port == p.host_port && l.published {
+                state = if l.listening { .Answers } else { .Silent }
+            }
+        }
+        rows.push(PortRowVm {
+            name: p.name.clone()
+            host_port: p.host_port
+            container_port: port_inside(site, p)
+            state: state
+            action: if state != .Closed && p.protocol == "http" { .Open } else { .Nothing }
+        })
+    }
+    for l in live {
+        let is_named = false
+        for p in site.ports {
+            if p.host_port == l.host_port {
+                is_named = true
+            }
+        }
+        if !is_named {
+            rows.push(PortRowVm {
+                name: if l.name.is_empty() { "port ${l.container_port}" } else { l.name.clone() }
+                host_port: l.host_port
+                container_port: l.container_port
+                state: if !l.published { .Unpublished } else if l.listening { .Answers } else { .Silent }
+                action: if !l.published { .Publish } else if l.host_port == site.tools_port { .OpenDatabase } else { .Nothing }
+            })
+        }
+    }
+    rows
+}
+
+/// A row of the Services tab. `reason` says why a disabled action cannot run now.
+pub struct ActionRowVm {
+    pub action: ServiceAction
+    pub enabled: bool
+    pub reason: str
+}
+
+fn action_rows(actions: [ServiceAction], running: bool) -> Vec<ActionRowVm> {
+    let rows: Vec<ActionRowVm> = []
+    for a in actions {
+        let reason = ""
+        if a.needs_running && !running {
+            reason = "Start the site first"
+        } else if a.id == "start" && running {
+            reason = "The site is running"
+        } else if a.id == "stop" && !running {
+            reason = "The site is not running"
+        } else {
+            for p in a.params {
+                if p.kind == "choice" && p.choices.is_empty() {
+                    reason = if a.id == "db-import" { "There are no backups yet. Export the database first, or put a .sql file in .siteforge/backups." } else { "There is nothing to choose from" }
+                }
+            }
+        }
+        rows.push(ActionRowVm { action: a.clone(), enabled: reason.is_empty(), reason: reason })
+    }
+    rows
+}
+
+/// Every action of the site as a row, without those that depend on its files.
+pub fn services_view_model(site: Site, running: bool) -> Vec<ActionRowVm> {
+    action_rows(site_actions(site).view_of(), running)
+}
+
+/// The rows of the site on the page, with the actions that depend on its files.
+fn page_rows(s: MacAppState, site: Site) -> Vec<ActionRowVm> {
+    let running = site.status == "running"
+    if s.actions_site_id == site.id { action_rows(s.site_actions.view_of(), running) } else { services_view_model(site, running) }
+}
+
+/// The action behind the admin button in the header.
+fn admin_action(site: Site) -> Option<ServiceAction> {
+    for a in site_actions(site) {
+        if a.id == "wp-admin" || a.id == "open-admin" {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+/// "PHP 8.2 takes effect after rebuild" for a chosen setting that the site does not have yet.
+/// The action itself saves the setting and rebuilds the site.
+fn rebuild_note(site: Site, action: ServiceAction, value: str) -> Option<str> {
+    let what = if action.id == "set-php-version" {
+        "PHP ${value}"
+    } else if action.id == "set-node-version" {
+        "Node ${value}"
+    } else if action.id == "set-web-server" || action.id == "set-db-engine" {
+        component_label(value)
+    } else {
+        return .None
+    }
+    .Some(if site.status == "running" { "${what} takes effect after rebuild" } else { "${what} takes effect after rebuild, which also starts the site" })
+}
+
+fn is_rebuild_setting(id: str) -> bool {
+    id == "set-php-version" || id == "set-node-version" || id == "set-web-server" || id == "set-db-engine"
+}
+
+/// How far the installation of the site's app is.
+struct InstallNote {
+    text: str
+    failed: bool
+    /// The action that tries again; empty when there is nothing to try.
+    retry: str
+}
+
+fn install_note(s: MacAppState, site: Site) -> Option<InstallNote> {
+    if !needs_install(site) {
+        return .None
+    }
+    let retry = ""
+    for a in site_actions(site) {
+        if is_install(a.id) {
+            retry = a.id.clone()
+        }
+    }
+    let label = if stack_spec(site.stack) is .Some(spec) { spec.label.clone() } else { site.stack.clone() }
+    if latest_job(s.jobs.view_of(), site.id) is .Some(job) {
+        if is_install(job.kind) && job.status == "running" {
+            let last = tail_lines(job.log_tail, 1).trim()
+            return .Some(InstallNote { text: if last.is_empty() { "Installing ${label}..." } else { "Installing ${label}: ${last}" }, failed: false, retry: "" })
+        }
+        if is_install(job.kind) && job.status == "failed" {
+            return .Some(InstallNote { text: "The installation of ${label} did not finish: ${job.message}", failed: true, retry: if site.status == "running" { retry } else { "" } })
+        }
+    }
+    if site.installed {
+        // Only new code of the repository makes an installed site need this
+        return .Some(if site.status == "running" {
+            InstallNote { text: "The packages, migrations and build of the new code have not run yet", failed: false, retry: retry }
+        } else {
+            InstallNote { text: "The packages, migrations and build of the new code run when the site starts", failed: false, retry: "" }
+        })
+    }
+    if site.status == "running" {
+        .Some(InstallNote { text: "${label} is not installed yet", failed: false, retry: retry })
+    } else {
+        .Some(InstallNote { text: "${label} is installed when the site has started for the first time", failed: false, retry: "" })
+    }
+}
+
+/// The selected site: its header, its running or failed job, and its tabs.
+fn draw_site(s: MacAppState, site: Site, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    draw_site_header(s, site, mut v, t, st)
+    let tab = shown_tab(s, site)
+    if latest_job(s.jobs.view_of(), site.id) is .Some(job) {
+        // Overview tells about an installation itself, and Logs shows the job anyway
+        let told = tab == .Logs || (tab == .Overview && is_install(job.kind))
+        if !told && (job.status == "running" || has_failed_job(s, site)) {
+            draw_site_job(job, 6, mut v, t, st)
+        }
+    }
+    let labels: Vec<str> = []
+    let selected: u64 = 0
+    for each in site_tabs(site) {
+        if each == tab {
+            selected = labels.len()
+        }
+        labels.push(tab_label(each))
+    }
+    ui.kit.segments(mut v, "site-tabs", labels.view_of(), selected, 105.0 * labels.len().to_f32(), t.kit) { idx =>
+        AppMsg.SetTab { tab_idx: idx }
+    }
+    match tab {
+        .Overview => draw_site_overview(s, site, mut v, t, st)
+        .Services => draw_site_services(s, site, mut v, t, st)
+        .Database => draw_site_database(s, site, mut v, t, st)
+        .Terminal => draw_site_terminal(s, site, mut v, t, st)
+        .Logs => draw_site_logs(s, site, mut v, t, st)
+    }
+}
+
+fn draw_site_header(s: MacAppState, site: Site, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let busy = job_in_status(site.status)
+    let running = site.status == "running"
+    v.row("site-head", ui.Box { w: .Fill, gap: t.space_l, justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.col("site-names", ui.Box { w: .Hug, gap: t.space_xs }) { mut v =>
+            let room = v.width() - SIDEBAR_WIDTH - 2.0 * t.space_xl - 300.0
+            line_untrusted(mut v, "site-name", site.name, if room > 160.0 { room } else { 160.0 }, st.title)
+            v.row("site-where", ui.Box { w: .Hug, gap: t.space_s, align: .Center }) { mut v =>
+                draw_dot(mut v, "site-dot", match site_dot(s, site) {
+                    .Running => t.good
+                    .Busy => t.busy
+                    .Failed => t.bad
+                    .Stopped => t.idle
+                })
+                v.text("site-status", match site.status {
+                    "running" => "Running"
+                    "starting" => "Starting..."
+                    "stopping" => "Stopping..."
+                    "deleting" => "Deleting..."
+                    _ => "Stopped"
+                }, st.muted)
+                v.row("site-link", ui.Box { w: .Hug, style: if running { st.link } else { st.no_link } }) { mut v =>
+                    line_untrusted(mut v, "site-url", site_url(site, s.router_mode), if room > 160.0 { room } else { 160.0 }, if running { st.good } else { st.muted })
+                }
+                if running {
+                    v.on_click(AppMsg.RunAction { action_id: "open-site" })
+                }
+            }
+        }
+        v.row("site-buttons", ui.Box { w: .Hug, gap: t.space_s, align: .Center }) { mut v =>
+            if admin_action(site) is .Some(admin) {
+                let label = if admin.id == "wp-admin" { "WP Admin" } else { "Admin" }
+                draw_button(mut v, "site-admin", label, running, st.primary, AppMsg.RunAction { action_id: admin.id.clone() }, st)
+            }
+            draw_button(mut v, "site-toggle", if running { "Stop" } else { "Start" }, !busy, if running { st.subtle } else { st.primary }, AppMsg.ToggleStartSelected, st)
+        }
+    }
+}
+
+/// A button, or the same thing greyed out and without a click.
+fn draw_button(mut v: ui.View<AppMsg>, key: str, label: str, enabled: bool, style: ui.StyleId, move msg: AppMsg, st: Styles) {
+    if enabled {
+        v.button_styled(key, label, style, move msg)
+    } else {
+        v.row(key, ui.Box { w: .Hug, style: st.disabled }) { mut v =>
+            v.text("label", label, st.disabled_text)
+        }
+    }
+}
+
+fn draw_site_job(job: Job, lines: u64, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let running = job.status == "running"
+    let failed = job.status == "failed"
+    v.col("site-job", ui.Box { w: .Fill, gap: t.space_s, style: st.card }) { mut v =>
+        v.text("site-job-title", if running { "Running: ${job.kind}" } else if failed { "Failed: ${job.kind}" } else { "Done: ${job.kind}" }, if failed { st.bad } else { st.good })
+        if !running {
+            text_untrusted(mut v, "site-job-message", job.message, st.muted)
+        }
+        draw_code(mut v, "site-job-log", if !job.log_tail.is_empty() { tail_lines(job.log_tail, lines) } else if running { "Waiting for output..." } else { "It printed nothing." }, st)
+    }
+}
+
+/// Output, paths or a file, in a box of its own.
+fn draw_code(mut v: ui.View<AppMsg>, key: str, text: str, st: Styles) {
+    v.col(key, ui.Box { w: .Fill, style: st.code_box }) { mut v =>
+        text_untrusted(mut v, "text", text, st.code)
+    }
+}
+
+/// A label with its value beside it.
+fn draw_fact(mut v: ui.View<AppMsg>, label: str, value: str, t: Theme, st: Styles) {
+    v.row("fact-${label}", ui.Box { w: .Fill, gap: t.space_m, align: .Center }) { mut v =>
+        v.col("label", ui.Box { w: .Fixed { pt: 110.0 } }) { mut v =>
+            v.text("text", label, st.muted)
+        }
+        text_untrusted(mut v, "value", value, st.body)
+    }
+}
+
+/// A password, hidden until it is asked for.
+fn draw_secret(s: MacAppState, mut v: ui.View<AppMsg>, name: str, secret: str, t: Theme, st: Styles) {
+    let shown = s.shown_secret == name
+    v.row("secret-${name}", ui.Box { w: .Fill, gap: t.space_m, align: .Center }) { mut v =>
+        v.col("label", ui.Box { w: .Fixed { pt: 110.0 } }) { mut v =>
+            v.text("text", "Password", st.muted)
+        }
+        if secret.is_empty() {
+            v.text("none", "Not set yet", st.muted)
+        } else {
+            text_untrusted(mut v, "value", if shown { secret.clone() } else { "••••••••••••" }, st.body)
+            v.button_styled("reveal", if shown { "Hide" } else { "Reveal" }, st.subtle, AppMsg.ToggleSecret { name: name.clone() })
+            v.button_styled("copy", "Copy", st.subtle, AppMsg.CopySecret { name: name.clone() })
+        }
+    }
+}
+
+/// What Confirm Delete is about to do.
+fn delete_warning(site: Site) -> str {
+    if site.repo is .Some(repo) {
+        "This deletes the site's folder, its database and the clone of ${visible_text(repo.full_name)}, with every commit you have not pushed. It cannot be undone."
+    } else {
+        "This deletes the site's folder and its database. It cannot be undone."
+    }
+}
+
+fn draw_site_overview(s: MacAppState, site: Site, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    if install_note(s, site) is .Some(note) {
+        v.row("install", ui.Box { w: .Fill, gap: t.space_m, justify: .SpaceBetween, align: .Center, style: st.card }) { mut v =>
+            v.col("install-side", ui.Box { w: .Fill }) { mut v =>
+                text_untrusted(mut v, "install-text", note.text, if note.failed { st.bad } else { st.body })
+            }
+            if !note.retry.is_empty() {
+                v.button_styled("install-retry", if note.failed { "Try Again" } else { "Install" }, st.primary, AppMsg.RunAction { action_id: note.retry.clone() })
+            }
+        }
+    }
+    draw_ports(s, site, mut v, t, st)
+    v.col("details", ui.Box { w: .Fill, gap: t.space_s, style: st.card }) { mut v =>
+        v.text("details-title", "Details", st.heading)
+        draw_fact(mut v, "Address", site_url(site, s.router_mode), t, st)
+        draw_fact(mut v, "Stack", if stack_spec(site.stack) is .Some(spec) { "${spec.label} ${site.app_version}".trim() } else { site.stack.clone() }, t, st)
+        draw_fact(mut v, "Runtime", if runs_own_dockerfile(site) { "The repository's Dockerfile" } else if site.stack == "custom" && !site.image.is_empty() { site.image.clone() } else { runtime_text(site.stack, site.runtime_version) }, t, st)
+        draw_fact(mut v, "Web server", web_server_text(site.web_server), t, st)
+        draw_fact(mut v, "Database", db_text(site.db_engine), t, st)
+        if site.repo is .Some(repo) {
+            draw_fact(mut v, "Repository", if repo.subdir.is_empty() { repo.full_name.clone() } else { "${repo.full_name}, folder ${repo.subdir}" }, t, st)
+            draw_fact(mut v, "Branch", if repo.branch.is_empty() { "None: it is on a single commit" } else { repo.branch.clone() }, t, st)
+            if runs_own_dockerfile(site) {
+                draw_fact(mut v, "Code changes", "Rebuild the site to show them", t, st)
+            }
+        }
+        v.row("folder", ui.Box { w: .Fill, gap: t.space_m, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.col("folder-side", ui.Box { w: .Fill }) { mut v =>
+                draw_fact(mut v, "Folder", compute_site_layout(s.workspace_root, site).site_root, t, st)
+            }
+            v.button_styled("folder-show", "Reveal", st.subtle, AppMsg.RunAction { action_id: "reveal-folder" })
+            v.button_styled("compose-save", "Save Compose File...", st.subtle, AppMsg.ExportComposeDialog)
+        }
+        draw_switch(mut v, "switch-mcp", "MCP access", site.mcp_enabled, AppMsg.ToggleMcp, t, st)
+    }
+    if site.stack == "wordpress" && site.installed {
+        v.col("login", ui.Box { w: .Fill, gap: t.space_s, style: st.card }) { mut v =>
+            v.text("login-title", "Admin login", st.heading)
+            draw_fact(mut v, "User", site.admin_user, t, st)
+            draw_secret(s, mut v, "admin", site.admin_password, t, st)
+        }
+    }
+    v.row("delete", ui.Box { w: .Fill, gap: t.space_s, justify: .SpaceBetween, align: .Center, style: st.card }) { mut v =>
+        let asked = s.confirm_delete_id == .Some(site.id.clone())
+        v.col("delete-side", ui.Box { w: .Fill }) { mut v =>
+            v.text("delete-text", if asked { delete_warning(site) } else { "Delete this site with its files and database" }, if asked { st.bad } else { st.muted })
+        }
+        if asked {
+            v.button_styled("delete-no", "Cancel", st.subtle, AppMsg.CancelDelete)
+            v.button_styled("delete-yes", "Confirm Delete", st.danger, AppMsg.ConfirmDeleteSelected)
+        } else {
+            draw_button(mut v, "delete-ask", "Delete...", site.status != "deleting", st.subtle, AppMsg.RequestDeleteSelected, st)
+        }
+    }
+}
+
+fn draw_ports(s: MacAppState, site: Site, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let running = site.status == "running"
+    let looked = running && s.ports_site_id == site.id
+    let live: Vec<LivePort> = if looked { s.live_ports.clone() } else { [] }
+    let rows = ports_view_model(site, live.view_of())
+    v.col("ports", ui.Box { w: .Fill, gap: t.space_s, style: st.card }) { mut v =>
+        v.row("ports-head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("ports-title", "Ports", st.heading)
+            if running {
+                v.button_styled("ports-look", "Refresh", st.subtle, AppMsg.RefreshPorts)
+            }
+        }
+        for n in 0..rows.len() {
+            let row = rows[n]
+            v.row("port-${n}", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: t.space_m, align: .Center }) { mut v =>
+                let (color, words) = match row.state {
+                    .Answers => (t.good, "Answers")
+                    .Silent => (t.busy, "Does not answer")
+                    .Unpublished => (t.busy, "Only inside the container")
+                    .Closed => (t.idle, if !running { "Site is not running" } else if looked { "Not published" } else { "Checking..." })
+                }
+                draw_dot(mut v, "dot", color)
+                v.col("name-side", ui.Box { w: .Fixed { pt: 130.0 } }) { mut v =>
+                    line_untrusted(mut v, "name", row.name, 130.0, st.body_bold)
+                }
+                v.col("numbers-side", ui.Box { w: .Fixed { pt: 110.0 } }) { mut v =>
+                    v.text("numbers", if row.host_port == 0 { "– → ${row.container_port}" } else { "${row.host_port} → ${row.container_port}" }, st.code)
+                }
+                v.col("words-side", ui.Box { w: .Fill }) { mut v =>
+                    v.text("words", words, st.muted)
+                }
+                match row.action {
+                    .Open => v.button_styled("open", "Open", st.subtle, AppMsg.RunActionWith { action_id: "open-port", args: [ActionArg { key: "port", value: row.name.clone() }] })
+                    .OpenDatabase => v.button_styled("open", "Open", st.subtle, AppMsg.RunAction { action_id: "open-db" })
+                    .Publish => v.button_styled("publish", "Publish", st.primary, AppMsg.RunActionWith { action_id: "publish-port", args: [ActionArg { key: "name", value: "port-${row.container_port}" }, ActionArg { key: "container_port", value: "${row.container_port}" }] })
+                    .Nothing => {}
+                }
+            }
+        }
+        for r in page_rows(s, site) {
+            if r.action.id == "publish-port" {
+                v.row("port-add", ui.Box { w: .Fill, gap: t.space_s, align: .Center }) { mut v =>
+                    for p in r.action.params {
+                        draw_text_input(s, site, r.action, p, mut v, .Fixed { pt: 170.0 }, st)
+                    }
+                    v.button_styled("port-add-go", "Add Port", st.subtle, AppMsg.RunAction { action_id: "publish-port" })
+                }
+                if running {
+                    v.text("port-add-about", "Adding a port restarts the app.", st.muted)
+                }
+            }
+        }
+    }
+}
+
+fn draw_text_input(s: MacAppState, site: Site, action: ServiceAction, param: ActionParam, mut v: ui.View<AppMsg>, w: ui.Sizing, st: Styles) {
+    let action_id = action.id.clone()
+    let key = param.key.clone()
+    v.field("input-${site.id}-${action_id}-${key}", param.label, input_value(s, action_id, param), ui.FieldSpec { w: w, style: st.field }) { move text =>
+        AppMsg.SetActionArg { action_id: action_id.clone(), key: key.clone(), value: move text }
+    }
+}
+
+/// Few short choices lie side by side; more, such as backup files, are a list.
+fn draw_choice(s: MacAppState, action: ServiceAction, param: ActionParam, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let value = input_value(s, action.id, param)
+    let labels: Vec<str> = []
+    let longest: u64 = 0
+    let chosen = param.choices.contains(value)
+    for c in param.choices {
+        labels.push(component_label(c))
+        longest = if labels[labels.len() - 1].len() > longest { labels[labels.len() - 1].len() } else { longest }
+    }
+    let action_id = action.id.clone()
+    let key = param.key.clone()
+    if labels.len() > 1 && labels.len() <= 5 && longest <= 12 && chosen {
+        let choices = param.choices.clone()
+        ui.kit.segments(mut v, "choice-${key}", labels.view_of(), choice_index(param.choices.view_of(), value), 95.0 * labels.len().to_f32(), t.kit) { idx =>
+            AppMsg.SetActionArg { action_id: action_id.clone(), key: key.clone(), value: choice_at(choices.view_of(), idx) }
+        }
+        return
+    }
+    v.col("choice-${key}", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+        for i in 0..labels.len() {
+            let on = param.choices[i] == value
+            v.row("option-${i}", ui.Box { w: .Fill, gap: t.space_s, align: .Center, style: if on { st.row_selected } else { st.row } }) { mut v =>
+                draw_dot(mut v, "mark", if on { t.accent } else { t.line })
+                text_untrusted(mut v, "text", labels[i], st.body)
+            }
+            v.on_click(AppMsg.SetActionArg { action_id: action_id.clone(), key: key.clone(), value: param.choices[i].clone() })
+            v.describe_radio(on)
+        }
+    }
+}
+
+/// One action: what it does, its inputs, and its button.
+fn draw_action_row(s: MacAppState, site: Site, row: ActionRowVm, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let action = row.action
+    let is_setting = is_rebuild_setting(action.id)
+    let changed: Option<str> = .None
+    if is_setting && row.enabled {
+        for p in action.params {
+            let value = input_value(s, action.id, p)
+            if value != p.default_value {
+                changed = rebuild_note(site, action, value)
+            }
+        }
+    }
+    let asked = s.confirm_action_id == .Some(action.id.clone())
+    v.col("action-${action.id}", ui.Box { w: .Fill, gap: t.space_s }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, gap: t.space_l, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.col("about", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text("label", action.label, st.body_bold)
+                text_untrusted(mut v, "description", action.description, st.muted)
+                if !row.enabled {
+                    v.text("reason", row.reason, st.disabled_text)
+                }
+            }
+            // A setting gets its button once another value is chosen
+            if !is_setting && !asked {
+                draw_button(mut v, "run", "Run", row.enabled, st.subtle, AppMsg.RunAction { action_id: action.id.clone() }, st)
+            }
+        }
+        if row.enabled {
+            for p in action.params {
+                v.text("name-${p.key}", p.label, st.label)
+                if p.kind == "choice" {
+                    draw_choice(s, action, p, mut v, t, st)
+                } else {
+                    draw_text_input(s, site, action, p, mut v, .Fill, st)
+                }
+            }
+        }
+        if changed is .Some(note) {
+            v.row("rebuild", ui.Box { w: .Fill, gap: t.space_m, justify: .SpaceBetween, align: .Center, style: st.notice }) { mut v =>
+                v.text("rebuild-note", note, st.body)
+                if !asked {
+                    v.button_styled("rebuild-go", "Rebuild", st.primary, AppMsg.RunAction { action_id: action.id.clone() })
+                }
+            }
+        }
+        if asked {
+            v.row("sure", ui.Box { w: .Fill, gap: t.space_s, justify: .End, align: .Center }) { mut v =>
+                v.text("sure-text", "${action.label}: are you sure?", st.bad)
+                v.button_styled("sure-no", "Cancel", st.subtle, AppMsg.CancelAction)
+                v.button_styled("sure-yes", "Confirm", st.danger, AppMsg.ConfirmAction)
+            }
+        }
+        if latest_job(s.jobs.view_of(), site.id) is .Some(job) {
+            if job.kind == action.id {
+                draw_row_job(job, action, mut v, st)
+            }
+        }
+    }
+}
+
+/// How the action's own job goes: the output of a command is what the person ran it for.
+fn draw_row_job(job: Job, action: ServiceAction, mut v: ui.View<AppMsg>, st: Styles) {
+    let is_command = false
+    for p in action.params {
+        if p.kind == "text" {
+            is_command = true
+        }
+    }
+    if job.status == "running" {
+        v.text("job-state", "Running...", st.good)
+    } else if job.status == "failed" {
+        text_untrusted(mut v, "job-state", job.message, st.bad)
+    }
+    if is_command && !job.log_tail.is_empty() {
+        draw_code(mut v, "job-output", tail_lines(job.log_tail, 20), st)
+    }
+}
+
+/// The rows of one group in a card.
+fn draw_action_group(s: MacAppState, site: Site, rows: [ActionRowVm], group: str, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    v.col("group-${group}", ui.Box { w: .Fill, gap: t.space_l, style: st.card }) { mut v =>
+        v.text("group-title", group, st.heading)
+        for r in rows {
+            if r.action.group == group {
+                draw_action_row(s, site, r, mut v, t, st)
+            }
+        }
+    }
+}
+
+fn draw_site_services(s: MacAppState, site: Site, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let rows = page_rows(s, site)
+    // The stack's own actions first: the shared ones are the same on every site
+    let groups: Vec<str> = []
+    let shared: Vec<str> = []
+    for r in rows {
+        let g = r.action.group.clone()
+        if g == "Site" || g == "Database" || g == "Ports" {
+            if !shared.contains(g) {
+                shared.push(g)
+            }
+        } else if !groups.contains(g) {
+            groups.push(g)
+        }
+    }
+    for g in shared {
+        groups.push(g.clone())
+    }
+    for g in groups {
+        draw_action_group(s, site, rows.view_of(), g, mut v, t, st)
+    }
+}
+
+fn draw_site_database(s: MacAppState, site: Site, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    v.col("db", ui.Box { w: .Fill, gap: t.space_s, style: st.card }) { mut v =>
+        text_untrusted(mut v, "db-title", db_text(site.db_engine), st.heading)
+        draw_fact(mut v, "Host", "db", t, st)
+        draw_fact(mut v, "Port", "${db_port(site)}", t, st)
+        draw_fact(mut v, "User", db_user(site), t, st)
+        draw_fact(mut v, "Database", db_name(site), t, st)
+        draw_secret(s, mut v, "db", site.db_password, t, st)
+        v.text("db-about", "The site's containers reach the database at this address. It is not published on this Mac.", st.muted)
+    }
+    draw_action_group(s, site, page_rows(s, site).view_of(), "Database", mut v, t, st)
+}
+
+fn draw_site_logs(s: MacAppState, site: Site, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    if latest_job(s.jobs.view_of(), site.id) is .Some(job) {
+        draw_site_job(job, 40, mut v, t, st)
+    }
+    v.col("logs", ui.Box { w: .Fill, gap: t.space_m, style: st.card }) { mut v =>
+        v.row("logs-head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("logs-title", "Container logs", st.heading)
+            v.button_styled("logs-refresh", "Refresh", st.subtle, AppMsg.RunAction { action_id: "logs" })
+        }
+        draw_code(mut v, "logs-text", if s.logs_site_id == site.id { s.live_container_logs.clone() } else { "Click Refresh to read the logs of the containers." }, st)
+    }
+    v.col("messages", ui.Box { w: .Fill, gap: t.space_m, style: st.card }) { mut v =>
+        v.text("messages-title", "Messages of the app since it was opened", st.heading)
+        draw_code(mut v, "messages-text", std.text.join(s.activity_logs, "\n"), st)
+    }
+}

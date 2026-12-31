@@ -20,28 +20,24 @@ pub fn resolve_docker_bin() -> Option<str> needs { std.sys.Fs } {
 
 /// Runs a shell command with Docker Desktop & Homebrew on PATH so `docker`,
 /// `docker compose`, and `docker-credential-desktop` work reliably inside a macOS .app bundle.
+/// Returns whether it exited with 0, and its output.
 fn run_docker_sh(script: str, timeout_ns: u64) -> (bool, str) needs { std.sys.Process } {
     let cmd = std.sys.command("/bin/sh")
     cmd.args.push("-c")
-    cmd.args.push("export PATH=\"${DOCKER_PATH_PREFIX}:$$PATH\"; ${script}")
+    // Not our stdin: the MCP server's requests come in there
+    cmd.args.push("exec </dev/null; export PATH=\"${DOCKER_PATH_PREFIX}:$$PATH\"; ${script}")
     cmd.timeout_ns = timeout_ns
     try {
-        let out = std.sys.Process.run(cmd)?
+        let out = std.sys.Process.run_status(cmd)?
         let combined = if out.stdout.trim().is_empty() { out.stderr } else { out.stdout }
-        (true, combined)
+        if out.timed_out {
+            (false, "${combined}\nDocker took too long and was stopped")
+        } else {
+            (out.status is .Code { code: 0 }, combined)
+        }
     } catch {
         std.sys.IoError { .. } => (false, "Could not execute shell command")
-        std.sys.Nonzero { .. } => (false, "Docker command exited with an error")
     }
-}
-
-/// Checks whether the Docker daemon is currently up and accepting commands.
-pub fn docker_daemon_ready() -> bool needs { std.sys.Fs, std.sys.Process } {
-    let .Some(bin) = resolve_docker_bin() else {
-        return false
-    }
-    let (ok, _out) = run_docker_sh("\"${bin}\" info --format '{{.ServerVersion}}'", 3000000000u64)
-    ok
 }
 
 /// Launches Docker Desktop on macOS if it is installed.
@@ -59,6 +55,21 @@ pub fn launch_docker_desktop() -> bool needs { std.sys.Process } {
     }
 }
 
+/// Whether macOS shows apps in dark mode right now. Light mode has no AppleInterfaceStyle value.
+pub fn system_is_dark() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/defaults")
+    cmd.args.push("read")
+    cmd.args.push("-g")
+    cmd.args.push("AppleInterfaceStyle")
+    cmd.timeout_ns = 1000000000u64
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        out.stdout.trim() == "Dark"
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 /// Queries Docker directly to check whether a container is actually running right now.
 pub fn is_container_running(container_id: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     let .Some(bin) = resolve_docker_bin() else {
@@ -68,8 +79,41 @@ pub fn is_container_running(container_id: str) -> bool needs { std.sys.Fs, std.s
     ok && out.trim() == "true"
 }
 
-/// Probes http://127.0.0.1:<port> with curl to verify the container is genuinely accepting HTTP traffic.
-pub fn probe_http_ready(port: u64) -> (bool, u64) needs { std.sys.Process } {
+/// Prints the ports in use on this Mac, one a line. lsof shows only this user's programs
+/// (Docker's published ports included), so nc also tries the first ports SiteForge gives out.
+/// Not netstat: run by SiteForge it prints nothing and still exits with 0 (seen on macOS 27).
+const LISTENING_PORTS_SCRIPT: str = "/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n.*://p'; /usr/bin/nc -zv -G 1 127.0.0.1 10000-10999 2>&1 </dev/null | sed -n 's/.* port \\([0-9]*\\) .*succeeded.*/\\1/p'"
+
+/// The numbers of a list with one port a line, each once. Other lines do not count.
+fn parse_port_lines(text: str) -> Vec<u64> {
+    let ports: Vec<u64> = []
+    for line in text.lines() {
+        let port = std.num.parse_u64(line.trim()) catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+        if port != 0 && !ports.contains(port) {
+            ports.push(port)
+        }
+    }
+    ports
+}
+
+/// The TCP ports that programs and containers on this Mac listen on. A new host port must
+/// skip them.
+pub fn listening_ports() -> Vec<u64> needs { std.sys.Process } {
+    let (_ok, out) = run_docker_sh(LISTENING_PORTS_SCRIPT, 3000000000u64)
+    parse_port_lines(out)
+}
+
+/// Whether the site's own container of compose service `service` holds host port `port`.
+fn service_holds_port(site: Site, service: str, port: u64) -> bool needs { std.sys.Process } {
+    let (ok, out) = run_docker_sh("docker ps -q --filter ${shell_quote("label=com.docker.compose.project=${site.id}")} --filter label=com.docker.compose.service=${service} --filter publish=${port}", 2500000000u64)
+    ok && !out.trim().is_empty()
+}
+
+/// Probes http://127.0.0.1:<port><path> with curl to verify the container is genuinely accepting HTTP traffic.
+pub fn probe_http_ready(port: u64, path: str) -> (bool, u64) needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/curl")
     cmd.args.push("-sS")
     cmd.args.push("-o")
@@ -78,7 +122,7 @@ pub fn probe_http_ready(port: u64) -> (bool, u64) needs { std.sys.Process } {
     cmd.args.push("%{http_code}")
     cmd.args.push("--max-time")
     cmd.args.push("3")
-    cmd.args.push("http://127.0.0.1:${port}/")
+    cmd.args.push("http://127.0.0.1:${port}${if path.starts_with("/") { "" } else { "/" }}${path}")
     cmd.timeout_ns = 4000000000u64
     let raw = try {
         let out = std.sys.Process.run(cmd)?
@@ -95,104 +139,218 @@ pub fn probe_http_ready(port: u64) -> (bool, u64) needs { std.sys.Process } {
     (ok, code)
 }
 
-/// Fetches the latest real Docker Compose logs for a site.
-pub fn fetch_container_logs(root_dir: str, site: Site) -> str needs { std.sys.Fs, std.sys.Process } {
-    let .Some(bin) = resolve_docker_bin() else {
-        return "Docker CLI not found. Install Docker Desktop to view live container logs."
+/// Gets a read of the last `lines` lines of a site's container logs ready for a background job. Returns
+/// (true, the script to run) or (false, why there are none).
+pub fn prepare_logs(root_dir: str, site: Site, lines: u64) -> (bool, str) needs { std.sys.Fs } {
+    if resolve_docker_bin().is_none() {
+        return (false, "Docker CLI not found. Install Docker Desktop to view live container logs.")
     }
     let layout = compute_site_layout(root_dir, site)
     if !path_exists(layout.config_file) {
-        return "No docker-compose.yml yet for ${site.name}. Start the site first."
+        return (false, "No docker-compose.yml yet for ${site.name}. Start the site first.")
     }
-    let (ok, out) = run_docker_sh("\"${bin}\" compose -f \"${layout.config_file}\" logs --tail 40 --no-color 2>&1", 6000000000u64)
-    if !ok {
-        return "Could not read container logs (is Docker Desktop running?)."
-    }
-    if out.trim().is_empty() {
-        "Container has no logs yet (start the site to boot containers)."
-    } else {
-        out
-    }
+    (true, "exec 2>&1 </dev/null\nperl -e 'alarm 20; exec @ARGV' docker compose -f ${shell_quote(layout.config_file)} logs --tail ${lines} --no-color\n")
 }
 
-/// Executes real `docker compose up -d` (pulling images + booting containers with full PATH)
-/// or `down`, then checks container + HTTP readiness. Never fakes "running" when Docker is offline.
-pub fn run_site_container_lifecycle(root_dir: str, site: Site, start: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
-    let layout = compute_site_layout(root_dir, site)
-    let _ = scaffold_site_on_disk(root_dir, site)
+/// Shell lines that define `say`, `give_up` and `need_docker`.
+fn script_basics() -> str {
+    let out = "say() { printf '%s\\n' \"$$*\"; }\ngive_up() { say \"$$*\"; exit 1; }\n"
+    // The alarm ends the check when Docker Desktop hangs; macOS has no timeout command
+    out.push("need_docker() { perl -e 'alarm 10; exec @ARGV' docker info >/dev/null 2>&1 || give_up \"Docker Desktop is not running — click 'Start Docker' in the header first\"; }\n")
+    out
+}
 
-    let .Some(bin) = resolve_docker_bin() else {
+/// The first lines of a script about one site: they set `name` and define `compose`, `port_taken`
+/// and the functions of script_basics.
+fn script_head(site: Site, config: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("exec 2>&1 </dev/null\nname=${shell_quote(site.name)}\n")
+    b.push_str("compose() { docker compose -f ${config} \"$$@\"; }\n")
+    b.push_str(script_basics())
+    // Whether something other than this site's containers listens on port $1
+    b.push_str("port_taken() {\n")
+    b.push_str("  /usr/sbin/lsof -nP -iTCP:\"$$1\" -sTCP:LISTEN >/dev/null 2>&1 || /usr/bin/nc -z -G 1 127.0.0.1 \"$$1\" >/dev/null 2>&1 || return 1\n")
+    b.push_str("  own=$$(compose --profile tools ps -q 2>/dev/null)\n")
+    b.push_str("  for id in $$(docker ps -q --no-trunc --filter publish=\"$$1\"); do\n")
+    b.push_str("    case \"$$own\" in *\"$$id\"*) return 1 ;; esac\n  done\n}\n")
+    b.to_str() catch { std.Malformed { .. } => "exit 1\n" }
+}
+
+/// Shell line that gives up, and names the port, when something else holds one of `ports`.
+/// Docker cannot be left to notice: it can publish a port that a program already has on
+/// 127.0.0.1, and the browser then shows that program. `advice` is shell text.
+fn check_ports_line(ports: [u64], advice: str) -> str {
+    let list = ""
+    for p in ports {
+        list.push(" ${p}")
+    }
+    "for p in${list}; do ! port_taken $$p || give_up \"Port $$p is already taken by another program or container on this Mac. ${advice}\"; done\n"
+}
+
+/// Shell lines that wait up to 5 minutes until a Node or custom app answers, as it first installs
+/// its packages. They stop when its container does.
+fn wait_for_app_lines(site: Site) -> str {
+    for p in site.ports {
+        if p.primary && p.protocol != "http" {
+            return ""
+        }
+    }
+    let out = "n=0\nwhile [ $$n -lt 150 ] && [ \"$$(docker inspect -f '{{.State.Running}}' ${shell_quote(site.container_id)} 2>/dev/null)\" = true ]; do\n"
+    out.push("  [ \"$$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:${site.port}/)\" = 000 ] || break\n  n=$$((n+1))\n  sleep 2\ndone\n")
+    out
+}
+
+/// Shell script for one lifecycle action (start | stop | restart | rebuild) on a site whose
+/// files are on disk. Its last line of output says how it went. It needs docker on PATH.
+pub fn lifecycle_script(root_dir: str, site: Site, action: str) -> str {
+    lifecycle_script_with(root_dir, site, action, "", "")
+}
+
+/// lifecycle_script with `prelude`, shell lines that run before compose does. They can set
+/// `note`, which is added to the closing message. `after` runs once the containers are up, and
+/// can set `note` and `address`, the address in that message.
+fn lifecycle_script_with(root_dir: str, site: Site, action: str, prelude: str, after: str) -> str {
+    let layout = compute_site_layout(root_dir, site)
+    let config = shell_quote(layout.config_file)
+    let b = std.bytes.Bytes.new()
+    b.push_str(script_head(site, config))
+    b.push_str("note=\nneed_docker\n")
+    if action != "stop" {
+        let ports: Vec<u64> = []
+        for p in site_host_ports(site) {
+            // The database browser is not part of a start
+            if p != site.tools_port {
+                ports.push(p)
+            }
+        }
+        b.push_str(check_ports_line(ports.view_of(), "Close it, then start $$name again."))
+    }
+    b.push_str(prelude)
+    if action == "stop" {
+        b.push_str("[ -f ${config} ] || { say \"$$name has no containers to stop\"; exit 0; }\n")
+        // Without the profile, an open database browser would stay up and hold the network
+        b.push_str("compose --profile tools down --remove-orphans || give_up \"Docker compose down failed for $$name\"\n")
+        b.push_str("say \"Stopped and removed containers for $$name\"\n")
+    } else {
+        let dockerfile = shell_quote(std.path.join(layout.site_root, if runs_own_dockerfile(site) { "app/Dockerfile" } else { ".siteforge/php/Dockerfile" }))
+        if action == "rebuild" {
+            b.push_str("compose build --pull || give_up \"Could not build the image of $$name\"\n")
+        } else {
+            // Offline, a build fails even when the image from last time is still there
+            b.push_str("if [ -f ${dockerfile} ]; then compose build || say 'The build failed; using the image from last time if there is one'; fi\n")
+        }
+        if action == "restart" {
+            b.push_str("compose stop\n")
+        }
+        let recreate = if action == "rebuild" { " --force-recreate" } else { "" }
+        b.push_str("if ! compose up -d --wait --wait-timeout 240 --remove-orphans${recreate}; then\n")
+        b.push_str("  say 'Not every service became ready; starting without waiting'\n")
+        b.push_str("  compose up -d --remove-orphans || give_up \"Docker compose up failed for $$name — check Docker Desktop and Logs\"\n")
+        b.push_str("fi\n")
+        if runs_dev_command(site) {
+            b.push_str(wait_for_app_lines(site))
+        }
+        b.push_str("address=http://127.0.0.1:${site.port}\n${after}")
+        b.push_str("code=$$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 http://127.0.0.1:${site.port}/)\n")
+        b.push_str("if [ \"$$code\" -ge 200 ] && [ \"$$code\" -lt 500 ]; then\n")
+        b.push_str("  say \"$$name is live on $$address (HTTP $$code)$$note\"\n")
+        b.push_str("elif [ \"$$(docker inspect -f '{{.State.Running}}' ${shell_quote(site.container_id)} 2>/dev/null)\" = true ]; then\n")
+        b.push_str("  say \"$$name container is running on :${site.port} (finishing startup)$$note\"\n")
+        b.push_str("else\n")
+        if runs_dev_command(site) {
+            b.push_str("  compose logs --tail 30 --no-color app\n")
+        }
+        b.push_str("  give_up \"$$name container did not stay running — click Refresh Docker Logs in Tools\"\nfi\n")
+    }
+    b.to_str() catch { std.Malformed { .. } => "exit 1" }
+}
+
+/// Shell lines that set site.db_password in the running database of a site from the old
+/// generator, and only then replace its files with the new ones.
+fn change_password_prelude(root_dir: str, site: Site, router_mode: str) -> str {
+    let layout = compute_site_layout(root_dir, site)
+    let volume = "${site.id}_db_data"
+    let b = std.bytes.Bytes.new()
+    // Without a volume there is no data to lose, and the new file can start afresh
+    b.push_str("if ! volumes=$$(docker volume ls -q --filter 'name=^${volume}$$') || [ \"$$volumes\" = ${volume} ]; then\n")
+    b.push_str("  ( ${change_db_password_script("compose", site)} ) || note='. It still runs on its old compose file: its database password could not be changed'\n")
+    b.push_str("fi\nif [ -z \"$$note\" ]; then\n")
+    for f in generate_stack_files(site, router_mode) {
+        let path = std.path.join(layout.site_root, f.rel_path)
+        b.push_str("mkdir -p ${shell_quote(std.path.parent(path) ?? layout.site_root)} && printf '%s' ${shell_quote(f.body)} > ${shell_quote(path)} || give_up \"Could not write the files of $$name\"\n")
+    }
+    b.push_str("printf '%s' ${shell_quote(std.json.encode(layout))} > ${shell_quote(layout.metadata_file)}\nfi\n")
+    b.to_str() catch { std.Malformed { .. } => "exit 1\n" }
+}
+
+/// Gets a site ready for `action` without waiting for Docker: writes its files where that is
+/// safe now. Returns (true, the script to run) or (false, why it cannot run).
+pub fn prepare_lifecycle(root_dir: str, site: Site, action: str) -> (bool, str) needs { std.sys.Fs } {
+    if resolve_docker_bin().is_none() {
         return (false, "Docker is not installed — install Docker Desktop to run real containers")
     }
-    if !docker_daemon_ready() {
-        return (false, "Docker Desktop is not running — click 'Start Docker' in the header first")
+    if action == "stop" {
+        return (true, lifecycle_script(root_dir, site, action))
     }
-
-    let action = if start { "up -d --wait" } else { "down" }
-    // Allow up to 4 minutes for first-time Docker image pulls & DB healthchecks
-    let (ran, _out) = run_docker_sh("\"${bin}\" compose -f \"${layout.config_file}\" ${action} 2>&1", 240000000000u64)
-
-    if !ran {
-        // Retry once without --wait if a service has no healthcheck or slow boot
-        if start {
-            let (ran2, _out2) = run_docker_sh("\"${bin}\" compose -f \"${layout.config_file}\" up -d 2>&1", 240000000000u64)
-            if !ran2 {
-                return (false, "Docker compose up failed for ${site.name} — check Docker Desktop and Logs")
+    if !path_exists(std.path.join(router_dir(root_dir), "Caddyfile")) {
+        // Sites from before there was a router, and none has been saved since
+        let _ = write_router_files(root_dir, sites_with(root_dir, site).view_of())
+    }
+    let mode = load_settings(root_dir).router_mode
+    let after = start_address_lines(root_dir, site, mode)
+    let keep_note = ""
+    match plan_for_site(root_dir, site) {
+        .Replace => {
+            let written = write_site_files(root_dir, site)
+            return if written.ok { (true, lifecycle_script_with(root_dir, site, action, scaffold_lines(root_dir, site), after)) } else { (false, written.message) }
+        }
+        .Keep { why } => {
+            keep_note = why.clone()
+        }
+        .ChangePassword => {
+            if !site.db_password.is_empty() {
+                return (true, lifecycle_script_with(root_dir, site, action, change_password_prelude(root_dir, site, mode), after))
             }
-        } else {
-            return (false, "Docker compose down failed for ${site.name}")
+            keep_note = "it has no new database password yet"
         }
     }
-
-    if !start {
-        return (true, "Stopped and removed containers for ${site.name}")
-    }
-
-    let (http_ok, code) = probe_http_ready(site.port)
-    if http_ok {
-        (true, "${site.name} is live on http://127.0.0.1:${site.port} (HTTP ${code})")
-    } else if is_container_running(site.container_id) {
-        (true, "${site.name} container is running on :${site.port} (finishing startup)")
-    } else {
-        (false, "${site.name} container did not stay running — click Refresh Docker Logs in Tools")
-    }
+    (true, lifecycle_script_with(root_dir, site, action, "note=${shell_quote(". It still runs on its old compose file: ${keep_note}")}\n", after))
 }
 
-/// Stops and removes the site's Docker containers/volumes and deletes its folder on disk.
-pub fn delete_site_on_disk(root_dir: str, site: Site) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+/// Shell script that removes a site's containers and volumes, and then its folder. Its last
+/// line of output says how it went. If the containers cannot be removed, the files stay: they
+/// are needed to try again.
+pub fn delete_script(root_dir: str, site: Site, has_docker: bool) -> str {
     let layout = compute_site_layout(root_dir, site)
-    if resolve_docker_bin() is .Some(bin) {
-        if path_exists(layout.config_file) {
-            let _ = run_docker_sh("\"${bin}\" compose -f \"${layout.config_file}\" down -v --remove-orphans 2>&1", 30000000000u64)
-        }
+    let config = shell_quote(layout.config_file)
+    let folder = shell_quote(layout.site_root)
+    let b = std.bytes.Bytes.new()
+    b.push_str(script_head(site, config))
+    if has_docker {
+        b.push_str("if [ -f ${config} ]; then\n  need_docker\n")
+        b.push_str("  compose --profile tools down -v --remove-orphans || give_up \"Could not remove the containers of $$name, so nothing was deleted\"\n")
+        // The compose file no longer names the volume of an engine the site used before
+        b.push_str("  docker volume ls -q --filter ${shell_quote("label=com.docker.compose.project=${site.id}")} | while read -r v; do docker volume rm \"$$v\"; done\n")
+        b.push_str("  docker image ls -q ${custom_image_name(site)} | while read -r i; do docker image rm -f \"$$i\"; done\nfi\n")
     }
-    if path_exists(layout.site_root) {
-        let rm = std.sys.command("/bin/rm")
-        rm.args.push("-rf")
-        rm.args.push(layout.site_root.clone())
-        rm.timeout_ns = 10000000000u64
-        let _ = try {
-            let _ = std.sys.Process.run(rm)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-            std.sys.Nonzero { .. } => false
-        }
-    }
-    (true, "Deleted ${site.name} containers and local files")
+    b.push_str("rm -rf -- ${folder} || give_up \"Could not delete every file of $$name in \"${folder}\n")
+    b.push_str("say \"Deleted $$name and its files\"\n")
+    b.to_str() catch { std.Malformed { .. } => "exit 1" }
 }
 
-/// Refreshes every site's status from the real Docker daemon (never stale UI state).
-pub fn sync_sites_with_docker(mut sites: Vec<Site>) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if !docker_daemon_ready() {
-        for i in 0..sites.len() {
-            sites[i].status = "stopped"
-        }
-        return false
+/// Puts a text on the clipboard, which pkg/ui/desktop can only do with files and pictures. It
+/// travels in the environment, not in an argument that every user of this Mac can see.
+fn copy_to_clipboard(text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push("printf %s \"$$SITEFORGE_COPY\" | /usr/bin/pbcopy")
+    cmd.env = .Some(["SITEFORGE_COPY=${text}", "LC_CTYPE=UTF-8"])
+    cmd.timeout_ns = 5000000000u64
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
     }
-    for i in 0..sites.len() {
-        let up = is_container_running(sites[i].container_id)
-        sites[i].status = if up { "running" } else { "stopped" }
-    }
-    true
 }

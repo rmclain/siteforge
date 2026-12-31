@@ -1,0 +1,252 @@
+namespace siteforge
+
+/// Detects, and checks that a site can be built from everything found.
+fn detected(repo_dir: str, repo_name: str) -> Vec<RepoProject> needs { std.sys.Fs } {
+    let found = detect_repo_projects(repo_dir, repo_name)
+    for project in found {
+        assert validate_blueprint(project.blueprint).is_empty()
+        assert project.blueprint.id == "github-import"
+        assert !project.reasons.is_empty()
+        if project.blueprint.stack != "wordpress" {
+            assert project.blueprint.app_version == ""
+        }
+    }
+    found
+}
+
+fn write_link(target: str, link: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.symlink(target, link)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "php_for picks the highest PHP that meets a Composer constraint" {
+    let cases: [(str, str)] = [
+        ("^8.2", "8.4"), ("~8.2.0", "8.2"), ("~8.2", "8.4"), (">=8.1", "8.4"), ("8.2.*", "8.2"), ("8.3", "8.3"),
+        ("^7.4 || ^8.0", "8.4"), ("^7.4|~8.3.0", "8.3"), (">=8.1 <8.4", "8.3"), (">= 8.1, < 8.3", "8.2"),
+        ("8.1 - 8.3", "8.3"), ("^8.2.15", "8.4"), ("*", "8.4"), ("", "8.4"), (">=8.2 !=8.4.1", "8.4")
+    ]
+    for (constraint, version) in cases {
+        let (php, meets) = php_for(constraint, ["8.3", "8.4", "8.2"])
+        assert meets
+        assert php == version
+    }
+    for constraint in ["^7.4", "~8.1.0", ">=8.5", "^9.0", "dev-main"] {
+        let (php, meets) = php_for(constraint, ["8.3", "8.4", "8.2"])
+        assert !meets
+        assert php == "8.4"
+    }
+}
+
+test "folder_slug keeps plain folder names" {
+    for name in ["My_Plugin.v2", "shop-theme", "a"] {
+        assert folder_slug(name) == name
+    }
+    assert folder_slug("My Plugin!") == "my-plugin"
+    assert folder_slug(".github") == "github"
+    assert folder_slug("../up") == "up"
+    assert folder_slug("") == "project"
+}
+
+test "repo_text reads no links, large files or paths out of the clone" {
+    provide { std.sys.MemFs } {
+        let repo = "/mem/text/repo"
+        assert write_file("/mem/text/secret/key.txt", "secret")
+        assert write_file("${repo}/docs/a.txt", "a")
+        assert write_link("/mem/text/secret/key.txt", "${repo}/key.txt")
+        assert write_link("/mem/text/secret", "${repo}/folder")
+        assert write_link("docs/a.txt", "${repo}/inside.txt")
+        assert repo_text(repo, "docs/a.txt") == .Some("a")
+        for rel in ["key.txt", "folder/key.txt", "inside.txt", "../secret/key.txt", "/mem/text/secret/key.txt", "docs", "", "none.txt"] {
+            assert repo_text(repo, rel).is_none()
+        }
+        let big = "0123456789abcdef"
+        while big.len() < 524288 {
+            big = "${big}${big}"
+        }
+        assert write_file("${repo}/most.txt", big)
+        assert write_file("${repo}/more.txt", "${big}x")
+        assert repo_text(repo, "most.txt").is_some()
+        assert repo_text(repo, "more.txt").is_none()
+        // The clone itself can be reached through a link, as /tmp is on macOS
+        assert write_link(repo, "/mem/text/alias")
+        assert repo_text("/mem/text/alias", "docs/a.txt") == .Some("a")
+    }
+}
+
+test "a plugin sets PHP, WordPress and the plugins it needs" {
+    provide { std.sys.MemFs } {
+        assert write_file("/mem/p1/index.php", "<?php // Silence is golden.\n")
+        assert write_file("/mem/p1/shop.php", "<?php\r\n/**\r\n * Plugin Name: Shop Tools\r\n * Requires PHP: 8.4\r\n * Requires Plugins: woocommerce, wp-graphql, --bad, Bad Name\r\n */\r\n")
+        let found = detected("/mem/p1", "shop-tools")
+        assert found.len() == 1
+        assert found[0].kind == "wp-plugin"
+        assert found[0].subdir == ""
+        assert found[0].slug == "shop-tools"
+        assert found[0].reasons == ["shop.php has the header Plugin Name: Shop Tools"]
+        assert found[0].warnings.is_empty()
+        assert found[0].required_plugins == ["woocommerce", "wp-graphql"]
+        assert found[0].blueprint.stack == "wordpress"
+        assert found[0].blueprint.runtime_version == "8.4"
+        assert found[0].blueprint.app_version == "6.7"
+
+        // Low needs keep the defaults; the header can be on the first line
+        assert write_file("/mem/p2/a.php", "<?php /* Plugin Name: A */\n# requires php: 7.4\n# Requires at least: 5.0\n")
+        let low = detected("/mem/p2", "a")
+        assert low.len() == 1
+        assert low[0].reasons == ["a.php has the header Plugin Name: A"]
+        assert low[0].blueprint.runtime_version == "8.3"
+        assert low[0].blueprint.app_version == "6.7"
+
+        // More than SiteForge lists
+        assert write_file("/mem/p3/a.php", "<?php\n/*\nPlugin Name: A\nRequires PHP: 9.1\nRequires at least: 99.0\n*/\n")
+        let high = detected("/mem/p3", "a")
+        assert high[0].blueprint.runtime_version == "8.4"
+        assert high[0].blueprint.app_version == "latest"
+        assert high[0].warnings.len() == 2
+    }
+}
+
+test "a header after the first 8 KB is no header" {
+    provide { std.sys.MemFs } {
+        let filler = "// 0123456789abc\n"
+        while filler.len() < 8192 {
+            filler = "${filler}${filler}"
+        }
+        assert write_file("/mem/late/a.php", "<?php\n${filler}\n// Plugin Name: Late\n")
+        assert detected("/mem/late", "late").is_empty()
+    }
+}
+
+test "a child theme names its parent" {
+    provide { std.sys.MemFs } {
+        assert write_file("/mem/t1/style.css", "/*\nTheme Name: Shop Child\nTemplate: twentytwentyfive\n*/\n")
+        let found = detected("/mem/t1", "Shop Child")
+        assert found.len() == 1
+        assert found[0].kind == "wp-theme"
+        assert found[0].slug == "shop-child"
+        assert found[0].parent_theme == "twentytwentyfive"
+
+        assert write_file("/mem/t2/style.css", "/*\nTheme Name: Odd\nTemplate: --path=/etc\n*/\n")
+        let odd = detected("/mem/t2", "odd")
+        assert odd[0].parent_theme == ""
+        assert odd[0].warnings.len() == 1
+        // A plain stylesheet is no theme
+        assert write_file("/mem/t3/style.css", "body { color: red }\n")
+        assert detected("/mem/t3", "css").is_empty()
+    }
+}
+
+test "plugins and themes in subfolders are one candidate each" {
+    provide { std.sys.MemFs } {
+        assert write_file("/mem/sub/README.md", "# Two\n")
+        assert write_file("/mem/sub/my-plugin/my-plugin.php", "<?php\n/* Plugin Name: Mine */\n")
+        assert write_file("/mem/sub/my-theme/style.css", "/* Theme Name: Mine */\n")
+        assert write_file("/mem/sub/vendor/x.php", "<?php\n/* Plugin Name: Not mine */\n")
+        assert write_link("/mem/sub/my-plugin", "/mem/sub/zlink")
+        let found = detected("/mem/sub", "two")
+        assert found.len() == 2
+        assert found[0].kind == "wp-plugin"
+        assert found[0].subdir == "my-plugin"
+        assert found[0].slug == "my-plugin"
+        assert found[1].kind == "wp-theme"
+        assert found[1].subdir == "my-theme"
+    }
+}
+
+test "a wp-content repository is one candidate" {
+    provide { std.sys.MemFs } {
+        assert write_file("/mem/c1/plugins/one/one.php", "<?php\n/* Plugin Name: One\nRequires PHP: 8.4\nRequires Plugins: two, woocommerce */\n")
+        assert write_file("/mem/c1/plugins/two/two.php", "<?php\n/* Plugin Name: Two */\n")
+        assert write_file("/mem/c1/themes/shop/style.css", "/* Theme Name: Shop */\n")
+        let found = detected("/mem/c1", "site-content")
+        assert found.len() == 1
+        assert found[0].kind == "wp-content"
+        assert found[0].subdir == ""
+        assert found[0].blueprint.runtime_version == "8.4"
+        // Two is in the repository already
+        assert found[0].required_plugins == ["woocommerce"]
+
+        assert write_file("/mem/c2/wp-content/themes/shop/style.css", "/* Theme Name: Shop */\n")
+        let below = detected("/mem/c2", "site")
+        assert below.len() == 1
+        assert below[0].kind == "wp-content"
+        assert below[0].subdir == "wp-content"
+
+        // A whole WordPress
+        assert write_file("/mem/c3/wp-includes/version.php", "<?php\n$$wp_version = '6.5';\n")
+        let whole = detected("/mem/c3", "site")
+        assert whole.len() == 1
+        assert whole[0].subdir == "wp-content"
+        assert whole[0].warnings.len() == 1
+    }
+}
+
+test "a Laravel app gives its PHP, database, Redis and version" {
+    provide { std.sys.MemFs } {
+        assert write_file("/mem/l1/artisan", "#!/usr/bin/env php\n")
+        assert write_file("/mem/l1/composer.json", "{\"require\":{\"php\":\"~8.2.0\",\"laravel/framework\":\"^10.0|^11.0\",\"predis/predis\":\"^2.0\",\"ext-redis\":\"*\"}}")
+        assert write_file("/mem/l1/.env.example", "APP_NAME=Shop\n#DB_CONNECTION=mysql\nDB_CONNECTION=pgsql\n")
+        let found = detected("/mem/l1", "shop")
+        assert found.len() == 1
+        assert found[0].kind == "laravel"
+        assert found[0].app_version == "11"
+        assert found[0].blueprint.stack == "laravel"
+        assert found[0].blueprint.runtime_version == "8.2"
+        assert found[0].blueprint.db_engine == "postgres"
+        assert found[0].blueprint.extra_services == ["redis"]
+        assert found[0].warnings.is_empty()
+
+        assert write_file("/mem/l1/composer.lock", "{\"packages\":[{\"name\":\"a/b\",\"version\":\"v1.0.0\"},{\"name\":\"laravel/framework\",\"version\":\"v10.48.2\"}]}")
+        assert write_file("/mem/l1/composer.json", "{\"require\":{\"php\":\"^7.4\",\"laravel/framework\":\"^10.0|^11.0\"}}")
+        assert write_file("/mem/l1/.env.example", "DB_CONNECTION=\"mariadb\"\n")
+        let old = detected("/mem/l1", "shop")
+        assert old[0].app_version == "10"
+        assert old[0].blueprint.runtime_version == "8.4"
+        assert old[0].blueprint.db_engine == "mysql"
+        assert old[0].blueprint.extra_services.is_empty()
+        assert old[0].warnings.len() == 1
+
+        // A package for Laravel is no application, and a subfolder does not count
+        assert write_file("/mem/l2/composer.json", "{\"require\":{\"laravel/framework\":\"^12.0\"}}")
+        assert detected("/mem/l2", "package").is_empty()
+        assert write_file("/mem/l3/api/artisan", "")
+        assert write_file("/mem/l3/api/composer.json", "{\"require\":{\"laravel/framework\":\"^12.0\"}}")
+        assert detected("/mem/l3", "mono").is_empty()
+    }
+}
+
+test "a Symfony app takes its database from DATABASE_URL" {
+    provide { std.sys.MemFs } {
+        assert write_file("/mem/s1/composer.json", "{\"require\":{\"php\":\">=8.2\",\"symfony/framework-bundle\":\"7.2.*\"}}")
+        assert write_file("/mem/s1/.env", "# DATABASE_URL=\"postgresql://app@127.0.0.1/app\"\nDATABASE_URL=\"mysql://app:pw@127.0.0.1:3306/app\"\n")
+        let found = detected("/mem/s1", "crm")
+        assert found.len() == 1
+        assert found[0].kind == "symfony"
+        assert found[0].app_version == "7"
+        assert found[0].blueprint.runtime_version == "8.4"
+        assert found[0].blueprint.db_engine == "mysql"
+        assert !std.json.encode(found).contains("pw@")
+
+        assert write_file("/mem/s1/.env", "DATABASE_URL=\"sqlite:///%kernel.project_dir%/var/data.db\"\n")
+        let lite = detected("/mem/s1", "crm")
+        assert lite[0].blueprint.db_engine == "postgres"
+        assert lite[0].warnings.len() == 1
+    }
+}
+
+test "repositories without a known project give no candidate" {
+    provide { std.sys.MemFs } {
+        assert write_file("/mem/n1/README.md", "# Hello\n")
+        assert detected("/mem/n1", "hello").is_empty()
+        for body in ["{\"require\":", "", "[]", "{\"require\":[]}", "{\"require\":\"laravel/framework\"}", "{\"require\":{\"php\":8}}"] {
+            assert write_file("/mem/n2/composer.json", body)
+            assert write_file("/mem/n2/artisan", "")
+            assert detected("/mem/n2", "broken").is_empty()
+        }
+        assert detected("/mem/missing", "missing").is_empty()
+    }
+}

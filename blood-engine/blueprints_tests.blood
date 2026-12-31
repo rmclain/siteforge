@@ -1,0 +1,245 @@
+namespace siteforge
+
+const RAILS_FILE: str = "{\"id\":\"rails-app\",\"name\":\"Rails\",\"stack\":\"rails\"}"
+
+fn has_blueprint(bps: [Blueprint], id: str) -> bool {
+    for bp in bps {
+        if bp.id == id {
+            return true
+        }
+    }
+    false
+}
+
+test "blueprint files load, and each bad one gives one error" {
+    provide { std.sys.MemFs } {
+        let root = "/mem/bp-load"
+        let (none, no_errors) = load_custom_blueprints(root)
+        assert none.is_empty() && no_errors.is_empty()
+
+        assert write_file("${root}/blueprints/django.json", "{\"id\":\"django\",\"name\":\"Django\",\"stack\":\"custom\",\"image\":\"python:3.13-slim\",\"dev_command\":\"python manage.py runserver 0.0.0.0:{port}\",\"ports\":[{\"name\":\"web\",\"container_port\":8000,\"primary\":true}]}")
+        assert write_file("${root}/blueprints/mine.json", "{\"id\":\"mine\",\"name\":\"Mine\",\"category\":\"Work\",\"stack\":\"static\",\"description\":\"\"}")
+        assert write_file("${root}/blueprints/foo.json", RAILS_FILE)
+        assert write_file("${root}/blueprints/clash.json", "{\"id\":\"bp-wp-standard\",\"name\":\"Clash\",\"stack\":\"wordpress\"}")
+        assert write_file("${root}/blueprints/twice.json", "{\"id\":\"django\",\"name\":\"Again\",\"stack\":\"static\"}")
+        assert write_file("${root}/blueprints/slip.json", "{\"id\":\"../up\",\"name\":\"Up\",\"stack\":\"static\"}")
+        assert write_file("${root}/blueprints/broken.json", "{\"id\":")
+        assert write_file("${root}/blueprints/nameless.json", "{\"id\":\"nameless\",\"stack\":\"static\"}")
+        assert write_file("${root}/blueprints/notes.txt", "not a blueprint")
+
+        let (bps, errors) = load_custom_blueprints(root)
+        assert bps.len() == 2
+        assert bps[0].id == "django"
+        assert bps[0].category == "Custom"
+        assert bps[0].mount == "/app"
+        assert bps[1].category == "Work"
+        assert errors.len() == 6
+        assert errors[0].starts_with("blueprints/broken.json: not a blueprint")
+        assert errors[1] == "blueprints/clash.json: id 'bp-wp-standard' belongs to a built-in blueprint"
+        assert errors[2] == "blueprints/foo.json: stack 'rails' is not supported"
+        assert errors[3].starts_with("blueprints/nameless.json: not a blueprint")
+        assert errors[3].contains("name")
+        assert errors[4] == "blueprints/slip.json: id '../up' may only contain a-z, 0-9 and single '-' between them"
+        assert errors[5] == "blueprints/twice.json: id 'django' is already used by blueprints/django.json"
+
+        let (all, same_errors) = all_blueprints(root)
+        assert all.len() == default_blueprints().len() + 2
+        assert all[0].id == "bp-wp-standard"
+        assert all[all.len() - 1].id == "mine"
+        assert same_errors == errors
+    }
+}
+
+test "blueprint versions must have an image together" {
+    let bp = Blueprint { id: "old-wp", name: "Old WP", stack: "wordpress", app_version: "6.6", runtime_version: "8.3" }
+    assert validate_blueprint(bp).is_empty()
+    bp.runtime_version = "8.4"
+    assert validate_blueprint(bp).len() == 1
+    bp.app_version = "4.0"
+    assert validate_blueprint(bp) == ["Version 4.0 is not supported for WordPress"]
+    let custom = django_blueprint()
+    custom.image = "--privileged"
+    assert validate_blueprint(custom) == ["'--privileged' is not a Docker image name, such as python:3.13-slim"]
+}
+
+test "save_blueprint keeps an existing blueprint unless told to replace it" {
+    provide { std.sys.MemFs } {
+        let root = "/mem/bp-save"
+        let bp = django_blueprint()
+        bp.id = "django"
+        bp.category = ""
+        let (saved, errors) = save_blueprint(root, bp, false)
+        assert saved && errors.is_empty()
+        assert path_exists("${root}/blueprints/django.json")
+
+        bp.name = "Django 2"
+        let (again, why) = save_blueprint(root, bp, false)
+        assert !again
+        assert why == ["Blueprint 'django' exists already (blueprints/django.json)"]
+        assert load_custom_blueprints(root).0[0].name == "Django"
+        assert save_blueprint(root, bp, true).0
+        let (bps, _none) = load_custom_blueprints(root)
+        assert bps.len() == 1
+        assert bps[0].name == "Django 2"
+        assert bps[0].category == "Custom"
+
+        // A blueprint the person keeps under another file name is replaced there
+        assert write_file("${root}/blueprints/my-file.json", "{\"id\":\"site-x\",\"name\":\"X\",\"stack\":\"static\"}")
+        let x = Blueprint { id: "site-x", name: "X2", stack: "static" }
+        assert !save_blueprint(root, x, false).0
+        assert save_blueprint(root, x, true).0
+        assert !path_exists("${root}/blueprints/site-x.json")
+        // An unreadable file is not overwritten unasked either
+        assert write_file("${root}/blueprints/draft.json", "{")
+        assert !save_blueprint(root, Blueprint { id: "draft", name: "Draft", stack: "static" }, false).0
+
+        assert !save_blueprint(root, Blueprint { id: "bp-wp-standard", name: "Mine", stack: "wordpress" }, true).0
+        assert !save_blueprint(root, Blueprint { id: "../up", name: "Up", stack: "static" }, true).0
+        assert !save_blueprint(root, Blueprint { id: "rails", name: "Rails", stack: "rails" }, true).0
+        assert !save_blueprint(root, Blueprint { id: "blank", name: " ", stack: "static" }, true).0
+    }
+}
+
+test "delete_blueprint removes custom blueprints only" {
+    provide { std.sys.MemFs } {
+        let root = "/mem/bp-delete"
+        assert !delete_blueprint(root, "bp-wp-standard")
+        assert !delete_blueprint(root, "django")
+        let bp = django_blueprint()
+        bp.id = "django"
+        assert save_blueprint(root, bp, false).0
+        assert write_file("${root}/blueprints/bp-wp-standard.json", "{\"id\":\"bp-wp-standard\",\"name\":\"Clash\",\"stack\":\"wordpress\"}")
+        assert !delete_blueprint(root, "bp-wp-standard")
+        assert !delete_blueprint(root, "../sites")
+        assert delete_blueprint(root, "django")
+        assert !delete_blueprint(root, "django")
+        assert load_custom_blueprints(root).0.is_empty()
+    }
+}
+
+test "save-as-blueprint, then load, gives the same stack, template and ports" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/bp-round"
+        let django = django_blueprint()
+        django.post_install = ["run:python manage.py migrate"]
+        let sources: Vec<Blueprint> = [django, Blueprint { id: "bp-svelte", name: "Svelte", stack: "vite", template: "svelte-ts", runtime_version: "20", extra_services: ["redis"] }, Blueprint { id: "bp-old-wp", name: "Old", stack: "wordpress", app_version: "6.6", runtime_version: "8.2", web_server: "apache", db_engine: "mariadb", post_install: ["woo-install"] }]
+        for source in sources {
+            let (made, problems) = build_new_site([], NewSiteRequest { name: "My ${source.name}", blueprint_id: source.id.clone() }, sources.view_of(), root, [])
+            assert problems.is_empty()
+            let .Some(site) = made else {
+                assert false
+                return
+            }
+            let before = site.clone()
+            let done = run_site_action(root, mut site, "save-as-blueprint", [])
+            assert done.ok
+            assert !done.site_changed
+            assert site == before
+            assert !run_site_action(root, mut site, "save-as-blueprint", []).ok
+            assert run_site_action(root, mut site, "save-as-blueprint", [ActionArg { key: "replace", value: "yes" }]).ok
+
+            let (bps, errors) = load_custom_blueprints(root)
+            assert errors.is_empty()
+            assert has_blueprint(bps.view_of(), site.id)
+            let (copied, why) = build_new_site([], NewSiteRequest { name: "Copy", blueprint_id: site.id.clone() }, bps.view_of(), root, [])
+            assert why.is_empty()
+            let .Some(copy) = copied else {
+                assert false
+                return
+            }
+            assert copy.stack == site.stack
+            assert copy.template == site.template
+            assert copy.ports == site.ports
+            assert copy.app_version == site.app_version
+            assert copy.runtime_version == site.runtime_version
+            assert copy.web_server == site.web_server
+            assert copy.db_engine == site.db_engine
+            assert copy.extra_services == site.extra_services
+            assert copy.post_install == site.post_install
+            assert copy.image == site.image
+            assert copy.scaffold == site.scaffold
+            assert copy.install_command == site.install_command
+            assert copy.dev_command == site.dev_command
+            assert copy.env == site.env
+            assert copy.mount == site.mount
+            assert copy.same_port == site.same_port
+            assert copy.admin_path == site.admin_path
+        }
+    }
+}
+
+test "every site can become a blueprint, also under another name" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/bp-sites"
+        for old in default_sites() {
+            let site = migrate_site(old)
+            assert run_site_action(root, mut site, "save-as-blueprint", [ActionArg { key: "name", value: "Copy of ${site.name}" }]).ok
+        }
+        let (bps, errors) = load_custom_blueprints(root)
+        assert errors.is_empty()
+        assert bps.len() == 4
+        // An old Next.js site runs a file that only SiteForge's older versions wrote
+        for bp in bps {
+            assert bp.name.starts_with("Copy of ")
+            assert bp.dev_command != OLD_NEXT_COMMAND
+            assert bp.ports.len() == 1
+        }
+    }
+}
+
+test "the port the app listens on is the blueprint's primary port" {
+    provide { std.sys.Random.Fixed } {
+        let source: Vec<Blueprint> = [django_blueprint()]
+        let (made, _errors) = build_new_site([], NewSiteRequest { name: "Shop", blueprint_id: "bp-django" }, source.view_of(), "/ws", [])
+        let .Some(site) = made else {
+            assert false
+            return
+        }
+        let moved = with_primary(site, "api")
+        let .Ok(bp) = blueprint_from_site(moved, "Shop") else {
+            assert false
+            return
+        }
+        assert bp.ports[0].name == "web" && bp.ports[0].primary
+        assert bp.ports[1].name == "api" && !bp.ports[1].primary
+        assert bp.ports[1].container_port == 8000
+
+        // Without that port the blueprint would send the app to another one
+        let gone: Vec<SitePort> = [moved.ports[1].clone()]
+        moved.ports = move gone
+        assert blueprint_from_site(moved, "Shop") is .Err(_)
+    }
+}
+
+test "the README is written once, and its examples are valid blueprints" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/bp-readme"
+        let path = "${root}/blueprints/README.md"
+        write_blueprints_readme(root)
+        let text = read_file(path) ?? ""
+        for field in ["app_version", "post_install", "same_port", "container_port", "{port}"] {
+            assert text.contains(field)
+        }
+        let parts = text.split("```json\n")
+        assert parts.len() == 3
+        for i in 1..parts.len() {
+            let body = parts[i].split("```")[0].clone()
+            assert write_file("${root}/blueprints/example-${i}.json", body)
+        }
+        let (bps, errors) = load_custom_blueprints(root)
+        assert errors.is_empty()
+        assert bps.len() == 2
+        assert bps[0].stack == "vite"
+        assert bps[0].post_install[0].starts_with("run:")
+        assert bps[1].image == "python:3.13-slim"
+        assert bps[1].ports[0].container_port == 8000
+        assert bps[1].admin_path == "/admin/"
+        for bp in bps {
+            assert build_new_site([], NewSiteRequest { name: "Try", blueprint_id: bp.id.clone() }, bps.view_of(), root, []).0.is_some()
+        }
+
+        assert write_file(path, "mine")
+        write_blueprints_readme(root)
+        assert read_file(path) == .Some("mine")
+    }
+}

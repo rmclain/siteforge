@@ -1,0 +1,105 @@
+namespace siteforge
+
+/// The positions of the appearance picker.
+fn theme_choices() -> Vec<str> {
+    ["system", "light", "dark"]
+}
+
+/// The positions of the router mode picker.
+fn router_choices() -> Vec<str> {
+    ["standard", "localhost"]
+}
+
+/// "All 3 domains lead to this Mac", or how many do not.
+fn dns_text(report: DnsValidationReport) -> str {
+    if report.entries.is_empty() {
+        "No site needs a domain yet"
+    } else if report.all_valid {
+        "Every site's domain leads to this Mac"
+    } else if report.missing_count == 1 {
+        "1 domain is missing in /etc/hosts"
+    } else {
+        "${report.missing_count} domains are missing in /etc/hosts"
+    }
+}
+
+fn draw_settings(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    v.row("settings-head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.text("settings-title", "Settings", st.title)
+        v.button_styled("settings-done", "Done", st.subtle, AppMsg.SetView { view: .Sites })
+    }
+    v.scroll("settings", ui.Box { w: .Fill, h: .Fill, gap: t.space_l }) { mut v =>
+        v.col("settings-workspace", ui.Box { w: .Fill, gap: t.space_s, style: st.card }) { mut v =>
+            v.row("workspace-head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("title", "Workspace folder", st.heading)
+                v.button_styled("reveal", "Reveal in Finder", st.subtle, AppMsg.RevealWorkspace)
+            }
+            text_untrusted(mut v, "workspace", s.workspace_root, st.code)
+        }
+        v.col("settings-look", ui.Box { w: .Fill, gap: t.space_m, style: st.card }) { mut v =>
+            v.text("look-title", "Appearance", st.heading)
+            ui.kit.segments(mut v, "look", ["System", "Light", "Dark"], choice_index(theme_choices().view_of(), s.theme), 300.0, t.kit) { idx =>
+                AppMsg.SetTheme { theme: choice_at(theme_choices().view_of(), idx) }
+            }
+        }
+        v.col("settings-router", ui.Box { w: .Fill, gap: t.space_m, style: st.card }) { mut v =>
+            v.text("router-title", "Site addresses", st.heading)
+            ui.kit.segments(mut v, "router", ["Domains", "Localhost ports"], choice_index(router_choices().view_of(), s.router_mode), 280.0, t.kit) { idx =>
+                AppMsg.SetRouterMode { mode: choice_at(router_choices().view_of(), idx) }
+            }
+            if s.router_mode == "standard" {
+                v.text("router-about", "Sites open on their domains, through a router on ports 80 and 443. macOS trusts its HTTPS certificates once you allow it.", st.muted)
+                v.button_styled("trust", "Trust HTTPS Certificate", st.subtle, AppMsg.TrustRouterCa)
+            } else {
+                v.text("router-about", "Sites open on http://localhost with a port, from ${PORT_MIN} up. There is no router and no HTTPS.", st.muted)
+            }
+        }
+        v.col("settings-dns", ui.Box { w: .Fill, gap: t.space_m, style: st.card }) { mut v =>
+            v.row("dns-head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("dns-title", "Local DNS", st.heading)
+                v.button_styled("dns-sync", "Sync DNS", st.subtle, AppMsg.ValidateDns)
+            }
+            v.text("dns-counts", dns_text(s.dns_report), if s.dns_report.all_valid { st.muted } else { st.bad })
+            for e in s.dns_report.entries {
+                text_untrusted(mut v, "dns-${e.domain}", "${e.domain}: ${e.status}", st.code)
+            }
+        }
+        v.col("settings-mcp", ui.Box { w: .Fill, gap: t.space_m, style: st.card }) { mut v =>
+            v.row("mcp-head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("mcp-title", "Use SiteForge from Claude Code", st.heading)
+                draw_button(mut v, "mcp-copy", "Copy", !s.mcp_command.is_empty(), st.subtle, AppMsg.CopyMcpCommand, st)
+            }
+            v.text("mcp-about", "Run this once in a terminal. Claude can then create, start and change your sites.", st.muted)
+            draw_code(mut v, "mcp-command", if s.mcp_command.is_empty() { "Open SiteForge.app to see the command with its full path." } else { s.mcp_command.clone() }, st)
+        }
+        v.row("settings-more", ui.Box { w: .Fill, gap: t.space_s }) { mut v =>
+            v.button_styled("mcp-hub", "MCP Tools", st.subtle, AppMsg.SetView { view: .McpHub })
+            v.button_styled("test-note", "Send Test Notification", st.subtle, AppMsg.SendTestNotification)
+        }
+    }
+}
+
+/// Every tool of the MCP server, and what it answers.
+fn draw_mcp_hub(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    v.row("hub-head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.text("hub-title", "MCP Tools", st.title)
+        v.button_styled("hub-back", "Back to Settings", st.subtle, AppMsg.SetView { view: .Settings })
+    }
+    v.row("hub", ui.Box { w: .Fill, h: .Fill, gap: t.space_l }) { mut v =>
+        v.scroll("hub-tools", ui.Box { w: .Fixed { pt: 250.0 }, h: .Fill, gap: 2.0 }) { mut v =>
+            for tool in mcp_tool_catalog() {
+                v.col("hub-${tool.name}", ui.Box { w: .Fill, gap: 2.0, style: if s.last_mcp_tool == tool.name { st.row_selected } else { st.row } }) { mut v =>
+                    v.text("name", tool.name, st.body_bold)
+                    v.text("about", tool.description, st.muted)
+                }
+                v.on_click(AppMsg.InvokeMcpTool { tool: tool.name.clone() })
+            }
+        }
+        v.scroll("hub-right", ui.Box { w: .Fill, h: .Fill, gap: t.space_l }) { mut v =>
+            v.text("hub-answer-title", if s.last_mcp_tool.is_empty() { "Answer" } else { "Answer of ${s.last_mcp_tool}" }, st.heading)
+            draw_code(mut v, "hub-answer", s.last_mcp_output, st)
+            v.text("hub-guide-title", "Where agents put files (siteforge://guide/file-placement)", st.heading)
+            draw_code(mut v, "hub-guide", file_placement_guide_text(s.workspace_root), st)
+        }
+    }
+}

@@ -1,0 +1,44 @@
+namespace siteforge
+
+test "local DNS hosts merge and validation passes end-to-end" {
+    let sites = default_sites()
+    let base_hosts = "127.0.0.1 localhost\n::1 localhost\n"
+
+    // Before syncing, all 4 sites are missing
+    let before = validate_dns_against_hosts("/etc/hosts", base_hosts, sites.view_of(), "/tmp/sync.sh")
+    assert !before.all_valid
+    assert before.missing_count == 4
+    assert !before.managed_block_present
+
+    // After merging the SiteForge hosts block, all 4 sites validate IPv4 + IPv6
+    let merged = merge_hosts_block(base_hosts, sites.view_of())
+    assert merged.contains("127.0.0.1 localhost")
+    let after = validate_dns_against_hosts("/etc/hosts", merged, sites.view_of(), "/tmp/sync.sh")
+    assert after.all_valid
+    assert after.valid_count == 4
+    assert after.missing_count == 0
+    assert after.managed_block_present
+
+    // Idempotent second merge preserves existing entries cleanly
+    let merged_again = merge_hosts_block(merged, sites.view_of())
+    let after2 = validate_dns_against_hosts("/etc/hosts", merged_again, sites.view_of(), "/tmp/sync.sh")
+    assert after2.all_valid
+    assert after2.valid_count == 4
+}
+
+test "a domain only counts as mapped by its whole name" {
+    let lines = "127.0.0.1\tmyshop.local shop.local.test # shop.local\n127.0.0.1 a.local b.local".lines()
+    assert !hosts_has_mapping(lines.view_of(), "127.0.0.1", "shop.local")
+    assert hosts_has_mapping(lines.view_of(), "127.0.0.1", "myshop.local")
+    assert hosts_has_mapping(lines.view_of(), "127.0.0.1", "b.local")
+}
+
+test "a .localhost domain is valid without an /etc/hosts entry" {
+    let sites = default_sites()
+    sites[0].domain = "shop.localhost"
+    assert !build_hosts_block(sites.view_of()).contains("shop.localhost")
+    let report = validate_dns_against_hosts("/etc/hosts", "127.0.0.1 localhost\n", sites.view_of(), "/tmp/sync.sh")
+    assert report.entries[0].status == "valid"
+    assert report.missing_count == 3
+    assert dns_check("shop.localhost") == "true"
+}

@@ -1,0 +1,279 @@
+namespace siteforge
+
+const SIDEBAR_WIDTH: f32 = 260.0
+const TOP_BAR_HEIGHT: f32 = 52.0
+/// New Site and Settings lie over the window in a sheet of this width.
+const SHEET_WIDTH: f32 = 760.0
+const JOBS_WIDTH: f32 = 400.0
+/// The newest jobs that the job list shows.
+const JOBS_SHOWN: u64 = 20
+
+/// The window: the sidebar with the sites, and beside it the top bar over the main pane.
+pub fn draw_app(s: MacAppState, mut v: ui.View<AppMsg>) {
+    let t = theme_for(s.dark_mode)
+    let st = styles_for(mut v, t)
+    let root = v.style(ui.Style { bg: .Some(t.background) })
+    v.stack("window", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.row("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_sidebar(s, mut v, t, st)
+            v.rect("sidebar-line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st.line })
+            v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_top_bar(s, mut v, t, st)
+                v.rect("top-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
+                v.scroll("pane", ui.Box { w: .Fill, h: .Fill, gap: t.space_l, pad: ui.Insets.all(t.space_xl) }) { mut v =>
+                    if s.selected_idx < s.sites.len() {
+                        draw_site(s, s.sites[s.selected_idx], mut v, t, st)
+                    } else {
+                        draw_no_sites(mut v, t, st)
+                    }
+                }
+            }
+        }
+        if s.view != .Sites {
+            draw_sheet(s, mut v, t, st)
+        }
+        if s.toast is .Some(toast) {
+            draw_toast(toast, mut v, t, st)
+        }
+        if s.jobs_open {
+            draw_jobs(s, mut v, t, st)
+        }
+    }
+}
+
+/// What an action did, at the bottom of the window. Clicks beside it reach what lies under it.
+fn draw_toast(toast: Toast, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    // An overlay blocks the whole window unless told not to
+    let place = v.style(ui.Style { overlay: true, blocks_input: false })
+    let box_style = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        bg: .Some(t.surface)
+        radius: t.radius_l
+        border: .Some(if toast.ok { t.line } else { t.bad })
+        border_w: 1.0
+        pad: ui.Insets.xy(t.space_l, t.space_m)
+        fade_enter: true
+        fade_exit: true
+    })
+    v.row("toast-place", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .End, pad: ui.Insets.all(t.space_xl), style: place }) { mut v =>
+        v.row("toast-${toast.id}", ui.Box { w: .Hug, gap: t.space_s, align: .Center, style: box_style }) { mut v =>
+            draw_dot(mut v, "toast-dot", if toast.ok { t.good } else { t.bad })
+            line_untrusted(mut v, "toast-text", toast.text, 560.0, st.body)
+        }
+        v.describe_live_polite()
+    }
+}
+
+fn draw_no_sites(mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    v.col("no-sites", ui.Box { w: .Fill, gap: t.space_m, align: .Center, pad: ui.Insets.xy(0.0, 160.0) }) { mut v =>
+        v.text("no-sites-title", "No sites yet", st.title)
+        v.text("no-sites-text", "A site is a folder on this Mac that runs in its own Docker containers.", st.muted)
+        v.button_styled("no-sites-new", "New Site", st.primary, AppMsg.SetView { view: .NewSite })
+    }
+}
+
+fn dot_style(mut v: ui.View<AppMsg>, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(color), radius: 4.0 })
+}
+
+fn draw_dot(mut v: ui.View<AppMsg>, key: str, color: ui.Color) {
+    let style = dot_style(mut v, color)
+    v.rect(key, ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style })
+}
+
+fn draw_sidebar(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let glass = v.style(ui.Style {
+        bg: .Some(t.sidebar)
+        glass: .Surface
+        vibrancy: true
+        // Room for the window's own buttons at the top
+        pad: ui.Insets { left: t.space_m, top: 44.0, right: t.space_m, bottom: t.space_m, specified: true }
+    })
+    v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_WIDTH }, h: .Fill, gap: t.space_s, style: glass }) { mut v =>
+        v.field("search", "Search sites", s.search_query, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: if s.search_query.is_empty() { st.field_empty } else { st.field } }) { move text =>
+            AppMsg.SetSearch { query: move text }
+        }
+        if !s.sites.is_empty() {
+            v.row("site-counts", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("site-count", "${count_running(s.sites.view_of())} of ${s.sites.len()} running", st.label)
+                v.row("site-bulk", ui.Box { w: .Hug, gap: t.space_xs }) { mut v =>
+                    let quiet = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hover), color: .Some(t.text_muted), radius: t.radius_s, pad: ui.Insets.xy(t.space_s, t.space_xs), font: ui.Font { size_pt: t.size_tiny, face: ui.FACE_SEMIBOLD } })
+                    v.button_styled("start-all", "Start all", quiet, AppMsg.StartAll)
+                    v.button_styled("stop-all", "Stop all", quiet, AppMsg.StopAll)
+                }
+            }
+        }
+        let shown = visible_sites(s)
+        v.scroll("sites", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+            for i in shown {
+                draw_site_row(s, i, mut v, t, st)
+            }
+            if shown.is_empty() && !s.sites.is_empty() {
+                v.text("no-match", "No site has this name or domain.", st.muted)
+            }
+        }
+        v.row("sidebar-footer", ui.Box { w: .Fill, gap: t.space_s }) { mut v =>
+            v.button_box("new-site", "New Site", .Fill, .Fixed { pt: 32.0 }, st.primary, AppMsg.SetView { view: .NewSite })
+            v.button_box("settings", "Settings", .Fill, .Fixed { pt: 32.0 }, st.subtle, AppMsg.SetView { view: .Settings })
+        }
+    }
+}
+
+fn draw_site_row(s: MacAppState, i: u64, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let site = s.sites[i]
+    let dot = site_dot(s, site)
+    let badge_font = ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD }
+    let badge_text = visible_text(stack_short_label(site.stack))
+    // A text node does not paint a background, so the badge is a box around its text
+    let badge = v.style(ui.Style { bg: .Some(stack_tint(site.stack, t.dark)), radius: 5.0, pad: ui.Insets.xy(6.0, 2.0) })
+    let badge_ink = v.style(ui.Style { color: .Some(stack_fg(site.stack, t.dark)), font: badge_font })
+    // The sidebar's and the row's padding, then the dot and the badge with the gaps around them
+    let inner = SIDEBAR_WIDTH - 2.0 * t.space_m - 2.0 * t.space_s
+    let name_width = inner - 8.0 - t.space_s - v.measure_text(badge_text, badge_font) - 12.0 - t.space_s
+    let selected = i == s.selected_idx
+    v.col("site-${site.id}", ui.Box { w: .Fill, gap: 3.0, style: if selected { st.row_selected } else { st.row } }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.row("title", ui.Box { w: .Hug, gap: t.space_s, align: .Center }) { mut v =>
+                draw_dot(mut v, "dot", match dot {
+                    .Running => t.good
+                    .Busy => t.busy
+                    .Failed => t.bad
+                    .Stopped => t.idle
+                })
+                line_untrusted(mut v, "name", site.name, name_width, st.body_bold)
+            }
+            v.row("badge", ui.Box { w: .Hug, style: badge }) { mut v =>
+                v.text("stack", badge_text, badge_ink)
+            }
+        }
+        // The dot's meaning in words, where it is not just running or stopped
+        let below = match dot {
+            .Busy => "${site.status}..."
+            .Failed => if latest_job(s.jobs.view_of(), site.id) is .Some(job) { "${job.kind} failed" } else { "failed" }
+            _ => site.domain.clone()
+        }
+        line_untrusted(mut v, "below", below, inner, if dot == .Failed { st.bad } else { st.muted })
+    }
+    v.on_click(AppMsg.SelectSite { index: i })
+}
+
+fn draw_top_bar(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    v.row("top-bar", ui.Box { w: .Fill, h: .Fixed { pt: TOP_BAR_HEIGHT }, gap: t.space_m, justify: .SpaceBetween, align: .Center, pad: ui.Insets.xy(t.space_xl, 0.0) }) { mut v =>
+        // What the app did last, or why something did not work
+        let room = v.width() - SIDEBAR_WIDTH - 2.0 * t.space_xl - 340.0
+        line_untrusted(mut v, "banner", s.status_banner, if room > 80.0 { room } else { 80.0 }, st.muted)
+        v.row("top-right", ui.Box { w: .Hug, gap: t.space_s, align: .Center }) { mut v =>
+            let (color, text) = if s.docker_wait > 0 {
+                (t.busy, "Starting Docker...")
+            } else if s.docker_ready {
+                (t.good, "Docker is running")
+            } else if any_job_running(s.checks.view_of()) {
+                (t.busy, "Checking Docker...")
+            } else {
+                (t.bad, "Docker is not running")
+            }
+            v.row("docker", ui.Box { w: .Hug, gap: t.space_s, align: .Center, style: st.row }) { mut v =>
+                draw_dot(mut v, "docker-dot", color)
+                v.text("docker-text", text, st.body)
+            }
+            v.on_click(AppMsg.RefreshDockerStatus)
+            if !s.docker_ready && s.docker_wait == 0 && !any_job_running(s.checks.view_of()) {
+                v.button_styled("docker-start", "Start Docker", st.primary, AppMsg.StartDockerEngine)
+            }
+            let running = running_job_count(s)
+            v.button_styled("jobs", if running == 0 { "Jobs" } else if running == 1 { "1 job running" } else { "${running} jobs running" }, st.subtle, AppMsg.SetJobsOpen { open: !s.jobs_open })
+        }
+    }
+}
+
+/// New Site, Settings or MCP Tools, over the rest of the window. A click beside it or Escape
+/// closes it; what was typed in New Site stays for the next time.
+fn draw_sheet(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.scrim) })
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let panel = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(t.background)
+        radius: t.radius_l
+        border: .Some(t.line)
+        border_w: 1.0
+        pad: ui.Insets.all(t.space_xl)
+    })
+    v.stack("sheet-overlay", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.rect("sheet-backdrop", ui.Box { w: .Fill, h: .Fill, style: clear })
+        v.on_click(AppMsg.SetView { view: .Sites })
+        v.decorative()
+        v.row("sheet-place", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets.all(t.space_xl) }) { mut v =>
+            v.col("sheet", ui.Box { w: .Fixed { pt: SHEET_WIDTH }, h: .Fill, gap: t.space_l, style: panel }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, AppMsg.SetView { view: .Sites })
+                match s.view {
+                    .Sites => {}
+                    .NewSite => draw_new_site(s, mut v, t, st)
+                    .Settings => draw_settings(s, mut v, t, st)
+                    .McpHub => draw_mcp_hub(s, mut v, t, st)
+                }
+            }
+        }
+    }
+}
+
+/// The job list, over the rest of the window. A click beside it or Escape closes it.
+fn draw_jobs(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.scrim) })
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let panel = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(t.overlay)
+        glass: .Surface
+        radius: t.radius_l
+        border: .Some(t.line)
+        border_w: 1.0
+        pad: ui.Insets.all(t.space_l)
+    })
+    v.stack("jobs-overlay", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.rect("jobs-backdrop", ui.Box { w: .Fill, h: .Fill, style: clear })
+        v.on_click(AppMsg.SetJobsOpen { open: false })
+        v.decorative()
+        v.row("jobs-place", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.all(t.space_m) }) { mut v =>
+            v.col("jobs-panel", ui.Box { w: .Fixed { pt: JOBS_WIDTH }, h: .Fill, gap: t.space_m, style: panel }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, AppMsg.SetJobsOpen { open: false })
+                v.row("jobs-head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("jobs-title", "Jobs", st.heading)
+                    v.button_styled("jobs-close", "Close", st.subtle, AppMsg.SetJobsOpen { open: false })
+                }
+                v.scroll("jobs-list", ui.Box { w: .Fill, h: .Fill, gap: t.space_s }) { mut v =>
+                    if s.jobs.is_empty() {
+                        v.text("jobs-none", "Nothing has run yet. Starting or stopping a site shows up here.", st.muted)
+                    }
+                    let shown = if s.jobs.len() < JOBS_SHOWN { s.jobs.len() } else { JOBS_SHOWN }
+                    for n in 0..shown {
+                        draw_job(s, s.jobs[s.jobs.len() - 1 - n], mut v, t, st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_job(s: MacAppState, job: Job, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let width = JOBS_WIDTH - 4.0 * t.space_l
+    // Jobs of deleted sites, and of the router, have no site in the list
+    let site = if job.site_id == GITHUB_JOB_ID { "GitHub" } else if site_index(s.sites.view_of(), job.site_id) is .Some(i) { s.sites[i].name.clone() } else { job.site_id.clone() }
+    let running = job.status == "running"
+    let failed = job.status == "failed"
+    v.col("job-${job.id}", ui.Box { w: .Fill, gap: t.space_xs, style: st.card }) { mut v =>
+        v.row("job-top", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            line_untrusted(mut v, "job-site", "${site}: ${job.kind}", width - 80.0, st.body_bold)
+            v.text("job-state", if running { "Running" } else if failed { "Failed" } else { "Done" }, if failed { st.bad } else if running { st.good } else { st.muted })
+        }
+        let text = if running { tail_lines(job.log_tail, 1) } else { job.message.clone() }
+        if !text.trim().is_empty() {
+            text_untrusted(mut v, "job-text", text, st.muted)
+        }
+    }
+}

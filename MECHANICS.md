@@ -59,8 +59,8 @@ This document records the real values, formulas, and rules extracted from `/Appl
 
 ## 5. How SiteForge Native macOS App (`app/SiteForge.app`) Implements These Mechanics
 
-- **Native macOS Metal UI (`app/blood-engine/mac_app.blood`):**
-  - Opens a native macOS arm64 window at Local's exact `1000 × 650` dimensions via `ui.app.run` with Blood `ui.Glass.Surface` / `ui.Glass.Pill` Liquid Glass surfaces, 2-stop GPU gradients, and a real-time 2D GPU canvas (`v.canvas`).
+- **Native macOS window (`blood-engine/ui_shell.blood`):**
+  - Opens at `1160 × 740` points, with a sidebar of sites and a main pane.
   - Integrates with macOS via Blood algebraic effects (`ui.desktop.Host.Live`): live Dock badge count (`ui.desktop.set_dock_badge`), Notification Center alerts (`ui.desktop.notify`), default browser URL opening (`ui.desktop.open_url`), Finder reveal (`ui.desktop.reveal_file`), and native macOS Save dialog (`ui.desktop.save_file`).
 - **Blood Parallel Engine (`app/blood-engine/models.blood`, `containers.blood`, `parallel.blood`):**
   - Implements `allocate_next_port(used_ports: [u64], start_port: u64) -> u64` starting at `10000`, capping at `65535`, and strictly skipping `10080` and all already-allocated ports (tested in `blood test`).

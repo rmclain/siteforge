@@ -1,0 +1,502 @@
+namespace siteforge
+
+// The Terminal tab: a shell in the site's container, opened in the folder of the site's code.
+// Blood's own packages do the work: pty runs the shell, ui.terminal (over vt) shows it.
+//
+// The app's state holds only what the terminals show. The running shells are linear values, which
+// the state cannot hold, so the window's loop has them (terminal_shells.blood): the state asks for
+// something with a ShellRequest, and hears back in a TerminalEvent.
+
+/// What happens in a terminal. run_app_message handles these; update_mac_state never sees them, so
+/// that a key press does not read the site's files.
+@derive(Eq)
+pub enum TerminalEvent {
+    Input { event: ui.InputEvent }
+    /// The shell has something to read.
+    Ready { site_id: str }
+    Started { site_id: str, fd: i32 }
+    Output { site_id: str, bytes: Vec<u8> }
+    Ended { site_id: str, why: str }
+    /// A shell has not taken all of its input yet.
+    Unsent
+    /// Only wakes the window's loop, which then goes on sending.
+    Send
+    /// For what goes on by itself: the blinking cursor, a resize that settles.
+    Tick
+    /// Ends the shell if it still runs, and starts a new one.
+    Restart
+    Start
+    WindowSize { w: f32, h: f32 }
+}
+
+/// What the window's loop has to do with a site's shell.
+pub enum ShellRequest {
+    Start { site_id: str, script: str, size: vt.GridSize }
+    Write { site_id: str, bytes: Vec<u8> }
+    Resize { site_id: str, size: vt.GridSize, pixels: Option<vt.PixelSize> }
+    Read { site_id: str }
+    End { site_id: str }
+}
+
+/// The shell of one site. It goes on while another tab or site is shown.
+pub struct SiteTerminal {
+    pub site_id: str
+    pub pane: ui.terminal.PaneState
+    /// The shell's descriptor, for the window to watch; .None while no shell runs.
+    pub fd: Option<i32>
+    /// Why no shell runs any more.
+    pub ended: str
+    /// Trackpad scrolling that has not made a whole line yet.
+    wheel: f32
+    w: f32
+    h: f32
+}
+
+const TERMINAL_FONT_PT: f32 = 13.0
+/// How wide a character of the Mac's monospaced font is, for a font size of 1 (as measured by
+/// View.measure_text). A wrong value moves the cursor away from the text on long lines.
+const TERMINAL_CELL_RATIO: f32 = 0.618164
+/// A mouse wheel without fine steps sends this much per notch, which scrolls 3 lines.
+const WHEEL_NOTCH_PT: f32 = 40.0
+/// What the header, the tabs, the terminal's own first line and the margins take of the window.
+const TERMINAL_CHROME_H: f32 = 256.0
+const TERMINAL_MIN_H: f32 = 220.0
+/// The compose service a site's shell runs in. For WordPress that is the WP-CLI container: it has
+/// the same files, database and network as the site, and the `wp` command, which the PHP image lacks.
+fn terminal_service(site: Site) -> str {
+    if site.stack == "wordpress" { "wpcli" } else { app_service(site) }
+}
+
+/// The folder of the site's code inside its container; "" is the one its image starts in.
+pub fn terminal_folder(site: Site) -> str {
+    if runs_own_dockerfile(site) {
+        return ""
+    }
+    match site.stack {
+        "wordpress" => "/var/www/html"
+        "static" => "/usr/share/caddy"
+        "ghost" => "/var/lib/ghost/content"
+        "custom" => site.mount.clone()
+        _ => "/app"
+    }
+}
+
+/// The script for /bin/sh that runs the site's shell. Docker leaves the shell in the container
+/// running when its own command goes away, so the script hangs up on it at the end, from a session
+/// of its own: closing the terminal, or the app, ends the script's session.
+pub fn terminal_script(root_dir: str, site: Site) -> str {
+    let compose = "docker compose -f ${shell_quote(compute_site_layout(root_dir, site).config_file)}"
+    let folder = terminal_folder(site)
+    let in_dir = if folder.is_empty() { "" } else { "-w ${shell_quote(folder)}" }
+    let options = "-e TERM=xterm-256color -e COLORTERM=truecolor -e ${shell_quote("PS1=\\w $$ ")} ${in_dir}"
+    let shell = "${terminal_service(site)} sh -c 'if command -v bash >/dev/null 2>&1; then exec bash; fi; exec sh'"
+    let hang_up = ""
+    let run = ""
+    if site.stack == "wordpress" {
+        // A container of its own, which Docker drops when its shell has ended
+        hang_up = "docker stop --signal HUP --timeout 3 \"$$1\""
+        run = "${compose} --progress quiet --profile tools run --rm --no-deps --name \"$$mark\" ${options} ${shell}"
+    } else {
+        // Everything that was started in the terminal has the mark in its environment
+        let each = "for p in /proc/[0-9]*; do if grep -qs \"$$1\" \"$$p/environ\"; then kill -HUP \"$${p#/proc/}\"; fi; done"
+        hang_up = "${compose} exec -T ${terminal_service(site)} sh -c ${shell_quote(each)} sh \"$$1\""
+        run = "${compose} exec -e SITEFORGE_TERMINAL=\"$$mark\" ${options} ${shell}"
+    }
+    let out = "export PATH=\"${DOCKER_PATH_PREFIX}:$$PATH\"\nmark=siteforge-terminal-$$$$-end\n"
+    out.push("hang_up=${shell_quote(hang_up)}\n")
+    out.push("finish() {\n  trap '' HUP INT TERM\n  perl -MPOSIX -e 'fork and exit; POSIX::setsid(); exec @ARGV' sh -c \"$$hang_up\" sh \"$$mark\" </dev/null >/dev/null 2>&1\n}\n")
+    // In the background, because sh acts on a signal only while it waits. When the app is killed,
+    // macOS tells just the script
+    out.push("trap finish EXIT\ntrap : INT\n${run} <&0 &\nchild=$$!\ntrap 'kill \"$$child\" 2>/dev/null; exit 129' HUP TERM\n")
+    out.push("while kill -0 \"$$child\" 2>/dev/null; do wait \"$$child\"; done\n")
+    out
+}
+
+fn terminal_index(s: MacAppState, site_id: str) -> Option<u64> {
+    for i in 0..s.terminals.len() {
+        if s.terminals[i].site_id == site_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The running site whose terminal is on the screen.
+fn terminal_site(s: MacAppState) -> Option<Site> {
+    if s.view == .Sites && s.selected_idx < s.sites.len() {
+        let site = s.sites[s.selected_idx]
+        if site.status == "running" && shown_tab(s, site) == .Terminal {
+            return .Some(site.clone())
+        }
+    }
+    .None
+}
+
+/// The width and height a terminal has in the window.
+fn terminal_area(s: MacAppState) -> (f32, f32) {
+    let t = theme_for(s.dark_mode)
+    let h = s.window_h - TERMINAL_CHROME_H
+    (s.window_w - SIDEBAR_WIDTH - 1.0 - 2.0 * t.space_xl, if h > TERMINAL_MIN_H { h } else { TERMINAL_MIN_H })
+}
+
+fn terminal_metrics() -> ui.terminal.CellMetrics {
+    ui.terminal.CellMetrics { cell_w: TERMINAL_FONT_PT * TERMINAL_CELL_RATIO, ..ui.terminal.CellMetrics.default_mono() }
+}
+
+fn terminal_theme(dark: bool) -> ui.terminal.ThemeKind {
+    if dark { .Dark } else { .Light }
+}
+
+/// Where the keyboard goes when a terminal opens.
+fn terminal_focus_id() -> ui.Id {
+    ui.key("window").child("shell").child("main").child("pane").child("terminal")
+}
+
+/// A terminal without a shell yet.
+fn new_terminal(s: MacAppState, site_id: str) -> SiteTerminal {
+    let (w, h) = terminal_area(s)
+    let metrics = terminal_metrics()
+    let size = metrics.grid_for(w, h)
+    let pane = ui.terminal.PaneState.new(size.rows, size.cols, terminal_theme(s.dark_mode))
+    pane.set_metrics(metrics, TERMINAL_FONT_PT)
+    SiteTerminal { site_id: site_id.clone(), pane: move pane, fd: .None, ended: "", wheel: 0.0, w: w, h: h }
+}
+
+/// Opens a terminal for the site, in place of the one it has.
+fn open_terminal(mut s: MacAppState, site: Site, mut cmds: ui.Cmds<AppMsg>) {
+    let fresh = new_terminal(s, site.id)
+    s.shell_requests.push(.Start { site_id: site.id.clone(), script: terminal_script(s.workspace_root, site), size: fresh.pane.term.size() })
+    if terminal_index(s, site.id) is .Some(i) {
+        s.terminals[i] = move fresh
+    } else {
+        s.terminals.push(move fresh)
+    }
+    cmds.focus(terminal_focus_id())
+}
+
+/// The text on the clipboard, which is empty when there is none; .None when it could not be read.
+fn read_clipboard() -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/pbpaste")
+    cmd.args.push("-Prefer")
+    cmd.args.push("txt")
+    cmd.env = .Some(["LC_CTYPE=UTF-8"])
+    cmd.timeout_ns = 5000000000u64
+    try {
+        .Some(std.sys.Process.run(cmd)?.stdout)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.sys.Nonzero { .. } => .None
+    }
+}
+
+/// Does what the terminal at `i` asks for. A program in it can neither read nor write the
+/// clipboard: only the person's own Cmd-C and Cmd-V do.
+fn settle_pane(mut s: MacAppState, i: u64, move actions: Vec<ui.terminal.PaneAction>, now: u64) needs { ui.desktop.Host, std.sys.Process } {
+    let site_id = s.terminals[i].site_id.clone()
+    let pasted: Vec<ui.terminal.PaneAction> = []
+    for action in actions {
+        match action {
+            .SendBytes(bytes) => s.shell_requests.push(.Write { site_id: site_id.clone(), bytes: bytes.view_of().to_vec() })
+            .ResizePty { size, pixels } => s.shell_requests.push(.Resize { site_id: site_id.clone(), size: size, pixels: pixels })
+            .CopyText(text) => {
+                if !copy_to_clipboard(text) {
+                    show_toast(mut s, "SiteForge could not copy the text", false)
+                }
+            }
+            .OpenLink(target) => {
+                // A file in the output is one inside the container
+                if target is .Url(url) && (url.starts_with("http://") || url.starts_with("https://")) {
+                    if !open_in_app(url) {
+                        show_toast(mut s, "macOS could not open the page in the browser", false)
+                    }
+                }
+            }
+            .RequestPaste => {
+                if read_clipboard() is .Some(text) {
+                    // An empty paste would ask for the clipboard again
+                    if !text.is_empty() {
+                        s.terminals[i].pane.handle_input(ui.terminal.PaneInput.Paste(text), now, mut pasted)
+                    }
+                } else {
+                    show_toast(mut s, "SiteForge could not read the clipboard", false)
+                }
+            }
+            _ => {}
+        }
+    }
+    for action in pasted {
+        if action is .SendBytes(bytes) {
+            s.shell_requests.push(.Write { site_id: site_id.clone(), bytes: bytes.view_of().to_vec() })
+        }
+    }
+}
+
+/// Whether the terminal takes this input. The app's own Cmd shortcuts go on to the app.
+fn terminal_takes(event: ui.InputEvent) -> bool {
+    match event.kind {
+        .Key { key, .. } => {
+            if !event.mods.cmd {
+                return !(key is .Hotkey { .. })
+            }
+            match key {
+                .Up | .Down => true
+                .Char { ch } => ch == 99 || ch == 118 || ch == 102
+                _ => false
+            }
+        }
+        .Mods | .KeyUp { .. } | .Leave => false
+        _ => true
+    }
+}
+
+fn terminal_key(key: ui.KeyIn) -> Option<vt.Key> {
+    .Some(match key {
+        .Tab => vt.Key.Tab
+        .Enter => vt.Key.Enter
+        .Escape => vt.Key.Escape
+        .Backspace => vt.Key.Backspace
+        .Space => vt.Key.Char(32)
+        .Insert => vt.Key.Insert
+        .Delete => vt.Key.Delete
+        .Home => vt.Key.Home
+        .End => vt.Key.End
+        .PageUp => vt.Key.PageUp
+        .PageDown => vt.Key.PageDown
+        .Left => vt.Key.Left
+        .Right => vt.Key.Right
+        .Up => vt.Key.Up
+        .Down => vt.Key.Down
+        .F { n } => vt.Key.F(n)
+        .Char { ch } => vt.Key.Char(ch)
+        .Hotkey { .. } => return .None
+    })
+}
+
+/// The input as ui.terminal wants it; .None when there is nothing to do yet.
+fn pane_input(mut term: SiteTerminal, event: ui.InputEvent) -> Option<ui.terminal.PaneInput> {
+    let mods = vt.KeyMods { shift: event.mods.shift, alt: event.mods.opt, ctrl: event.mods.ctrl, super_key: event.mods.cmd }
+    let (col, row) = term.pane.metrics.hit_cell(event.x, event.y, term.pane.term.size())
+    match event.kind {
+        .Key { key, repeat } => {
+            if event.mods.cmd {
+                return match key {
+                    .Up => .Some(ui.terminal.PaneInput.JumpPrompt(-1))
+                    .Down => .Some(ui.terminal.PaneInput.JumpPrompt(1))
+                    .Char { ch } => if ch == 99 {
+                        .Some(ui.terminal.PaneInput.Copy)
+                    } else if ch == 118 {
+                        .Some(ui.terminal.PaneInput.Paste(""))
+                    } else if ch == 102 {
+                        .Some(ui.terminal.PaneInput.OpenFind)
+                    } else {
+                        .None
+                    }
+                    _ => .None
+                }
+            }
+            if key == .Escape && !(term.pane.overlay is .None) {
+                return .Some(ui.terminal.PaneInput.CloseOverlay)
+            }
+            let .Some(pressed) = terminal_key(key) else {
+                return .None
+            }
+            let text = if key == .Space && !event.mods.ctrl && !event.mods.opt { " " } else { "" }
+            .Some(ui.terminal.PaneInput.Key(vt.KeyEvent { key: pressed, mods: mods, action: if repeat { .Repeat } else { .Press }, text: text }))
+        }
+        .Text { text } => .Some(ui.terminal.PaneInput.Commit { text: text.clone(), composed: false })
+        .Composing { text, caret } => .Some(ui.terminal.PaneInput.Preedit { text: text.clone(), cursor: caret })
+        .Focus => .Some(ui.terminal.PaneInput.Focus(true))
+        .Blur => .Some(ui.terminal.PaneInput.Focus(false))
+        .Down { button, clicks } => .Some(ui.terminal.PaneInput.PointerDown {
+            button: terminal_button(button), col: col, row: row, x_pt: event.x, y_pt: event.y
+            clicks: if clicks >= 3 { .Triple } else if clicks == 2 { .Double } else { .Single }
+            mods: mods
+        })
+        .Up { button } => .Some(ui.terminal.PaneInput.PointerUp { button: terminal_button(button), col: col, row: row, x_pt: event.x, y_pt: event.y, mods: mods })
+        .Move => .Some(ui.terminal.PaneInput.PointerMove { col: col, row: row, x_pt: event.x, y_pt: event.y, mods: mods })
+        .Wheel { dy, precise, .. } => {
+            // pkg/ui counts down as positive, ui.terminal up
+            term.wheel -= if precise { dy / term.pane.metrics.cell_h } else { dy / WHEEL_NOTCH_PT * 3.0 }
+            let lines = term.wheel.to_i64()
+            if lines == 0 {
+                return .None
+            }
+            term.wheel -= lines.to_f32()
+            .Some(ui.terminal.PaneInput.Scroll { delta_lines: lines, mods: mods, col: col, row: row, x_pt: event.x, y_pt: event.y })
+        }
+        _ => .None
+    }
+}
+
+fn terminal_button(button: ui.Button) -> vt.MouseButton {
+    match button {
+        .Left => .Left
+        .Right => .Right
+        .Middle => .Middle
+    }
+}
+
+/// The terminal on the screen, as a position in s.terminals.
+fn shown_terminal(s: MacAppState) -> Option<u64> {
+    if terminal_site(s) is .Some(site) { terminal_index(s, site.id) } else { .None }
+}
+
+fn update_terminal(mut s: MacAppState, event: TerminalEvent, mut cmds: ui.Cmds<AppMsg>) needs { ui.desktop.Host, std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let actions: Vec<ui.terminal.PaneAction> = []
+    match event {
+        .WindowSize { w, h } => {
+            s.window_w = w
+            s.window_h = h
+        }
+        .Ready { site_id } => s.shell_requests.push(.Read { site_id: site_id.clone() })
+        .Started { site_id, fd } => {
+            if terminal_index(s, site_id) is .Some(i) {
+                s.terminals[i].fd = .Some(fd)
+            }
+        }
+        .Output { site_id, bytes } => {
+            if terminal_index(s, site_id) is .Some(i) {
+                s.terminals[i].pane.feed(bytes.view_of(), now, mut actions)
+                settle_pane(mut s, i, move actions, now)
+            }
+        }
+        .Ended { site_id, why } => {
+            // The text stays, to read what went wrong
+            if terminal_index(s, site_id) is .Some(i) {
+                s.terminals[i].fd = .None
+                s.terminals[i].ended = why.clone()
+            }
+        }
+        .Unsent => {
+            if !s.terminal_sending {
+                s.terminal_sending = true
+                cmds.after(std.time.millis(10), AppMsg.Terminal { event: .Send })
+            }
+        }
+        .Send => {
+            s.terminal_sending = false
+        }
+        .Input { event: input } => {
+            if shown_terminal(s) is .Some(i) {
+                if input.kind is .Cancel {
+                    s.terminals[i].pane.cancel_pointer()
+                } else if pane_input(mut s.terminals[i], input) is .Some(wanted) {
+                    s.terminals[i].pane.handle_input(wanted, now, mut actions)
+                    settle_pane(mut s, i, move actions, now)
+                }
+            }
+        }
+        .Tick => {
+            s.terminal_tick_at = 0
+            if shown_terminal(s) is .Some(i) {
+                s.terminals[i].pane.tick(now, mut actions)
+                settle_pane(mut s, i, move actions, now)
+            }
+        }
+        .Restart => {
+            if shown_terminal(s) is .Some(i) {
+                s.shell_requests.push(.End { site_id: s.terminals[i].site_id.clone() })
+                s.terminals[i].fd = .None
+                s.terminals[i].ended = "Restarting the shell..."
+                // Not at once: the window has to stop watching the old shell's descriptor first,
+                // because the new one can get the same number
+                cmds.after(std.time.millis(50), AppMsg.Terminal { event: .Start })
+            }
+        }
+        .Start => {
+            if terminal_site(s) is .Some(site) {
+                if terminal_index(s, site.id) is .Some(i) {
+                    // Two clicks on Restart start one shell
+                    if !s.terminals[i].ended.is_empty() {
+                        open_terminal(mut s, site, mut cmds)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Opens the terminal that has come into view, and ends those whose site no longer runs.
+fn follow_terminals(mut s: MacAppState, mut cmds: ui.Cmds<AppMsg>) needs { std.sys.Clock } {
+    let kept: Vec<SiteTerminal> = []
+    let all = std.mem.take(mut s.terminals)
+    for term in move all {
+        let runs = false
+        if site_index(s.sites.view_of(), term.site_id) is .Some(at) {
+            runs = s.sites[at].status == "running"
+        }
+        if runs {
+            kept.push(move term)
+        } else {
+            s.shell_requests.push(.End { site_id: term.site_id.clone() })
+        }
+    }
+    s.terminals = move kept
+    let .Some(site) = terminal_site(s) else {
+        return
+    }
+    if terminal_index(s, site.id).is_none() {
+        open_terminal(mut s, site, mut cmds)
+    }
+    let .Some(i) = terminal_index(s, site.id) else {
+        return
+    }
+    let now = std.sys.Clock.now()
+    let theme = terminal_theme(s.dark_mode)
+    if s.terminals[i].pane.theme_kind() != theme {
+        s.terminals[i].pane.set_theme(theme)
+    }
+    let (w, h) = terminal_area(s)
+    if s.terminals[i].w != w || s.terminals[i].h != h {
+        s.terminals[i].w = w
+        s.terminals[i].h = h
+        // It settles in a Tick, which tells the shell; there is nothing to do about it now
+        let actions: Vec<ui.terminal.PaneAction> = []
+        s.terminals[i].pane.handle_input(ui.terminal.PaneInput.Resize { width_pt: w, height_pt: h }, now, mut actions)
+    }
+    if s.terminals[i].pane.next_tick_deadline_ns(now) is .Some(due) {
+        if s.terminal_tick_at == 0 || due < s.terminal_tick_at {
+            s.terminal_tick_at = if due > now { due } else { now + 1 }
+            cmds.after(std.time.nanos(s.terminal_tick_at - now), AppMsg.Terminal { event: .Tick })
+        }
+    }
+}
+
+/// Every message of the window comes here first.
+pub fn run_app_message(mut s: MacAppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if msg is .Terminal { event } {
+        update_terminal(mut s, event, mut cmds)
+    } else {
+        update_mac_state(mut s, move msg, mut cmds)
+    }
+    follow_terminals(mut s, mut cmds)
+}
+
+fn draw_site_terminal(s: MacAppState, site: Site, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    if site.status != "running" {
+        v.row("terminal-off", ui.Box { w: .Fill, gap: t.space_m, justify: .SpaceBetween, align: .Center, style: st.card }) { mut v =>
+            v.text("terminal-off-text", "The terminal is a shell in the site's container, so the site has to run.", st.muted)
+            draw_button(mut v, "terminal-start-site", "Start", !job_in_status(site.status), st.primary, AppMsg.ToggleStartSelected, st)
+        }
+        return
+    }
+    let ended = "Opening the shell..."
+    let index = terminal_index(s, site.id)
+    if index is .Some(i) {
+        ended = s.terminals[i].ended.clone()
+    }
+    v.row("terminal-head", ui.Box { w: .Fill, gap: t.space_m, justify: .SpaceBetween, align: .Center }) { mut v =>
+        text_untrusted(mut v, "terminal-where", if ended.is_empty() { "${if terminal_folder(site).is_empty() { "In" } else { "${terminal_folder(site)} in" }} the ${terminal_service(site)} container" } else { ended }, if ended.is_empty() { st.muted } else { st.body_bold })
+        v.button_styled("terminal-restart", if ended.is_empty() { "Restart" } else { "Open Again" }, st.subtle, AppMsg.Terminal { event: .Restart })
+    }
+    if index is .Some(i) {
+        let (w, h) = terminal_area(s)
+        v.col("terminal", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st.terminal }) { mut v =>
+            ui.terminal.view_pane(s.terminals[i].pane, mut v)
+        }
+        v.on_input_masked(ui.InputMask.all()) { move event =>
+            if terminal_takes(event) { .Send(AppMsg.Terminal { event: .Input { event: move event } }) } else { .Pass }
+        }
+    }
+}

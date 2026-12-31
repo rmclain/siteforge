@@ -1,155 +1,94 @@
 namespace siteforge
 
-pub fn check_single_site_health(site: Site) -> SiteHealth {
-    let is_running = site.status == "running"
-    let http_code: u64 = if is_running { 200 } else { 0 }
-    let latency: u64 = if is_running {
-        12 + (site.port % 25)
+/// Checks one site for real: asks Docker whether its container runs, then probes
+/// http://127.0.0.1:<port>/ and times that probe. It leaves `ports` empty.
+pub fn check_single_site_health(site: Site) -> SiteHealth needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let container_ok = if site.container_id.is_empty() { false } else { is_container_running(site.container_id) }
+    let (http_status, response_ms) = if container_ok {
+        let timer = std.time.Timer.start()
+        let (_ok, code) = probe_http_ready(site.port, "/")
+        (code, std.time.Timer.elapsed_ms(timer))
     } else {
-        0
+        (0u64, 0u64)
     }
+    site_health(site, container_ok, http_status, response_ms)
+}
+
+fn site_health(site: Site, container_ok: bool, http_status: u64, response_ms: u64) -> SiteHealth {
     SiteHealth {
         site_id: site.id.clone()
         domain: site.domain.clone()
         stack: site.stack.clone()
         status: site.status.clone()
-        container_ok: is_running
-        http_status: http_code
-        db_ok: is_running || site.db_engine == "None"
+        container_ok: container_ok
+        http_status: http_status
+        db_ok: site.db_engine == "none" || container_ok
         ssl_valid: site.ssl_enabled
-        response_ms: latency
+        response_ms: response_ms
     }
 }
 
-/// Runs health checks across all sites in parallel using Blood's `std.tasks.par_map`.
-pub fn health_check_all(sites: [Site]) -> Vec<SiteHealth> needs { std.tasks.Tasks } {
+/// Checks all sites in parallel, each with its ports. Takes too long for the UI thread.
+pub fn health_check_all(root_dir: str, sites: [Site]) -> Vec<SiteHealth> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     std.tasks.par_map(sites) { site =>
-        check_single_site_health(site)
+        let health = check_single_site_health(site)
+        health.ports = discover_site_ports(root_dir, site)
+        health
     }
 }
 
-/// Provisions a batch of containerized sites concurrently using Blood's structured
-/// `scope(max_concurrency = 4)`, `fork`, and a typed `std.sync.Channel`.
-pub fn batch_provision(sites: [Site]) -> Vec<ProvisionResult> needs { std.tasks.Tasks } {
-    let ch = std.sync.Channel.new<ProvisionResult>(0)
-    scope(max_concurrency = 4) {
-        let tasks = Vec.new_linear()
-        for i in 0..sites.len() {
-            let t = fork {
-                let site = sites[i].clone()
-                let yaml = generate_compose_yaml(site)
-                let res = ProvisionResult {
-                    site_id: site.id.clone()
-                    domain: site.domain.clone()
-                    container_id: site.container_id.clone()
-                    compose_bytes: yaml.len()
-                    ok: yaml.len() > 0
-                    message: "Container manifest & network ready for ${site.domain}"
-                }
-                let _ = ch.try_send(move res)
-            }
-            tasks.push_linear(move t)
-        }
-        tasks.drain_with { move t =>
-            std.tasks.Task.join_ok(move t)
-        }
+/// Shell script that checks Docker and all `sites` at once, for a background job. It prints
+/// "docker up" or "docker down", then "site <up|down> <http code> <ms> <site id>" per site.
+/// site_checks reads that.
+pub fn status_script(sites: [Site]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("exec 2>/dev/null </dev/null\n")
+    // The alarm ends the check when Docker Desktop hangs; macOS has no timeout command
+    b.push_str("names=$$(perl -e 'alarm 10; exec @ARGV' docker ps --format '{{.Names}}') || { echo 'docker down'; exit 0; }\n")
+    b.push_str("echo 'docker up'\n")
+    b.push_str("check() {\n")
+    b.push_str("  if [ -n \"$$2\" ] && printf '%s\\n' \"$$names\" | grep -Fxq -- \"$$2\"; then\n")
+    b.push_str("    http=$$(curl -s -o /dev/null -w '%{http_code} %{time_total}' --max-time 5 \"http://127.0.0.1:$$3/\" | awk '{ printf \"%d %d\", $$1, $$2 * 1000 }')\n")
+    b.push_str("    echo \"site up $$http $$1\"\n")
+    b.push_str("  else\n    echo \"site down 0 0 $$1\"\n  fi\n}\n")
+    for site in sites {
+        b.push_str("check ${shell_quote(site.id)} ${shell_quote(site.container_id)} ${site.port} &\n")
     }
-    std.sync.Channel.close(ch)
-    std.sync.Channel.into_vec(move ch)
+    b.push_str("wait\n")
+    b.to_str() catch { std.Malformed { .. } => "exit 1" }
 }
 
-/// Runs four independent automation tasks for a single site concurrently using `all { ... }`.
-pub fn run_parallel_automation(site: Site) -> AutomationReport needs { std.tasks.Tasks } {
-    let s1 = site.clone()
-    let s2 = site.clone()
-    let s3 = site.clone()
-    let s4 = site.clone()
-
-    let (step_compose, step_ssl, step_db, step_mcp) = all {
-        {
-            let yaml = generate_compose_yaml(s1)
-            AutomationStep {
-                name: "generate-container-compose"
-                ok: yaml.len() > 0
-                detail: "Generated ${yaml.len()}B compose spec for ${s1.stack}"
-                duration_ms: 8
-            }
-        },
-        {
-            let detail = if s2.ssl_enabled {
-                "Local CA certificate verified for https://${s2.domain}"
-            } else {
-                "SSL disabled; using HTTP on port ${s2.port}"
-            }
-            AutomationStep {
-                name: "verify-local-ssl"
-                ok: true
-                detail: detail
-                duration_ms: 11
-            }
-        },
-        {
-            let detail = if s3.db_engine == "None" {
-                "Static stack requires no database container"
-            } else {
-                "${s3.db_engine} ${s3.db_version} container ready & schema reachable"
-            }
-            AutomationStep {
-                name: "probe-database-service"
-                ok: true
-                detail: detail
-                duration_ms: 19
-            }
-        },
-        {
-            let detail = if s4.mcp_enabled {
-                "Registered ${s4.id} tools in SiteForge MCP stdio server"
-            } else {
-                "MCP bridge paused for ${s4.id}"
-            }
-            AutomationStep {
-                name: "register-mcp-bridge"
-                ok: true
-                detail: detail
-                duration_ms: 5
-            }
-        }
-    }
-
-    let steps: Vec<AutomationStep> = []
-    let all_ok = step_compose.ok && step_ssl.ok && step_db.ok && step_mcp.ok
-    steps.push(move step_compose)
-    steps.push(move step_ssl)
-    steps.push(move step_db)
-    steps.push(move step_mcp)
-
-    AutomationReport {
-        site_id: site.id.clone()
-        domain: site.domain.clone()
-        worker_width: std.tasks.Tasks.width()
-        steps: move steps
-        all_ok: all_ok
+fn number_or_zero(text: str) -> u64 {
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
     }
 }
 
-test "parallel health checks and batch provisioning" {
-    provide { std.tasks.PoolTasks } {
-        let sites = default_sites()
-        sites[0].status = "running"
-        let health = health_check_all(sites.view_of())
-        assert health.len() == 4
-        assert health[0].container_ok
-        assert !health[2].container_ok
-
-        let provisioned = batch_provision(sites.view_of())
-        assert provisioned.len() == 4
-        for p in provisioned {
-            assert p.ok
-            assert p.compose_bytes > 100
-        }
-
-        let report = run_parallel_automation(sites[1])
-        assert report.all_ok
-        assert report.steps.len() == 4
+/// Reads what status_script printed: whether Docker runs, and the health of each of `sites`
+/// that was checked. .None when the output does not say.
+pub fn site_checks(output: str, sites: [Site]) -> Option<(bool, Vec<SiteHealth>)> {
+    let found: Vec<SiteHealth> = []
+    let lines = output.lines()
+    if lines.len() == 0 {
+        return .None
     }
+    if lines[0] == "docker down" {
+        for site in sites {
+            found.push(site_health(site, false, 0, 0))
+        }
+        return .Some((false, move found))
+    }
+    if lines[0] != "docker up" {
+        return .None
+    }
+    for site in sites {
+        for line in lines {
+            let parts = line.split(" ")
+            if parts.len() == 5 && parts[0] == "site" && parts[4] == site.id {
+                found.push(site_health(site, parts[1] == "up", number_or_zero(parts[2]), number_or_zero(parts[3])))
+            }
+        }
+    }
+    .Some((true, move found))
 }

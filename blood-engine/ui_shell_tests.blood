@@ -1,0 +1,101 @@
+namespace siteforge
+
+/// The app's state, and what the last input sent.
+struct Clicked {
+    state: MacAppState
+    sent: Vec<AppMsg>
+}
+
+fn draw_clicked(c: Clicked, mut v: ui.View<AppMsg>) {
+    draw_app(c.state, mut v)
+}
+
+fn keep_message(mut c: Clicked, move msg: AppMsg, move cmds: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> {
+    c.sent.push(move msg)
+    move cmds
+}
+
+fn send_input(mut w: ui.Scene<AppMsg>, mut c: Clicked, event: ui.Input) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    w.input_with(mut c, event, draw_clicked, keep_message)
+    let cmds = ui.Cmds.new<AppMsg>()
+    let sent = c.sent.clone()
+    c.sent = []
+    for msg in sent {
+        update_mac_state(mut c.state, msg.clone(), mut cmds)
+    }
+}
+
+/// Clicks whatever lies at the point, as the mouse does, and draws the window again.
+fn click_at(mut w: ui.Scene<AppMsg>, mut c: Clicked, x: f32, y: f32) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let sh = ui.Window.headless(.Dark)
+    w.invalidate()
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, draw_clicked)
+    send_input(mut w, mut c, .Down { x, y })
+    send_input(mut w, mut c, .Up { x, y })
+    w.invalidate()
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, draw_clicked)
+}
+
+test "clicks in the window reach the sidebar, the top bar and the job list" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let c = Clicked { state: state_with_docker("/mem/app-clicks")?, sent: [] }
+        let w = ui.Scene.open<AppMsg>(512, 1160.0, 740.0)
+        w.prefer(.Instant)
+        // The second site
+        click_at(mut w, mut c, 100.0, 185.0)
+        assert c.state.selected_idx == 1
+        // New Site and Settings at the bottom of the sidebar
+        click_at(mut w, mut c, 70.0, 712.0)
+        assert c.state.view == .NewSite
+        // The sheet lies over the sidebar: a click there only closes it
+        click_at(mut w, mut c, 100.0, 130.0)
+        assert c.state.view == .Sites
+        assert c.state.selected_idx == 1
+        click_at(mut w, mut c, 190.0, 712.0)
+        assert c.state.view == .Settings
+        send_input(mut w, mut c, .Key { key: .Escape })
+        assert c.state.view == .Sites
+
+        // The job list opens, and lies over the pane: a click on it does not close it or go through
+        click_at(mut w, mut c, 1115.0, 26.0)
+        assert c.state.jobs_open
+        click_at(mut w, mut c, 950.0, 400.0)
+        assert c.state.jobs_open
+        // A click beside it closes it, and does not reach the site under it
+        click_at(mut w, mut c, 100.0, 130.0)
+        assert !c.state.jobs_open
+        assert c.state.selected_idx == 1
+        // Escape and Close do too
+        click_at(mut w, mut c, 1115.0, 26.0)
+        assert c.state.jobs_open
+        send_input(mut w, mut c, .Key { key: .Escape })
+        assert !c.state.jobs_open
+        click_at(mut w, mut c, 1115.0, 26.0)
+        click_at(mut w, mut c, 1102.0, 43.0)
+        assert !c.state.jobs_open
+    }
+}
+
+test "Create works by click only once the form is right" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let c = Clicked { state: state_with_docker("/mem/app-create-click")?, sent: [] }
+        let before = c.state.sites.len()
+        let w = ui.Scene.open<AppMsg>(512, 1160.0, 740.0)
+        w.prefer(.Instant)
+        click_at(mut w, mut c, 70.0, 712.0)
+        // The first blueprint
+        click_at(mut w, mut c, 300.0, 245.0)
+        assert c.state.new_step == .Form
+        assert c.state.new_bp_idx == .Some(0)
+        click_at(mut w, mut c, 890.0, 675.0)
+        assert c.state.view == .NewSite
+        assert c.state.sites.len() == before
+        // The same place, now that there is a name
+        c.state.new_name = "Clicked"
+        check_form(mut c.state)
+        click_at(mut w, mut c, 890.0, 675.0)
+        assert c.state.sites.len() == before + 1
+        assert c.state.view == .Sites
+        assert c.state.selected_idx == before
+    }
+}

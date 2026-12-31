@@ -1,0 +1,175 @@
+namespace siteforge
+
+fn row_of(rows: [ActionRowVm], id: str) -> Option<ActionRowVm> {
+    for r in rows {
+        if r.action.id == id {
+            return .Some(ActionRowVm { action: r.action.clone(), enabled: r.enabled, reason: r.reason.clone() })
+        }
+    }
+    .None
+}
+
+test "the ports list has the site's ports and then an unpublished one with Publish" {
+    provide { std.sys.Random.Fixed } {
+        let site = vite_site()
+        site.ports.push(SitePort { name: "api", host_port: 10002, container_port: 8000, protocol: "http", primary: false, path: "/" })
+        let live = [LivePort { name: "", host_port: 0, container_port: 6006, protocol: "tcp", published: false, listening: true, http_status: 0, url: "" }]
+        let rows = ports_view_model(site, live)
+        assert rows.len() == 4
+        assert rows[0].name == "web"
+        assert rows[0].action == .Nothing
+        assert rows[3].container_port == 6006
+        assert rows[3].action == .Publish
+        assert rows[3].state == .Unpublished
+    }
+}
+
+test "a published port can be opened, and its dot says whether it answers" {
+    provide { std.sys.Random.Fixed } {
+        let site = vite_site()
+        let output = "answer 10000 200\nanswer 10001 000\n{\"Service\":\"app\",\"Publishers\":[{\"TargetPort\":10000,\"PublishedPort\":10000}]}\n{\"Service\":\"mail\",\"Publishers\":[{\"TargetPort\":8025,\"PublishedPort\":10001}]}\n${PORTS_SCRIPT_MARK}\n"
+        let live = ports_with_answers(output, ports_from_output(output, site, "localhost").view_of())
+        let rows = ports_view_model(site, live.view_of())
+        assert rows.len() == 2
+        assert rows[0].state == .Answers
+        assert rows[0].action == .Open
+        assert rows[1].state == .Silent
+        assert port_check_script("/mem/x", site).contains("answer 10000")
+    }
+}
+
+test "actions that need the site are disabled with the reason while it is stopped" {
+    provide { std.sys.Random.Fixed } {
+        let site = migrate_site(default_sites()[0])
+        let Option.Some(admin) = row_of(services_view_model(site, false).view_of(), "wp-admin") else {
+            assert false
+            return
+        }
+        assert !admin.enabled
+        assert admin.reason == "Start the site first"
+        let Option.Some(running) = row_of(services_view_model(site, true).view_of(), "wp-admin") else {
+            assert false
+            return
+        }
+        assert running.enabled
+    }
+}
+
+test "only a site with a database has a Database tab" {
+    provide { std.sys.Random.Fixed } {
+        assert site_tabs(static_site()) == [SiteTab.Overview, SiteTab.Services, SiteTab.Terminal, SiteTab.Logs]
+        assert site_tabs(migrate_site(default_sites()[0])) == [SiteTab.Overview, SiteTab.Services, SiteTab.Database, SiteTab.Terminal, SiteTab.Logs]
+    }
+}
+
+test "another PHP version is saved and rebuilt from its row" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-php"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        assert scaffold_site_on_disk(root, s.sites[0]).ok
+        update_mac_state(mut s, AppMsg.SetActionArg { action_id: "set-php-version", key: "version", value: "8.2" }, mut cmds)
+        assert s.sites[0].runtime_version == "8.3"
+        update_mac_state(mut s, AppMsg.RunAction { action_id: "set-php-version" }, mut cmds)
+        assert s.sites[0].runtime_version == "8.2"
+        assert load_or_init_sites(root)[0].runtime_version == "8.2"
+        assert s.jobs.len() == 1
+        assert s.jobs[0].kind == "rebuild"
+        assert s.sites[0].status == "starting"
+        assert s.action_inputs.is_empty()
+        assert s.toast.is_some()
+        assert rebuild_note(s.sites[0], php_version_action(s.sites[0], stack_specs()[0]), "8.1") is .Some(_)
+    }
+}
+
+test "a destructive action waits for its second click, and choosing something else takes it back" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = state_with_docker("/mem/app-confirm")?
+        let cmds = ui.Cmds.new<AppMsg>()
+        update_mac_state(mut s, AppMsg.RunAction { action_id: "db-import" }, mut cmds)
+        assert s.confirm_action_id == .Some("db-import")
+        assert s.toast.is_none()
+        update_mac_state(mut s, AppMsg.SetActionArg { action_id: "db-import", key: "file", value: "1.sql" }, mut cmds)
+        assert s.confirm_action_id.is_none()
+        update_mac_state(mut s, AppMsg.RunAction { action_id: "db-import" }, mut cmds)
+        update_mac_state(mut s, AppMsg.ConfirmAction, mut cmds)
+        assert s.confirm_action_id.is_none()
+        assert s.jobs.is_empty()
+        // It ran, and was refused: the site is stopped
+        let Option.Some(toast) = s.toast else {
+            assert false
+            return
+        }
+        assert !toast.ok
+        assert toast.text == "Start the site first"
+        // What was typed stays for the next try, until another site is selected
+        assert s.action_inputs.len() == 1
+        update_mac_state(mut s, AppMsg.SelectSite { index: 1 }, mut cmds)
+        assert s.action_inputs.is_empty()
+    }
+}
+
+test "a toast goes after its time, but not a newer one" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = state_with_docker("/mem/app-toast")?
+        let cmds = ui.Cmds.new<AppMsg>()
+        update_mac_state(mut s, AppMsg.RunAction { action_id: "open-site" }, mut cmds)
+        assert cmds.len() == 1
+        update_mac_state(mut s, AppMsg.RunAction { action_id: "open-mail" }, mut cmds)
+        assert cmds.len() == 2
+        update_mac_state(mut s, AppMsg.HideToast { id: 1 }, mut cmds)
+        assert s.toast.is_some()
+        update_mac_state(mut s, AppMsg.HideToast { id: 2 }, mut cmds)
+        assert s.toast.is_none()
+    }
+}
+
+test "what a job was for opens only when the job ends well" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-follow"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        for code in [1u64, 0u64] {
+            let begun = job_outcome(root, s.sites[0], "db-export", "true", "Exporting...")
+            begun.reveal_path = .Some("${root}/missing.sql")
+            track_outcome(mut s, begun, mut cmds)
+            let id = s.jobs[s.jobs.len() - 1].id.clone()
+            s.follow_ups.push(FollowUp { job_id: id.clone(), open_url: .None, reveal_path: begun.reveal_path.clone() })
+            end_job(root, id, "Exported\n", code)?
+            update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+            assert s.follow_ups.is_empty()
+        }
+    }
+}
+
+test "clicks on the site's page reach its tabs and buttons, also while a toast is shown" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let c = Clicked { state: state_with_docker("/mem/site-clicks")?, sent: [] }
+        c.state.sites[0].status = "running"
+        c.state.sites[0].installed = true
+        let w = ui.Scene.open<AppMsg>(1024, 1160.0, 740.0)
+        w.prefer(.Instant)
+        // WP Admin: the test Docker says that nothing runs
+        click_at(mut w, mut c, 1034.0, 101.0)
+        let Option.Some(toast) = c.state.toast else {
+            assert false
+            return
+        }
+        assert toast.text == "Start the site first"
+        // Services, Database, Terminal and Logs
+        click_at(mut w, mut c, 443.0, 156.0)
+        assert c.state.tab == .Services
+        click_at(mut w, mut c, 547.0, 156.0)
+        assert c.state.tab == .Database
+        click_at(mut w, mut c, 651.0, 156.0)
+        assert c.state.tab == .Terminal
+        click_at(mut w, mut c, 755.0, 156.0)
+        assert c.state.tab == .Logs
+        assert c.state.toast.is_some()
+        // Stop starts a job
+        click_at(mut w, mut c, 1110.0, 101.0)
+        assert c.state.jobs.len() == 1
+        assert c.state.jobs[0].kind == "stop"
+        assert c.state.sites[0].status == "stopping"
+    }
+}

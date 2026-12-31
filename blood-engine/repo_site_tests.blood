@@ -1,0 +1,204 @@
+namespace siteforge
+
+/// The site made from the first project found in the repository.
+fn imported_site(repo_dir: str, req: NewSiteRequest) -> Site needs { std.sys.Fs, std.sys.Random } {
+    let none: Vec<Site> = []
+    let (made, errors) = build_repo_site(none.view_of(), req, detect_repo_projects(repo_dir, "shop-tools")[0], "acme/shop-tools", "main", "/ws", [])
+    assert errors.is_empty()
+    made ?? default_sites()[0].clone()
+}
+
+fn write_all_files(dir: str, files: [(str, str)]) needs { std.sys.Fs } {
+    for (path, body) in files {
+        assert write_file("${dir}/${path}", body)
+    }
+}
+
+const PLUGIN_FILE: str = "<?php\n/*\nPlugin Name: Tools\n*/\n"
+const THEME_FILE: str = "/*\nTheme Name: Shop\n*/\n"
+
+test "a site saved before repositories decodes without one, and save_changes carries it" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let site = made_site(NewSiteRequest { name: "Shop", stack: "static" }, [])
+        let text = std.json.encode(site)
+        let old = text.replace(",\"repo\":null", "")
+        assert old != text
+        assert std.json.decode<Site>(old)? == site
+
+        assert add_site("/mem/reg", site)
+        let after = site.clone()
+        after.repo = .Some(SiteRepo { full_name: "acme/shop", branch: "main", folder: "repo", subdir: "docs", kind: "static", slug: "shop", mounts: [RepoMount { from: "repo/docs", to: "/usr/share/caddy" }] })
+        assert save_changes("/mem/reg", site, after)
+        assert (read_registry("/mem/reg") ?? [])[0].repo == after.repo
+        // A change of another field keeps it
+        let renamed = after.clone()
+        renamed.name = "Shop 2"
+        assert save_changes("/mem/reg", after, renamed)
+        assert (read_registry("/mem/reg") ?? [])[0] == renamed
+    }
+}
+
+test "a plugin is mounted in every WordPress container" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        write_all_files("/mem/plugin", [("tools.php", PLUGIN_FILE)])
+        let mount = "- \"./repo:/var/www/html/wp-content/plugins/shop-tools\"\n"
+        let site = imported_site("/mem/plugin", NewSiteRequest { name: "Shop", web_server: "nginx" })
+        assert site.blueprint_id == "" && site.scaffold.is_empty()
+        assert generate_compose_yaml(site).split(mount).len() == 4
+        site.web_server = "apache"
+        assert generate_compose_yaml(site).split(mount).len() == 3
+
+        let ids = action_ids(site_actions(site).view_of())
+        assert !ids.contains("save-as-blueprint") && ids.contains("logs")
+        let layout = compute_site_layout("/ws", site)
+        assert layout.primary_code_dir == "/ws/shop/repo"
+        assert layout.agent_instructions.contains("acme/shop-tools")
+    }
+}
+
+test "a theme in a subfolder is mounted from there" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        write_all_files("/mem/theme", [("my theme/style.css", THEME_FILE), ("my theme/index.php", "")])
+        let site = imported_site("/mem/theme", NewSiteRequest { name: "Shop" })
+        assert generate_compose_yaml(site).contains("- \"./repo/my theme:/var/www/html/wp-content/themes/my-theme\"\n")
+    }
+}
+
+test "a wp-content repository mounts each plugin, theme and mu-plugin that is no link" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/ws-content"
+        write_all_files("/mem/content", [("plugins/one/one.php", PLUGIN_FILE), ("plugins/two/two.php", PLUGIN_FILE), ("themes/shop/style.css", THEME_FILE), ("themes/shop/index.php", "")])
+        let site = imported_site("/mem/content", NewSiteRequest { name: "Shop" })
+        assert place_repo(root, site, "/mem/content").is_none()
+        assert repo_mounts(root, site).len() == 3
+        assert scaffold_site_on_disk(root, site).ok
+        let compose = read_file("${root}/shop/docker-compose.yml") ?? ""
+        assert compose.split("- \"./repo/plugins/two:/var/www/html/wp-content/plugins/two\"\n").len() == 4
+        // WordPress is not in the repository, and nothing is added to the clone
+        assert path_exists("${root}/shop/${LOGIN_PLUGIN}")
+        assert !path_exists("${root}/shop/repo/mu-plugins")
+
+        write_all_files("${root}/shop/repo", [("mu-plugins/load.php", ""), ("mu-plugins/siteforge-login.php", ""), ("plugins/bad name/bad.php", "")])
+        assert write_link("/mem", "${root}/shop/repo/plugins/linked")
+        let mounts = repo_mounts(root, site)
+        assert mounts.len() == 4
+        assert mounts[3] == RepoMount { from: "repo/mu-plugins/load.php", to: "/var/www/html/wp-content/mu-plugins/load.php" }
+    }
+}
+
+test "a project folder that became a link is not mounted" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/ws-link"
+        write_all_files("/mem/linked", [("docs/index.html", "hi")])
+        let site = imported_site("/mem/linked", NewSiteRequest { name: "Shop" })
+        assert generate_compose_yaml(site).contains("- \"./repo/docs:/usr/share/caddy\"\n")
+        assert !generate_compose_yaml(site).contains("./public")
+        assert write_file("${root}/shop/repo/README.md", "")
+        assert write_link("/mem", "${root}/shop/repo/docs")
+        assert repo_mounts(root, site).is_empty()
+    }
+}
+
+test "a Next.js clone gets no extra files" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/ws-next"
+        write_all_files("/mem/next", [("package.json", "{\"dependencies\":{\"next\":\"^14.0.0\"},\"scripts\":{\"dev\":\"next dev\"}}"), ("pages/index.js", "")])
+        let site = imported_site("/mem/next", NewSiteRequest { name: "Shop" })
+        assert site.stack == "nextjs" && site.scaffold.is_empty() && site.app_version == "14"
+        assert place_repo(root, site, "/mem/next").is_none()
+        assert !path_exists("/mem/next")
+        assert scaffold_site_on_disk(root, site).ok
+        assert path_exists("${root}/shop/app/pages/index.js")
+        assert !path_exists("${root}/shop/app/src") && !path_exists("${root}/shop/app/public")
+    }
+}
+
+test "a Vite clone has no scaffold and starts with a .env from its example" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        write_all_files("/mem/vite", [("package.json", "{\"devDependencies\":{\"vite\":\"^6.0.0\"},\"scripts\":{\"dev\":\"vite\"}}")])
+        let site = imported_site("/mem/vite", NewSiteRequest { name: "Shop" })
+        assert site.stack == "vite" && site.scaffold.is_empty()
+        assert scaffold_lines("/ws", site) == ""
+        let copy = "|| cp .env.example .env || :; } && "
+        assert generate_compose_yaml(site).contains(copy)
+        site.repo = .None
+        assert !generate_compose_yaml(site).contains(copy)
+    }
+}
+
+test "place_repo refuses a folder with files and keeps the clone" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/ws-full"
+        write_all_files("/mem/full", [("index.html", "hi")])
+        let site = imported_site("/mem/full", NewSiteRequest { name: "Shop" })
+        assert write_file("${root}/shop/repo/mine.txt", "")
+        assert (place_repo(root, site, "/mem/full") ?? "").contains("already has files")
+        assert path_exists("/mem/full/index.html")
+        std.sys.Fs.remove("${root}/shop/repo/mine.txt")?
+        assert place_repo(root, site, "/mem/full").is_none()
+        assert path_exists("${root}/shop/repo/index.html")
+        assert place_repo(root, site, "/mem/full").is_some()
+    }
+}
+
+test "import_cloned_folder moves a clone into a new site, and back when that fails" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/ws-import"
+        let none: Vec<Site> = []
+        write_all_files("/mem/clone", [("themes/shop/style.css", THEME_FILE), ("themes/shop/index.php", "")])
+        // Not a clone, so it stays where it is
+        assert import_cloned_folder(root, none.view_of(), "/mem/clone", "acme/shop", []).is_err()
+        assert write_file("/mem/clone/.git/HEAD", "ref: refs/heads/dev/one\n")
+
+        assert write_file(registry_file_path(root), "{not json")
+        assert import_cloned_folder(root, none.view_of(), "/mem/clone", "acme/shop", []).is_err()
+        assert path_exists("/mem/clone/themes/shop/style.css")
+
+        std.sys.Fs.remove(registry_file_path(root))?
+        let made = import_cloned_folder(root, none.view_of(), "/mem/clone", "acme/shop", [])
+        assert made.is_ok()
+        let saved = read_registry(root) ?? []
+        assert saved.len() == 1 && !path_exists("/mem/clone")
+        if saved[0].repo is .Some(repo) {
+            assert repo.branch == "dev/one" && repo.full_name == "acme/shop"
+            assert repo.mounts == [RepoMount { from: "repo/themes/shop", to: "/var/www/html/wp-content/themes/shop" }]
+        } else {
+            assert false
+        }
+    }
+}
+
+test "a repository with its own Dockerfile runs the image that builds, without a mount" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        write_all_files("/mem/docker", [("Dockerfile", "FROM node:22\nEXPOSE 3000/tcp\n")])
+        let site = imported_site("/mem/docker", NewSiteRequest { name: "Shop" })
+        assert site.image == "siteforge/site-shop:repo"
+        let yaml = generate_compose_yaml(site)
+        assert yaml.contains("    image: \"siteforge/site-shop:repo\"\n")
+        assert yaml.contains("    build: ./app\n")
+        assert yaml.contains(":3000\"\n") && yaml.contains("      PORT: \"3000\"\n")
+        for absent in ["volumes:", "command:", "working_dir:", "image-default", "pull_policy"] {
+            assert !yaml.contains(absent)
+        }
+        // Every start builds, as it does for a Dockerfile of SiteForge's
+        assert lifecycle_script("/ws", site, "start").contains("if [ -f /ws/shop/app/Dockerfile ]; then compose build")
+
+        let layout = compute_site_layout("/ws", site)
+        assert layout.primary_code_dir == "/ws/shop/app"
+        assert layout.agent_instructions.contains("rebuild")
+        let actions = site_actions(site)
+        let ids = action_ids(actions.view_of())
+        assert ids.contains("run") && !ids.contains("set-image")
+        for a in actions {
+            assert a.id != "rebuild" || a.description.contains("Changed code")
+        }
+        assert terminal_folder(site) == "" && !terminal_script("/ws", site).contains(" -w ")
+        // Its packages are in the image
+        assert write_file("/mem/ws-docker/shop/app/package.json", "{}")
+        assert node_file_actions("/mem/ws-docker", site).is_empty()
+
+        site.db_engine = "postgres"
+        let with_db = generate_compose_yaml(site)
+        assert with_db.contains("DATABASE_URL:") && with_db.contains("depends_on:")
+    }
+}

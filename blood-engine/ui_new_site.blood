@@ -1,0 +1,429 @@
+namespace siteforge
+
+/// Blueprints of one category, as positions in MacAppState.blueprints.
+pub struct GalleryGroup {
+    pub category: str
+    pub items: Vec<u64>
+}
+
+/// Whether one of the texts contains the gallery's search text, whatever the case.
+fn gallery_match(s: MacAppState, texts: [str]) -> bool {
+    let wanted = std.text.lower(s.gallery_query.trim())
+    for text in texts {
+        if std.text.lower(text).contains(wanted) {
+            return true
+        }
+    }
+    false
+}
+
+/// The blueprints that match the search: the built-in ones by category, then the person's own
+/// under Custom, whatever category their files name.
+pub fn gallery_groups(s: MacAppState) -> Vec<GalleryGroup> {
+    let groups: Vec<GalleryGroup> = []
+    let custom: Vec<u64> = []
+    for i in 0..s.blueprints.len() {
+        let bp = s.blueprints[i]
+        let label = if stack_spec(bp.stack) is .Some(spec) { spec.label.clone() } else { "" }
+        if !gallery_match(s, [bp.name.clone(), bp.stack.clone(), label, bp.description.clone()]) {
+            continue
+        }
+        if !is_builtin_blueprint(bp.id) {
+            custom.push(i)
+            continue
+        }
+        let added = false
+        for g in 0..groups.len() {
+            if groups[g].category == bp.category {
+                groups[g].items.push(i)
+                added = true
+            }
+        }
+        if !added {
+            groups.push(GalleryGroup { category: bp.category.clone(), items: [i] })
+        }
+    }
+    if !custom.is_empty() {
+        groups.push(GalleryGroup { category: "Custom", items: move custom })
+    }
+    groups
+}
+
+/// The bare stacks that match the search, without those that need a blueprint. The custom stack
+/// is the 'Custom Docker image' button.
+pub fn gallery_stacks(s: MacAppState) -> Vec<StackSpec> {
+    let found: Vec<StackSpec> = []
+    for spec in stack_specs() {
+        if !needs_blueprint(spec) && gallery_match(s, [spec.id.clone(), spec.label.clone()]) {
+            found.push(spec.clone())
+        }
+    }
+    found
+}
+
+/// The domain the form shows: what was typed, or else the one the site gets for its name.
+pub fn form_domain(s: MacAppState) -> str {
+    if s.new_domain_typed {
+        s.new_domain.clone()
+    } else if s.new_name.trim().is_empty() {
+        ""
+    } else {
+        "${unique_site_id(s.sites.view_of(), s.new_name.trim())}.localhost"
+    }
+}
+
+/// The templates to choose from: the stack's, and the blueprint's own if it names another.
+fn form_templates(s: MacAppState) -> Vec<str> {
+    let out = form_stack_spec(s).templates.clone()
+    if !out.is_empty() && form_blueprint(s) is .Some(bp) {
+        if !bp.template.is_empty() && !out.contains(bp.template) {
+            out.push(bp.template.clone())
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum FormField {
+    Name
+    Domain
+    /// Anything that no single field is to blame for.
+    Other
+}
+
+/// The form's errors that belong under this field.
+pub fn form_errors(s: MacAppState, field: FormField) -> Vec<str> {
+    let domain_problem = validate_domain(s.sites.view_of(), form_domain(s).trim(), "")
+    let out: Vec<str> = []
+    for e in s.new_errors {
+        let place: FormField = if e == "Site name is required" {
+            .Name
+        } else if domain_problem == .Some(e.clone()) {
+            .Domain
+        } else {
+            .Other
+        }
+        if place == field {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+/// Reads "8000, api:9000". The first port is the one the browser opens.
+fn parse_port_list(text: str) -> Result<Vec<PortSpec>, str> {
+    let ports: Vec<PortSpec> = []
+    for part in text.split(",") {
+        let item = part.trim()
+        if item.is_empty() {
+            continue
+        }
+        let name = if ports.is_empty() { "web" } else { "port-${ports.len() + 1}" }
+        let digits = item.clone()
+        let words = item.split(":")
+        if words.len() == 2 {
+            name = words[0].trim()
+            digits = words[1].trim()
+        }
+        let number = std.text.parse_u64(digits) catch {
+            _ => return .Err("'${item}' is not a port. Write 8000, or api:9000 to name it.")
+        }
+        ports.push(PortSpec { name: name, container_port: number, primary: ports.is_empty() })
+    }
+    .Ok(move ports)
+}
+
+/// Why a field of the 'Custom Docker image' page cannot be used as it is.
+fn image_problem(f: ImageForm, key: str) -> Option<str> {
+    if key == "name" {
+        let id = slugify_site_id(f.name, "")
+        if f.name.trim().is_empty() {
+            return .Some("Name is required")
+        }
+        if id.is_empty() {
+            return .Some("The name needs a letter from a to z or a digit")
+        }
+        if is_builtin_blueprint(id) {
+            return .Some("A built-in blueprint has this name")
+        }
+    } else if key == "image" {
+        if f.image.trim().is_empty() {
+            return .Some("Docker image is required")
+        }
+        if !image_name_ok(f.image.trim()) {
+            return .Some("'${f.image.trim()}' is not a Docker image name, such as python:3.13-slim")
+        }
+    } else if key == "command" {
+        if f.command.trim().is_empty() {
+            return .Some("Command is required")
+        }
+    } else if key == "ports" {
+        match parse_port_list(f.ports) {
+            .Err(problem) => return .Some(problem)
+            .Ok(ports) => {
+                if ports.is_empty() {
+                    return .Some("At least one port is required")
+                }
+                let problems = check_ports(ports.view_of())
+                if !problems.is_empty() {
+                    return .Some(problems[0].clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Everything that keeps the 'Custom Docker image' page from being saved.
+pub fn image_problems(f: ImageForm) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in ["name", "image", "command", "ports"] {
+        if image_problem(f, key) is .Some(problem) {
+            out.push(problem)
+        }
+    }
+    out
+}
+
+/// The blueprint of the 'Custom Docker image' page. A command that takes its port from SiteForge
+/// listens on the site's own port; any other one on the port that was typed.
+fn image_blueprint(f: ImageForm) -> Blueprint {
+    let ports: Vec<PortSpec> = match parse_port_list(f.ports) {
+        .Ok(found) => found.clone()
+        .Err(_) => []
+    }
+    Blueprint {
+        id: slugify_site_id(f.name, "")
+        name: f.name.trim()
+        stack: "custom"
+        description: "Runs ${f.image.trim()}"
+        image: f.image.trim()
+        dev_command: f.command.trim()
+        ports: move ports
+        same_port: f.command.contains("{port}") || f.command.contains("$$PORT") || f.command.contains("$${PORT")
+    }
+}
+
+/// The New Site sheet: first the gallery, then the form or the page for a Docker image.
+fn draw_new_site(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let title = match s.new_step {
+        .Gallery => "New Site"
+        .Github => "From GitHub"
+        .Image => "Custom Docker Image"
+        .Form => if s.github.project.is_some() { "New Site from GitHub" } else if form_blueprint(s) is .Some(bp) { "New ${bp.name} Site" } else { "New ${form_stack_spec(s).label} Site" }
+    }
+    v.row("new-head", ui.Box { w: .Fill, gap: t.space_m, justify: .SpaceBetween, align: .Center }) { mut v =>
+        line_untrusted(mut v, "new-title", title, SHEET_WIDTH - 200.0, st.title)
+        v.button_styled("new-cancel", "Cancel", st.subtle, AppMsg.CancelNewSite)
+    }
+    match s.new_step {
+        .Gallery => draw_gallery(s, mut v, t, st)
+        .Github => draw_github_page(s, mut v, t, st)
+        .Image => draw_image_page(s, mut v, t, st)
+        .Form => draw_form(s, mut v, t, st)
+    }
+}
+
+fn draw_gallery(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    v.row("from-github", ui.Box { w: .Fill, gap: t.space_m, justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.text("about", "Run a project you already have, or start a new one below.", st.muted)
+        v.button_styled("github-open", "From GitHub...", st.primary, github_msg(GithubMsg.Open))
+    }
+    v.field("gallery-search", "Search blueprints and stacks", s.gallery_query, ui.FieldSpec { style: if s.gallery_query.is_empty() { st.field_empty } else { st.field } }) { move text =>
+        AppMsg.SetGallerySearch { query: move text }
+    }
+    let groups = gallery_groups(s)
+    let stacks = gallery_stacks(s)
+    v.scroll("gallery", ui.Box { w: .Fill, h: .Fill, gap: t.space_l }) { mut v =>
+        for group in groups {
+            v.col("group-${group.category}", ui.Box { w: .Fill, gap: t.space_s }) { mut v =>
+                v.text("category", group.category, st.heading)
+                // Two cards beside each other
+                for line in 0..((group.items.len() + 1) / 2) {
+                    v.row("line-${line}", ui.Box { w: .Fill, gap: t.space_s }) { mut v =>
+                        for i in (line * 2)..(line * 2 + 2) {
+                            if i < group.items.len() {
+                                draw_blueprint_card(s.blueprints[group.items[i]], group.items[i], mut v, t, st)
+                            } else {
+                                v.col("empty", ui.Box { w: .Fill }) { mut _v => }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if groups.is_empty() && stacks.is_empty() {
+            v.text("gallery-none", "No blueprint or stack matches. Any Docker image can run as a site, too.", st.muted)
+        }
+        v.col("bare", ui.Box { w: .Fill, gap: t.space_s }) { mut v =>
+            v.text("bare-title", "Start from a bare stack", st.heading)
+            // 5 to a line, which the sheet has room for
+            for line in 0..((stacks.len() + 4) / 5) {
+                v.row("line-${line}", ui.Box { w: .Fill, gap: t.space_s }) { mut v =>
+                    for i in (line * 5)..(line * 5 + 5) {
+                        if i < stacks.len() {
+                            v.button_styled("stack-${stacks[i].id}", stacks[i].label, st.subtle, AppMsg.SetNewStack { stack: stacks[i].id.clone() })
+                        }
+                    }
+                }
+            }
+            v.button_styled("stack-image", "Custom Docker image...", st.subtle, AppMsg.DescribeImage)
+        }
+    }
+}
+
+fn draw_blueprint_card(bp: Blueprint, index: u64, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let card = v.style(ui.Style { bg: .Some(t.surface), hover_bg: .Some(t.hover), radius: t.radius_m, border: .Some(t.line), border_w: 1.0, pad: ui.Insets.all(t.space_m) })
+    let inner = (SHEET_WIDTH - 2.0 * t.space_xl - t.space_s) / 2.0 - 2.0 * t.space_m - 4.0
+    v.col("blueprint-${bp.id}", ui.Box { w: .Fill, gap: t.space_xs, style: card }) { mut v =>
+        line_untrusted(mut v, "name", bp.name, inner, st.body_bold)
+        if !bp.description.is_empty() {
+            line_untrusted(mut v, "description", bp.description, inner, st.muted)
+        }
+        line_untrusted(mut v, "summary", blueprint_summary(bp), inner, st.label)
+    }
+    v.on_click(AppMsg.CreateFromBlueprint { bp_index: index })
+}
+
+/// Why a field cannot stay as it is. One that is still empty is no mistake yet, so that is quiet.
+fn draw_problem(mut v: ui.View<AppMsg>, key: str, problem: str, empty: bool, st: Styles) {
+    text_untrusted(mut v, key, problem, if empty { st.muted } else { st.bad })
+}
+
+/// One choice of the form. A single possible value is only shown.
+fn draw_form_choice(mut v: ui.View<AppMsg>, key: str, label: str, values: [str], chosen: str, t: Theme, st: Styles) {
+    if values.len() == 0 {
+        return
+    }
+    let labels: Vec<str> = []
+    let longest: u64 = 0
+    for value in values {
+        let text = if value == "none" { "None" } else { component_label(value) }
+        longest = if text.len() > longest { text.len() } else { longest }
+        labels.push(move text)
+    }
+    let choices: Vec<str> = []
+    for value in values {
+        choices.push(value.clone())
+    }
+    let owned_key = key.clone()
+    v.col("choice-${key}", ui.Box { w: .Fill, gap: t.space_xs }) { mut v =>
+        v.text("label", label, st.label)
+        if labels.len() == 1 {
+            text_untrusted(mut v, "only", labels[0], st.body)
+        } else {
+            let each: f32 = if longest > 8 { 110.0 } else { 90.0 }
+            ui.kit.segments(mut v, "pick", labels.view_of(), choice_index(values, chosen), each * labels.len().to_f32(), t.kit) { idx =>
+                AppMsg.SetNewChoice { key: owned_key.clone(), value: choice_at(choices.view_of(), idx) }
+            }
+        }
+    }
+}
+
+fn draw_form(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let spec = form_stack_spec(s)
+    v.scroll("form", ui.Box { w: .Fill, h: .Fill, gap: t.space_l }) { mut v =>
+        if s.github.project.is_some() {
+            draw_import_summary(s, mut v, t, st)
+        } else if form_blueprint(s) is .Some(bp) {
+            if !bp.description.is_empty() {
+                text_untrusted(mut v, "form-about", bp.description, st.muted)
+            }
+        }
+        v.col("form-name", ui.Box { w: .Fill, gap: t.space_xs }) { mut v =>
+            v.text("label", "Name", st.label)
+            v.field("new-name", "For example: Client Portfolio", s.new_name, ui.FieldSpec { style: if s.new_name.is_empty() { st.field_empty } else { st.field } }) { move text =>
+                AppMsg.SetNewName { name: move text }
+            }
+            for e in form_errors(s, .Name) {
+                draw_problem(mut v, "problem", e, true, st)
+            }
+        }
+        v.col("form-domain", ui.Box { w: .Fill, gap: t.space_xs }) { mut v =>
+            let domain = form_domain(s)
+            v.text("label", "Domain", st.label)
+            v.field("new-domain", "Leave empty for <name>.localhost", domain, ui.FieldSpec { style: if domain.is_empty() { st.field_empty } else { st.field } }) { move text =>
+                AppMsg.SetNewDomain { domain: move text }
+            }
+            let problems = form_errors(s, .Domain)
+            for e in problems {
+                draw_problem(mut v, "problem", e, false, st)
+            }
+            if problems.is_empty() && !domain.trim().is_empty() && !needs_no_hosts_entry(domain.trim()) && s.router_mode == "standard" {
+                v.text("hosts", "This domain needs an entry in /etc/hosts: use Sync DNS in Settings after creating the site.", st.muted)
+            }
+        }
+        if s.github.project.is_none() {
+            draw_form_choice(mut v, "template", "Template", form_templates(s).view_of(), s.new_template, t, st)
+        }
+        if form_has_app_version(s) {
+            draw_form_choice(mut v, "app_version", "${spec.label} version", spec.app_versions.view_of(), s.new_app_version, t, st)
+        }
+        draw_form_choice(mut v, "runtime_version", "${spec.runtime_label} version", form_runtime_versions(s).view_of(), s.new_runtime, t, st)
+        draw_form_choice(mut v, "web_server", "Web server", spec.web_servers.view_of(), s.new_web_server, t, st)
+        draw_form_choice(mut v, "db_engine", "Database", spec.db_engines.view_of(), s.new_db_engine, t, st)
+        v.row("form-switches", ui.Box { w: .Fill, gap: t.space_l }) { mut v =>
+            for service in spec.extra_services {
+                draw_switch(mut v, "service-${service}", component_label(service), s.new_services.contains(service), AppMsg.ToggleNewService { service: service.clone() }, t, st)
+            }
+            draw_switch(mut v, "new-ssl", "HTTPS", s.new_ssl, AppMsg.ToggleNewSsl, t, st)
+            draw_switch(mut v, "new-mcp", "MCP access", s.new_mcp, AppMsg.ToggleNewMcp, t, st)
+        }
+    }
+    let others = form_errors(s, .Other)
+    for i in 0..others.len() {
+        draw_problem(mut v, "form-problem-${i}", others[i], false, st)
+    }
+    v.row("form-buttons", ui.Box { w: .Fill, gap: t.space_s, justify: .SpaceBetween }) { mut v =>
+        v.button_styled("new-back", "Back", st.subtle, AppMsg.BackToGallery)
+        draw_button(mut v, "new-create", "Create and Start", s.new_errors.is_empty(), st.primary, AppMsg.SubmitNewSite, st)
+    }
+}
+
+/// A field of the 'Custom Docker image' page. `about` shows while the field is right.
+struct ImageField {
+    key: str
+    label: str
+    hint: str
+    value: str
+    about: str = ""
+}
+
+fn draw_image_field(s: MacAppState, mut v: ui.View<AppMsg>, field: ImageField, t: Theme, st: Styles) {
+    let key = field.key.clone()
+    v.col("image-${key}", ui.Box { w: .Fill, gap: t.space_xs }) { mut v =>
+        v.text("label", field.label, st.label)
+        v.field("field", field.hint, field.value, ui.FieldSpec { style: if field.value.is_empty() { st.field_empty } else { st.field } }) { move text =>
+            AppMsg.SetImageField { key: key.clone(), value: move text }
+        }
+        if image_problem(s.image_form, field.key) is .Some(problem) {
+            draw_problem(mut v, "problem", problem, field.value.trim().is_empty(), st)
+        } else if !field.about.is_empty() {
+            v.text("about", field.about, st.muted)
+        }
+    }
+}
+
+/// Describes a site of any Docker image. It is saved as a blueprint, and the form goes on from there.
+fn draw_image_page(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let f = s.image_form
+    v.scroll("image", ui.Box { w: .Fill, h: .Fill, gap: t.space_l }) { mut v =>
+        v.text("image-about", "Runs a command in any Docker image, with the site's app folder at /app. SiteForge keeps it as a blueprint, so you can use it again.", st.muted)
+        let fields: Vec<ImageField> = [
+            ImageField { key: "name", label: "Blueprint name", hint: "For example: Django", value: f.name.clone() }
+            ImageField { key: "image", label: "Docker image", hint: "python:3.13-slim", value: f.image.clone() }
+            ImageField { key: "command", label: "Command", hint: "python -m http.server {port}", value: f.command.clone(), about: "With {port} or $$PORT the command listens on the port SiteForge gives the site." }
+            ImageField { key: "ports", label: "Ports", hint: "8000, api:9000", value: f.ports.clone(), about: "The ports inside the container. The first one opens in the browser." }
+        ]
+        for field in fields {
+            draw_image_field(s, mut v, field, t, st)
+        }
+    }
+    for i in 0..f.problems.len() {
+        draw_problem(mut v, "image-problem-${i}", f.problems[i], false, st)
+    }
+    v.row("image-buttons", ui.Box { w: .Fill, gap: t.space_s, justify: .SpaceBetween }) { mut v =>
+        v.button_styled("image-back", "Back", st.subtle, AppMsg.BackToGallery)
+        draw_button(mut v, "image-save", "Save Blueprint and Continue", image_problems(f).is_empty(), st.primary, AppMsg.SaveImageBlueprint, st)
+    }
+}

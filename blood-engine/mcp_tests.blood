@@ -1,0 +1,403 @@
+namespace siteforge
+
+/// Sends one line to the server and returns its answer.
+fn ask(root: str, line: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    handle_mcp_line(root, std.bytes.of_str(line).view_of()) ?? "no answer"
+}
+
+/// The text of a tool's answer, and whether it is an error.
+fn call(root: str, tool: str, arguments: str) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let res = ask(root, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":${arguments}}}")
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(res).view_of()).field("result")?
+        (c.field("content")?.index(0)?.field("text")?.as_str()?, c.field("isError")?.as_bool()?)
+    } catch {
+        std.json.Bad { .. } => (res, true)
+    }
+}
+
+/// A folder with one site, on a Mac where Docker is installed.
+fn root_with_site(root: str) -> Site needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/usr/local/bin")?
+    std.sys.write_text("/usr/local/bin/docker", "")?
+    let site = migrate_site(default_sites()[0])
+    // The test Docker never ends a job, so there must be no first installation to wait for
+    site.installed = true
+    let _ = save_site_registry(root, [site.clone()])
+    site
+}
+
+const DJANGO_BLUEPRINT: str = r#"{"id":"django","name":"Django","stack":"custom","image":"python:3.13-slim","scaffold":["pip install django"],"dev_command":"python manage.py runserver 0.0.0.0:{port}","ports":[{"name":"web","container_port":8000,"primary":true}],"admin_path":"/admin/"}"#
+
+test "a blueprint made over MCP gives a site with its own web and mail ports" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/mcp-django"
+        let (saved, failed) = call(root, "create_blueprint", "{\"blueprint\":${DJANGO_BLUEPRINT}}")
+        assert !failed
+        assert saved.contains("django")
+        // Not a second time, unless asked to
+        assert call(root, "create_blueprint", "{\"blueprint\":${DJANGO_BLUEPRINT}}").1
+        assert !call(root, "create_blueprint", "{\"blueprint\":${DJANGO_BLUEPRINT},\"replace\":true}").1
+
+        let (made, not_made) = call(root, "create_site", "{\"name\":\"Shop\",\"blueprint_id\":\"django\"}")
+        assert !not_made
+        assert made.contains("shop.localhost")
+        assert path_exists("${root}/shop/docker-compose.yml")
+
+        let (text, no_ports) = call(root, "list_site_ports", "{\"site_id\":\"shop\"}")
+        assert !no_ports
+        let ports = std.json.decode<Vec<LivePort>>(text)?
+        assert ports.len() == 2
+        assert ports[0].name == "web"
+        assert ports[1].name == "mail"
+        assert ports[0].host_port >= PORT_MIN
+        assert ports[1].host_port >= PORT_MIN
+        assert ports[0].host_port != ports[1].host_port
+
+        assert !call(root, "delete_blueprint", "{\"blueprint_id\":\"django\"}").1
+        assert call(root, "delete_blueprint", "{\"blueprint_id\":\"django\"}").1
+    }
+}
+
+test "create_blueprint says what is wrong with the blueprint" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/mcp-bad-bp"
+        let (no_image, failed) = call(root, "create_blueprint", r#"{"blueprint":{"id":"x","name":"X","stack":"custom","dev_command":"run","ports":[{"name":"web","container_port":80}]}}"#)
+        assert failed
+        assert no_image.contains("custom blueprints need an image")
+        let (typo, refused_typo) = call(root, "create_blueprint", r#"{"blueprint":{"id":"x","name":"X","stack":"vite","dev_comand":"run"}}"#)
+        assert refused_typo
+        assert typo.contains("no 'dev_comand'")
+        let (wrong, refused_type) = call(root, "create_blueprint", r#"{"blueprint":{"id":"x","name":3,"stack":"vite"}}"#)
+        assert refused_type
+        assert wrong.contains("name")
+    }
+}
+
+test "the stdio loop answers every line in order, also one split between two reads" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n\n")
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":\"b\",")
+        std.sys.Stdio.Capture.feed_text("\"method\":\"tools/call\",\"params\":{\"name\":\"list_sites\"}}\n{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"ping\"}")
+        run_mcp_stdio_loop("/mem/stdio-test")?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = out.lines()
+        assert lines.len() == 3
+        assert lines[0] == "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{}}"
+        assert lines[1].starts_with("{\"jsonrpc\":\"2.0\",\"id\":\"b\",\"result\":")
+        assert lines[1].contains("\"isError\":false")
+        // The last line has no line end
+        assert lines[2].contains("\"id\":12")
+    }
+}
+
+test "requests that are not valid get the JSON-RPC error for it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/mcp-errors"
+        assert ask(root, "{oops").starts_with("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700")
+        assert ask(root, "[1]").contains("-32600")
+        assert ask(root, "{\"id\":3,\"method\":\"ping\"}").contains("\"id\":3,\"error\":{\"code\":-32600")
+        assert ask(root, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}").contains("-32600")
+        assert ask(root, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"nope\"}").contains("-32601")
+        assert ask(root, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"batch_health_check\"}}").contains("-32602")
+        assert ask(root, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"x://y\"}}").contains("-32002")
+        assert ask(root, "{\"jsonrpc\":\"2.0\",\"method\":\"nope\"}") == "no answer"
+        assert ask(root, "  ") == "no answer"
+    }
+}
+
+test "initialize offers the newest version, or the client's older one" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for (theirs, ours) in [("2025-06-18", "2025-06-18"), ("2024-11-05", "2024-11-05"), ("2099-01-01", "2025-06-18")] {
+            let res = ask("/mem/mcp-init", "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"${theirs}\",\"capabilities\":{}}}")
+            assert res.contains("\"protocolVersion\":\"${ours}\"")
+            assert res.contains("\"name\":\"siteforge-mcp\"")
+        }
+        let guide = ask("/mem/mcp-init", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"siteforge://guide/file-placement\"}}")
+        assert guide.contains("wp-content/themes")
+    }
+}
+
+test "tools/list has a schema for each tool, made from the catalog" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let res = std.json.Value.parse(ask("/mem/mcp-tools", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"))?
+        let tools = res.get("result")?.get("tools")?
+        assert tools.len() == mcp_tool_catalog().len()
+        let seen: Vec<str> = []
+        for i in 0..tools.len() {
+            let tool = tools.at(i)?
+            let name = tool.get("name")?.as_str() ?? ""
+            assert !seen.contains(name)
+            seen.push(name.clone())
+            let schema = tool.get("inputSchema")?
+            assert schema.get("type")?.as_str() == .Some("object")
+            if name == "run_site_action" {
+                assert schema.get("properties")?.get("action_id")?.get("type")?.as_str() == .Some("string")
+                assert schema.get("required")?.len() == 2
+            }
+            if name == "create_site_from_github" {
+                assert schema.get("properties")?.get("project")?.get("type")?.as_str() == .Some("integer")
+                assert schema.get("required")?.len() == 1
+            }
+            if name == "create_blueprint" {
+                let bp = schema.get("properties")?.get("blueprint")?.get("properties")?
+                assert bp.get("dev_command")?.is_object()
+                assert bp.get("ports")?.is_object()
+            }
+        }
+        assert seen.contains("run_site_action")
+        assert seen.contains("create_blueprint")
+        for name in ["list_github_repos", "inspect_github_repo", "create_site_from_github"] {
+            assert seen.contains(name)
+        }
+    }
+}
+
+test "create_site reads its own arguments, and refuses bad ones" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/mcp-create"
+        assert !call(root, "create_site", "{\"name\":\"x\"}").1
+        let sites = load_or_init_sites(root)
+        assert sites.len() == 1
+        assert sites[0].id == "x"
+        assert sites[0].name == "x"
+        assert sites[0].stack == "wordpress"
+
+        for (arguments, problem) in [
+            ("{}", "name is required"),
+            ("{\"name\":7}", "name must be a string"),
+            ("{\"name\":\"y\",\"ssl\":\"yes\"}", "ssl must be a boolean"),
+            ("{\"name\":\"y\",\"stack\":\"rails\"}", "stack must be one of"),
+            ("{\"name\":\"y\",\"php\":\"8.3\"}", "no 'php'"),
+            ("{\"name\":\"y\",\"domain\":\"x.localhost\"}", "already used"),
+            ("{\"name\":\"y\",\"runtime_version\":\"7.4\"}", "PHP 7.4 is not supported for WordPress"),
+        ] {
+            let (text, failed) = call(root, "create_site", arguments)
+            assert failed
+            assert text.contains(problem)
+        }
+        assert load_or_init_sites(root).len() == 1
+    }
+}
+
+test "delete_site needs confirm, and takes only that site away" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/mcp-delete"
+        assert !call(root, "create_site", "{\"name\":\"One\"}").1
+        assert !call(root, "create_site", "{\"name\":\"Two\"}").1
+        assert call(root, "delete_site", "{}").0.starts_with("site_id is required")
+        let (missing, refused_missing) = call(root, "delete_site", "{\"site_id\":\"one\"}")
+        assert refused_missing
+        assert missing.contains("Ask the person first")
+        let (why, refused_false) = call(root, "delete_site", "{\"site_id\":\"one\",\"confirm\":false}")
+        assert refused_false
+        assert why.contains("confirm: true")
+        assert load_or_init_sites(root).len() == 2
+
+        // It is a job, so that the app and other processes see it
+        let (waiting, _) = call(root, "delete_site", "{\"site_id\":\"one\",\"confirm\":true}")
+        assert waiting.contains("still running")
+        assert load_or_init_sites(root).len() == 2
+        assert call(root, "start_site", "{\"site_id\":\"one\"}").0.contains("delete job")
+        let jobs = list_jobs(root)
+        assert jobs.len() == 1
+        std.sys.Fs.remove_tree("${root}/one")?
+        std.sys.write_text(job_file(root, jobs[0].id, "log"), "Deleted One\n")?
+        std.sys.write_text(job_file(root, jobs[0].id, "exit"), "0\n")?
+        let (done, not_ok) = call(root, "wait_for_job", "{\"site_id\":\"one\",\"job_id\":\"${jobs[0].id}\"}")
+        assert !not_ok
+        assert done.contains("Deleted One")
+        let left = load_or_init_sites(root)
+        assert left.len() == 1
+        assert left[0].id == "two"
+    }
+}
+
+test "without Docker a start is an error, not a claimed success" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/mcp-no-docker"
+        assert !call(root, "create_site", "{\"name\":\"One\"}").1
+        let (text, failed) = call(root, "start_site", "{\"site_id\":\"one\"}")
+        assert failed
+        assert text.contains("Docker is not installed")
+    }
+}
+
+test "a job that takes too long is handed over to wait_for_job" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/mcp-wait"
+        let site = root_with_site(root)?
+        let (text, failed) = call(root, "start_site", "{\"site_id\":\"${site.id}\"}")
+        assert !failed
+        assert text.contains("still running")
+        let jobs = list_jobs(root)
+        assert jobs.len() == 1
+        assert text.contains("wait_for_job with job_id ${jobs[0].id}")
+        assert path_exists("${root}/${site.id}/docker-compose.yml")
+
+        // Meanwhile nothing else may touch the site
+        assert call(root, "delete_site", "{\"site_id\":\"${site.id}\",\"confirm\":true}").1
+        assert call(root, "wait_for_job", "{\"site_id\":\"${site.id}\",\"job_id\":\"other\"}").1
+
+        std.sys.write_text(job_file(root, jobs[0].id, "log"), "It is up\n")?
+        std.sys.write_text(job_file(root, jobs[0].id, "exit"), "0\n")?
+        let (ended, not_ok) = call(root, "wait_for_job", "{\"site_id\":\"${site.id}\",\"job_id\":\"${jobs[0].id}\"}")
+        assert !not_ok
+        assert ended.contains("It is up")
+    }
+}
+
+test "run_site_action passes args on, and destructive actions need confirm" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/mcp-actions"
+        let site = root_with_site(root)?
+        let (list, _) = call(root, "list_site_actions", "{\"site_id\":\"${site.id}\"}")
+        assert list.contains("\"save-as-blueprint\"")
+        assert list.contains("\"params\":[{\"key\":\"name\"")
+
+        let (saved, failed) = call(root, "run_site_action", "{\"site_id\":\"${site.id}\",\"action_id\":\"save-as-blueprint\",\"args\":{\"name\":\"My Preset\"}}")
+        assert !failed
+        assert saved.contains("my-preset")
+        assert call(root, "list_blueprints", "{}").0.contains("\"my-preset\"")
+
+        let (unknown, no_action) = call(root, "run_site_action", "{\"site_id\":\"${site.id}\",\"action_id\":\"nope\"}")
+        assert no_action
+        assert unknown.contains("Unknown action: nope")
+
+        let destructive = ""
+        for a in site_actions(site) {
+            if a.destructive {
+                destructive = a.id.clone()
+            }
+        }
+        assert !destructive.is_empty()
+        let (why, needs_confirm) = call(root, "run_site_action", "{\"site_id\":\"${site.id}\",\"action_id\":\"${destructive}\"}")
+        assert needs_confirm
+        assert why.contains("confirm: true")
+    }
+}
+
+test "get_site has the logins, list_sites does not, and MCP access can be off" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/mcp-access"
+        let site = root_with_site(root)?
+        let (details, failed) = call(root, "get_site", "{\"site_id\":\"${site.id}\"}")
+        assert !failed
+        assert details.contains("\"admin_password\":\"${site.admin_password}\"")
+        assert details.contains("\"db_host\":\"db\"")
+        assert details.contains("wp-content/themes")
+        let (list, _) = call(root, "list_sites", "{}")
+        assert list.contains("\"id\":\"${site.id}\"")
+        assert !list.contains("password")
+
+        site.mcp_enabled = false
+        assert save_site(root, site)
+        assert !call(root, "list_sites", "{}").0.contains(site.id)
+        let (why, denied) = call(root, "get_site", "{\"site_id\":\"${site.id}\"}")
+        assert denied
+        assert why.contains("turned off")
+    }
+}
+
+test "inspect_github_repo needs one of repo and import_id, and no id leads out of the imports" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/mcp-inspect-args"
+        for (arguments, problem) in [
+            ("{}", "repo or import_id is required"),
+            ("{\"repo\":\"a/b\",\"import_id\":\"1-b\"}", "not both"),
+            ("{\"import_id\":\"1-b\",\"branch\":\"x\"}", "branch goes with repo"),
+            ("{\"import_id\":\"../x\"}", "There is no import '../x'"),
+            ("{\"repo\":\"a/b;id\"}", "is not a GitHub repository"),
+        ] {
+            let (text, failed) = call(root, "inspect_github_repo", arguments)
+            assert failed && text.contains(problem)
+        }
+        let (text, failed) = call(root, "create_site_from_github", "{\"import_id\":\"../x\"}")
+        assert failed && text.contains("There is no import '../x'")
+        assert list_jobs(root).is_empty()
+    }
+}
+
+test "a long clone is handed over by its import_id, and a failed one says why" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/mcp-inspect-wait"
+        let (waiting, failed) = call(root, "inspect_github_repo", "{\"repo\":\"acme/shop\"}")
+        assert !failed && waiting.contains("still running")
+        let jobs = list_jobs(root)
+        assert jobs.len() == 1
+        let id = std.sys.Fs.list(imports_dir(root))?[0].name.clone()
+        assert waiting.contains("import_id ${id}")
+        let (early, too_early) = call(root, "create_site_from_github", "{\"import_id\":\"${id}\"}")
+        assert too_early && early.contains("still running")
+
+        std.sys.write_text(job_file(root, jobs[0].id, "log"), "secret detail\nacme/shop is empty\n")?
+        std.sys.write_text(job_file(root, jobs[0].id, "exit"), "1\n")?
+        let (why, not_ok) = call(root, "inspect_github_repo", "{\"import_id\":\"${id}\"}")
+        assert not_ok && why == "acme/shop is empty"
+        assert !path_exists(import_dir(root, id))
+    }
+}
+
+test "a cloned repository is inspected and becomes a site" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/mcp-import"
+        let id = prepared_import(root, "", [("index.html", "hi")])
+        let (text, failed) = call(root, "inspect_github_repo", "{\"import_id\":\"${id}\"}")
+        assert !failed
+        let found = std.json.Value.parse(text)?
+        assert found.get("import_id")?.as_str() == .Some(id.clone())
+        assert found.get("projects")?.len() == 1
+        let project = found.get("projects")?.at(0)?
+        assert project.get("index")?.as_u64() == .Some(0)
+        assert project.get("kind")?.as_str() == .Some("static")
+        assert project.get("blueprint")?.is_object() && project.get("reasons")?.is_array() && project.get("warnings")?.is_array()
+
+        let (unknown, no_project) = call(root, "create_site_from_github", "{\"import_id\":\"${id}\",\"project\":7}")
+        assert no_project && unknown.contains("has no project 7. It has: 0 (")
+        let (no_bp, refused_bp) = call(root, "create_site_from_github", "{\"import_id\":\"${id}\",\"blueprint_id\":\"nope\"}")
+        assert refused_bp && no_bp.contains("no blueprint 'nope'")
+
+        let (made, not_made) = call(root, "create_site_from_github", "{\"import_id\":\"${id}\",\"name\":\"My Shop\",\"ssl\":false}")
+        assert !not_made
+        assert made.contains("\"site_id\":\"my-shop\"") && made.contains("Call start_site")
+        let sites = load_or_init_sites(root)
+        assert sites.len() == 1 && !sites[0].ssl_enabled
+        let .Some(repo) = sites[0].repo else {
+            assert false
+            return
+        }
+        assert repo.full_name == "acme/shop"
+        assert call(root, "get_site", "{\"site_id\":\"my-shop\"}").0.contains("\"full_name\":\"acme/shop\"")
+        // The clone is the site's now
+        assert call(root, "create_site_from_github", "{\"import_id\":\"${id}\"}").1
+    }
+}
+
+test "a repository that nothing recognised needs a blueprint" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/mcp-import-manual"
+        let id = prepared_import(root, "", [("main.zig", "")])
+        assert call(root, "inspect_github_repo", "{\"import_id\":\"${id}\"}").0.contains("blueprint_id")
+        let (why, failed) = call(root, "create_site_from_github", "{\"import_id\":\"${id}\"}")
+        assert failed && why.contains("blueprint_id")
+        assert !call(root, "create_blueprint", "{\"blueprint\":${DJANGO_BLUEPRINT}}").1
+        assert !call(root, "create_site_from_github", "{\"import_id\":\"${id}\",\"blueprint_id\":\"django\"}").1
+        assert path_exists("${root}/shop/app/main.zig")
+    }
+}
+
+test "list_github_repos says how to log in, filters, and leaves no list behind" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let (text, failed) = call("/mem/mcp-repos", "list_github_repos", "{}")
+        assert failed && text.contains("siteforge github connect") && text.contains("app")
+        assert github_problem("GitHub is not connected").contains("siteforge github connect")
+        assert github_problem("GitHub did not answer") == "GitHub did not answer"
+
+        let line = "{\"full_name\":\"acme/NAME\",\"description\":null,\"language\":\"PHP\",\"pushed_at\":\"2026-12-01T00:00:00Z\",\"private\":true}\n"
+        let repos = github_repos_from_output("${line.replace("NAME", "shop")}${line.replace("NAME", "blog")}")
+        let list = std.json.Value.parse(github_repos_json(repos, "SHOP"))?
+        assert list.get("total")?.as_u64() == .Some(1)
+        let first = list.get("repos")?.at(0)?
+        assert first.get("full_name")?.as_str() == .Some("acme/shop") && first.get("private")?.as_bool() == .Some(true)
+    }
+}

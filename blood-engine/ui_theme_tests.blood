@@ -1,0 +1,15 @@
+namespace siteforge
+
+test "light and dark are different themes with the same measures" {
+    let light = theme_for(false)
+    let dark = theme_for(true)
+    assert light.background != dark.background
+    assert light.text != dark.text
+    assert !light.dark && dark.dark
+    assert light.space_l == dark.space_l
+}
+
+test "text from a site cannot hide or turn what it says" {
+    assert visible_text("Shop\nÄpfel") == "Shop\nÄpfel"
+    assert visible_text("a\tb\u{1b}[31m\u{202e}c") == "a    b[31mc"
+}

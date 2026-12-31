@@ -1,0 +1,165 @@
+namespace siteforge
+
+fn terminal_state(root: str) -> MacAppState needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let s = state_with_docker(root)?
+    s.sites[0].status = "running"
+    s
+}
+
+/// The position of the Terminal tab of the first site.
+fn terminal_tab(s: MacAppState) -> AppMsg {
+    let tabs = site_tabs(s.sites[0])
+    let at: u64 = 0
+    for i in 0..tabs.len() {
+        if tabs[i] == .Terminal {
+            at = i
+        }
+    }
+    AppMsg.SetTab { tab_idx: at }
+}
+
+/// All bytes that the state wants to give to shells, and forgets the requests.
+fn written(mut s: MacAppState) -> str {
+    let out = std.bytes.Bytes.new()
+    for r in s.shell_requests {
+        if r is .Write { bytes, .. } {
+            out.push_bytes(bytes.view_of())
+        }
+    }
+    s.shell_requests = []
+    out.to_str() catch { std.Malformed { .. } => "not text" }
+}
+
+test "the shell opens in the folder of the site's code" {
+    provide { std.sys.Random.Fixed } {
+        let wp = migrate_site(default_sites()[0])
+        let script = terminal_script("/mem/term", wp)
+        assert terminal_folder(wp) == "/var/www/html"
+        assert script.contains("--profile tools run --rm --no-deps")
+        assert script.contains("-w ${shell_quote("/var/www/html")} wpcli sh -c")
+
+        let page = static_site()
+        let in_web = terminal_script("/mem/term", page)
+        assert in_web.contains(" exec -e SITEFORGE_TERMINAL=")
+        assert in_web.contains("-w ${shell_quote("/usr/share/caddy")} web sh -c")
+        // A folder that the person chose cannot end the quotes
+        page.stack = "custom"
+        page.mount = "/it's here"
+        assert terminal_folder(page) == "/it's here"
+        assert terminal_script("/mem/term", page).contains(shell_quote("/it's here"))
+    }
+}
+
+test "the Terminal tab starts one shell per site and ends it when the site stops" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = terminal_state("/mem/term-life")?
+        let cmds = ui.Cmds.new<AppMsg>()
+        let tab = terminal_tab(s)
+        run_app_message(mut s, tab.clone(), mut cmds)
+        assert s.terminals.len() == 1
+        assert s.shell_requests.len() == 1
+        assert s.shell_requests[0] is .Start { .. }
+        let id = s.sites[0].id.clone()
+        run_app_message(mut s, AppMsg.Terminal { event: .Started { site_id: id.clone(), fd: 9 } }, mut cmds)
+        assert s.terminals[0].fd == .Some(9)
+
+        // Another tab leaves it alone
+        run_app_message(mut s, AppMsg.SetTab { tab_idx: 0 }, mut cmds)
+        run_app_message(mut s, tab.clone(), mut cmds)
+        assert s.terminals.len() == 1
+        assert s.shell_requests.len() == 1
+
+        // A shell that ended is not started again by itself
+        run_app_message(mut s, AppMsg.Terminal { event: .Ended { site_id: id.clone(), why: "The shell has ended" } }, mut cmds)
+        assert s.terminals[0].fd is .None
+        assert s.shell_requests.len() == 1
+        run_app_message(mut s, AppMsg.Terminal { event: .Restart }, mut cmds)
+        run_app_message(mut s, AppMsg.Terminal { event: .Start }, mut cmds)
+        run_app_message(mut s, AppMsg.Terminal { event: .Start }, mut cmds)
+        assert s.shell_requests.len() == 3
+        assert s.shell_requests[2] is .Start { .. }
+
+        s.sites[0].status = "stopping"
+        run_app_message(mut s, AppMsg.Terminal { event: .Tick }, mut cmds)
+        assert s.terminals.is_empty()
+        assert s.shell_requests[3] is .End { .. }
+    }
+}
+
+fn type_in(mut w: ui.Scene<AppMsg>, mut c: Clicked, event: ui.Input) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    w.input_with(mut c, event, draw_clicked, keep_message)
+    let cmds = ui.Cmds.new<AppMsg>()
+    let sent = c.sent.clone()
+    c.sent = []
+    for msg in sent {
+        run_app_message(mut c.state, msg.clone(), mut cmds)
+    }
+}
+
+test "a click in the terminal gives it the keyboard" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let c = Clicked { state: terminal_state("/mem/term-keys")?, sent: [] }
+        let cmds = ui.Cmds.new<AppMsg>()
+        let tab = terminal_tab(c.state)
+        run_app_message(mut c.state, move tab, mut cmds)
+        let w = ui.Scene.open<AppMsg>(4096, 1160.0, 740.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(c, mut sh, ui.OutlineText {}, draw_clicked)
+        type_in(mut w, mut c, .Down { x: 700.0, y: 500.0 })
+        type_in(mut w, mut c, .Up { x: 700.0, y: 500.0 })
+        assert c.state.terminals[0].pane.focused
+        let _ = written(mut c.state)
+        type_in(mut w, mut c, .Key { key: .Enter })
+        type_in(mut w, mut c, .Key { key: .Up })
+        type_in(mut w, mut c, .Key { key: .Tab })
+        assert written(mut c.state) == "\r\x1b[A\t"
+    }
+}
+
+fn key_event(ch: u32, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key: .Char { ch: ch }, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 1.0, 1.0), mods: mods, time_ns: 0 }
+}
+
+test "Ctrl-C goes to the shell and the app keeps its own shortcuts" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        assert terminal_takes(key_event(99, ui.Mods { cmd: true }))
+        // Cmd-Q
+        assert !terminal_takes(key_event(113, ui.Mods { cmd: true }))
+        let s = terminal_state("/mem/term-ctrl")?
+        let cmds = ui.Cmds.new<AppMsg>()
+        let tab = terminal_tab(s)
+        run_app_message(mut s, move tab, mut cmds)
+        run_app_message(mut s, AppMsg.Terminal { event: .Input { event: key_event(99, ui.Mods { ctrl: true }) } }, mut cmds)
+        assert written(mut s) == "\x03"
+    }
+}
+
+test "a real shell answers, and tells when it ends" {
+    provide { pty.PtySys, std.os.Libc } {
+        let shells: Vec<SiteShell> = []
+        let printed = std.bytes.Bytes.new()
+        let ended = false
+        let begun = run_shell_requests(mut shells, [.Start { site_id: "a", script: "read line; echo \"got $$line\"", size: vt.GridSize.new(24, 80) }, .Write { site_id: "a", bytes: std.bytes.of_str("hello\r") }])
+        assert begun[0] is .Started { .. }
+        for _ in 0..200 {
+            if !ended {
+                if shell_index(shells, "a") is .Some(i) {
+                    let _ = shells[i].session.wait_readable(50)
+                }
+                for news in run_shell_requests(mut shells, [.Read { site_id: "a" }]) {
+                    if news is .Output { bytes, .. } {
+                        printed.push_bytes(bytes.view_of())
+                    }
+                    if news is .Ended { .. } {
+                        ended = true
+                    }
+                }
+            }
+        }
+        let text = printed.to_str() catch { std.Malformed { .. } => "not text" }
+        end_shells(move shells)
+        assert ended
+        assert text.contains("got hello")
+    }
+}

@@ -1,0 +1,808 @@
+namespace siteforge
+
+/// The most folders of a repository that detection looks in for projects.
+const MAX_PROJECT_FOLDERS: u64 = 40
+
+/// What the blueprint of a repository with its own Dockerfile has as its image, until
+/// build_repo_site knows the site that the image is built for.
+const REPO_IMAGE: str = "siteforge/repo"
+
+/// The dev_command of such a site. A custom blueprint needs one, but this one is never run: the
+/// image starts itself.
+const IMAGE_COMMAND: str = "image-default"
+
+/// A Node framework that is known by a package and started by one command.
+struct NodeFramework {
+    package: str
+    label: str
+    dev: str
+    /// The script in package.json that `dev` needs, or "".
+    script: str
+}
+
+/// The frameworks the node stack runs. They come before Vite, which some of them bring along.
+fn node_frameworks() -> Vec<NodeFramework> {
+    [
+        NodeFramework { package: "astro", label: "Astro", dev: "npx astro dev --host 0.0.0.0 --port {port}", script: "" }
+        NodeFramework { package: "nuxt", label: "Nuxt", dev: "npx nuxt dev --host 0.0.0.0 --port {port}", script: "" }
+        NodeFramework { package: "@angular/cli", label: "Angular", dev: "npx ng serve --host 0.0.0.0 --port {port}", script: "" }
+        NodeFramework { package: "@vue/cli-service", label: "Vue CLI", dev: "npx vue-cli-service serve --host 0.0.0.0 --port {port}", script: "" }
+        NodeFramework { package: "gatsby", label: "Gatsby", dev: "npx gatsby develop -H 0.0.0.0 -p {port}", script: "" }
+        NodeFramework { package: "react-scripts", label: "Create React App", dev: "PORT={port} npm start", script: "start" }
+        NodeFramework { package: "@nestjs/core", label: "NestJS", dev: "PORT={port} npm run start:dev", script: "start:dev" }
+    ]
+}
+
+/// `command` as run in the folder `subdir` of the repository. project_folders checked the name.
+fn in_folder(subdir: str, command: str) -> str {
+    if subdir.is_empty() { command.clone() } else { "cd ${subdir} && ${command}" }
+}
+
+/// An install command for `subdir`. The dev command runs after it in the same shell and has its
+/// own cd, so this one stays in a subshell.
+fn install_in_folder(subdir: str, command: str) -> str {
+    if subdir.is_empty() { command.clone() } else { "(${in_folder(subdir, command)})" }
+}
+
+/// The version constraint of a package in package.json, or .None when it does not use it.
+fn node_dependency(package: std.json.Value, name: str) -> Option<str> {
+    for group in ["dependencies", "devDependencies"] {
+        if package.get_view(group) is .Some(names) {
+            if names.get_view(name).is_some() {
+                return .Some(str_arg(names, name))
+            }
+        }
+    }
+    .None
+}
+
+/// Whether a project runs on the framework `name`. A library can have one in devDependencies
+/// for its types or tests, and then has no script that starts it.
+fn runs_on(package: std.json.Value, name: str) -> bool {
+    if package.get_view("dependencies") is .Some(names) {
+        if names.get_view(name).is_some() {
+            return true
+        }
+    }
+    for script in ["dev", "start:dev", "start", "serve", "develop"] {
+        if !node_script(package, script).trim().is_empty() {
+            return node_dependency(package, name).is_some()
+        }
+    }
+    false
+}
+
+fn uses_any(package: std.json.Value, names: [str]) -> bool {
+    for name in names {
+        if node_dependency(package, name).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+fn node_script(package: std.json.Value, name: str) -> str {
+    if package.get_view("scripts") is .Some(scripts) { str_arg(scripts, name) } else { "" }
+}
+
+/// The first line of a version file such as .nvmrc that is no comment, or "".
+fn version_file(repo_dir: str, rel: str) -> str needs { std.sys.Fs } {
+    for line in (repo_text(repo_dir, rel) ?? "").replace("\r", "\n").split("\n") {
+        let text = line.split("#")[0].trim()
+        if !text.is_empty() {
+            return text
+        }
+    }
+    ""
+}
+
+/// `constraint` with every exact, ~ and ^ version cut to its major version, because an image has
+/// only the last release of each major version: "v20.11.0 || ~22.1" gives "^20 || ^22".
+fn by_major(constraint: str) -> str {
+    let alternatives: Vec<str> = []
+    let text = constraint.replace("||", "|")
+    // ">= 18" is one term
+    for mark in ["=", ">", "<", "~", "^"] {
+        while text.contains("${mark} ") {
+            text = text.replace("${mark} ", mark)
+        }
+    }
+    for alternative in text.split("|") {
+        if alternative.contains(" - ") {
+            alternatives.push(alternative.clone())
+            continue
+        }
+        let words: Vec<str> = []
+        for word in alternative.split(" ") {
+            let numbers = version_numbers(without_leading(word, "^~="))
+            let is_range = word.starts_with(">") || word.starts_with("<") || word.starts_with("!")
+            words.push(if is_range || numbers.is_empty() { word.clone() } else { "^${numbers[0]}" })
+        }
+        alternatives.push(std.text.join(words, " "))
+    }
+    std.text.join(alternatives, " || ")
+}
+
+/// The Node version for the project in `dir`, and a warning when the one it asks for is not
+/// listed. Its own files count before those of the repository.
+fn node_version(repo_dir: str, dir: str, spec: StackSpec) -> (str, str) needs { std.sys.Fs } {
+    let places: Vec<str> = [dir.clone()]
+    if !dir.is_empty() {
+        places.push("")
+    }
+    let file = ""
+    let wanted = ""
+    for place in places {
+        for name in [".nvmrc", ".node-version", "package.json"] {
+            if !wanted.is_empty() {
+                continue
+            }
+            file = repo_join(place, name)
+            if name != "package.json" {
+                wanted = version_file(repo_dir, file)
+            } else if json_object(repo_text(repo_dir, file) ?? "") is .Some(package) {
+                if package.get_view("engines") is .Some(engines) {
+                    wanted = str_arg(engines, "node").trim()
+                }
+            }
+        }
+    }
+    if wanted.is_empty() || is_one_of(wanted, ["lts/*", "lts", "node", "stable", "latest", "current"]) {
+        return (spec.default_runtime.clone(), "")
+    }
+    let constraint = if wanted == "lts/jod" { "22" } else if wanted == "lts/iron" { "20" } else { wanted.clone() }
+    let offered: Vec<str> = []
+    for version in spec.runtime_versions {
+        // php_for compares minor versions, and an image has a late one
+        offered.push("${version}.50")
+    }
+    let (best, meets) = php_for(by_major(constraint), offered.view_of())
+    if meets {
+        (best.split(".")[0].clone(), "")
+    } else {
+        (spec.default_runtime.clone(), "${file} asks for Node ${clipped(wanted)}, which SiteForge does not offer. The site uses Node ${spec.default_runtime}")
+    }
+}
+
+/// The provider of the datasource in a Prisma schema, or "".
+fn prisma_provider(schema: str) -> str {
+    let in_datasource = false
+    for line in schema.replace("\r", "\n").split("\n") {
+        let text = line.trim()
+        if text.starts_with("datasource ") {
+            in_datasource = true
+        } else if text.starts_with("}") {
+            in_datasource = false
+        } else if in_datasource && text.starts_with("provider") {
+            let parts = text.split("\"")
+            if parts.len() > 1 {
+                return parts[1].clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Adds the database, Redis and Prisma's setup step to a Node project's blueprint.
+fn add_node_services(repo_dir: str, subdir: str, package: std.json.Value, mut project: RepoProject) needs { std.sys.Fs } {
+    let engine = if uses_any(package, ["pg", "postgres", "postgresql"]) {
+        "postgres"
+    } else if uses_any(package, ["mysql2", "mysql"]) {
+        "mysql"
+    } else if uses_any(package, ["mongoose", "mongodb"]) {
+        "mongodb"
+    } else {
+        "none"
+    }
+    let source = repo_join(subdir, "package.json")
+    let schema_file = repo_join(subdir, "prisma/schema.prisma")
+    if repo_text(repo_dir, schema_file) is .Some(schema) {
+        let provider = prisma_provider(schema)
+        if !provider.is_empty() {
+            source = schema_file.clone()
+            engine = if provider == "mongodb" { "mongodb" } else { php_db_engine(provider) }
+            if engine.is_empty() {
+                engine = "none"
+                if provider != "sqlite" {
+                    project.warnings.push("${schema_file} uses the database ${clipped(provider)}, which SiteForge does not offer")
+                }
+            }
+        }
+        let has_migrations = !repo_names(repo_dir, repo_join(subdir, "prisma/migrations"), std.sys.FileKind.Dir).is_empty()
+        let command = if has_migrations { "migrate deploy" } else { "db push" }
+        project.blueprint.post_install.push("run:${in_folder(subdir, "${OPENSSL_SETUP} && npx --no-install prisma ${command}")}")
+        project.reasons.push("${schema_file} is a Prisma schema")
+    }
+    if engine != "none" {
+        project.reasons.push("${source} names ${component_label(engine)} as the database")
+    }
+    project.blueprint.db_engine = engine
+    if uses_any(package, ["redis", "ioredis"]) {
+        project.reasons.push("${repo_join(subdir, "package.json")} uses Redis")
+        project.blueprint.extra_services.push("redis")
+    }
+}
+
+/// A project of a web framework, with the stack's defaults.
+fn web_project(kind: str, label: str, spec: StackSpec, repo_name: str, subdir: str) -> RepoProject {
+    RepoProject {
+        kind: kind.clone()
+        label: label.clone()
+        subdir: subdir.clone()
+        slug: folder_slug(repo_name)
+        app_version: ""
+        parent_theme: ""
+        required_plugins: []
+        reasons: []
+        warnings: []
+        blueprint: import_blueprint(spec, repo_name)
+    }
+}
+
+/// The Node project in the folder `subdir`. Its packages are installed there, or in the root
+/// when the folder is `in_workspace`.
+fn node_project(repo_dir: str, repo_name: str, subdir: str, in_workspace: bool) -> Option<RepoProject> needs { std.sys.Fs } {
+    let file = repo_join(subdir, "package.json")
+    let .Some(package) = json_object(repo_text(repo_dir, file) ?? "") else {
+        return .None
+    }
+    let script = ""
+    for name in ["dev", "start:dev", "start"] {
+        if script.is_empty() && !node_script(package, name).trim().is_empty() {
+            script = name.clone()
+        }
+    }
+    let stack = "node"
+    let label = "Node.js"
+    let dev = ""
+    let reason = ""
+    let is_next = runs_on(package, "next")
+    if is_next {
+        stack = "nextjs"
+        label = "Next.js"
+        reason = "${file} uses next"
+    }
+    for framework in node_frameworks() {
+        let ready = framework.script.is_empty() || !node_script(package, framework.script).trim().is_empty()
+        if reason.is_empty() && ready && runs_on(package, framework.package) {
+            label = framework.label.clone()
+            dev = framework.dev.clone()
+            reason = "${file} uses ${framework.package}"
+        }
+    }
+    // A library can have Vite only to build itself or for its tests
+    if reason.is_empty() && !script.is_empty() && node_dependency(package, "vite").is_some() {
+        stack = "vite"
+        label = if uses_any(package, ["@sveltejs/kit"]) {
+            "SvelteKit"
+        } else if uses_any(package, ["react"]) {
+            "React (Vite)"
+        } else if uses_any(package, ["vue"]) {
+            "Vue (Vite)"
+        } else if uses_any(package, ["svelte"]) {
+            "Svelte (Vite)"
+        } else {
+            "Vite"
+        }
+        reason = "${file} uses vite"
+    }
+    if reason.is_empty() {
+        if script.is_empty() {
+            return .None
+        }
+        dev = "PORT={port} npm run ${script}"
+        reason = "${file} has the script ${script}"
+    }
+    let .Some(spec) = stack_spec(stack) else {
+        return .None
+    }
+    if dev.is_empty() {
+        dev = spec.dev_command.clone()
+    }
+    let project = web_project(stack, label, spec, repo_name, subdir)
+    project.reasons.push(reason)
+    if is_next {
+        project.app_version = highest_major(node_dependency(package, "next") ?? "")
+    }
+    let (version, warning) = node_version(repo_dir, subdir, spec)
+    project.blueprint.runtime_version = version
+    if !warning.is_empty() {
+        project.warnings.push(warning)
+    }
+    project.blueprint.dev_command = in_folder(subdir, dev)
+    if !in_workspace {
+        project.blueprint.install_command = install_in_folder(subdir, spec.install_command)
+    }
+    add_node_services(repo_dir, subdir, package, mut project)
+    .Some(move project)
+}
+
+/// Whether `name` can be a part of a Python module name.
+fn is_python_name(name: str) -> bool {
+    if name.is_empty() || (name.byte(0) >= 48u8 && name.byte(0) <= 57u8) {
+        return false
+    }
+    for i in 0..name.len() {
+        // _
+        if !is_alnum(name.byte(i)) && name.byte(i) != 95u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// The name that a line which is not indented assigns a call of `callee` to, such as app in
+/// `app: FastAPI = FastAPI()`, or "".
+fn assigned_name(line: str, callee: str) -> str {
+    let sides = line.split("=")
+    if sides.len() < 2 || !sides[1].trim().starts_with("${callee}(") {
+        return ""
+    }
+    let name = sides[0].split(":")[0].clone()
+    // Spaces in front would be an indent
+    if !name.starts_with(" ") && is_python_name(name.trim()) { name.trim() } else { "" }
+}
+
+/// Where a Python file makes its app with `callee`: the variable, or the function that returns
+/// it and true.
+fn python_app(text: str, callee: str) -> Option<(str, bool)> {
+    // Also for `import fastapi` and `import flask`
+    let lines = text.replace("\r", "").replace("fastapi.${callee}(", "${callee}(").replace("flask.${callee}(", "${callee}(").split("\n")
+    let function = ""
+    let factory = ""
+    for line in lines {
+        let name = assigned_name(line, callee)
+        if !name.is_empty() {
+            return .Some((name, false))
+        }
+        if line.starts_with("def ") {
+            function = line[4..line.len()].clone().split("(")[0].clone().trim()
+        }
+        let code = line.trim()
+        let indented = line.starts_with(" ") || line.starts_with("\t")
+        let makes = code.starts_with("return ${callee}(") || (code.contains("= ${callee}(") && !code.starts_with("#"))
+        if factory.is_empty() && indented && makes && is_python_name(function) {
+            factory = function.clone()
+        }
+    }
+    if factory.is_empty() {
+        return .None
+    }
+    for line in lines {
+        let name = assigned_name(line, factory)
+        if !name.is_empty() {
+            return .Some((name, false))
+        }
+    }
+    // Not any function with an app in it, such as a test's
+    if factory.contains("app") || factory.contains("create") || factory.contains("make") { .Some((factory, true)) } else { .None }
+}
+
+/// The file that makes a FastAPI or Flask app.
+struct PythonApp {
+    file: str
+    module: str
+    /// The folder the module is found in when it is not the project's own: src, or "".
+    app_dir: str
+    variable: str
+    is_factory: bool
+}
+
+/// The folders of a Python project that can hold its app: itself, its packages, then those in
+/// src. A folder that lists packages is a project of its own when this one lists none.
+fn python_folders(repo_dir: str, subdir: str) -> Vec<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = [""]
+    let lists_packages = python_install(repo_dir, subdir).is_some()
+    for parent in ["", "src"] {
+        for name in repo_names(repo_dir, repo_join(subdir, parent), std.sys.FileKind.Dir) {
+            let other = is_one_of(name, ["tests", "test", "docs", "examples", "scripts", "migrations", "venv", "env", "node_modules", "build", "dist"])
+            let own = !lists_packages && python_install(repo_dir, repo_join(subdir, repo_join(parent, name))).is_some()
+            if is_python_name(name) && !other && !own && folders.len() < MAX_PROJECT_FOLDERS {
+                folders.push(repo_join(parent, name))
+            }
+        }
+    }
+    folders
+}
+
+fn find_python_app(repo_dir: str, subdir: str, folders: [str], callee: str) -> Option<PythonApp> needs { std.sys.Fs } {
+    for folder in folders {
+        let dir = repo_join(subdir, folder)
+        let files: Vec<str> = ["main.py", "app.py"]
+        for name in repo_names(repo_dir, dir, std.sys.FileKind.File) {
+            if name.ends_with(".py") && !files.contains(name) && !name.starts_with("test_") && name != "conftest.py" {
+                files.push(name.clone())
+            }
+        }
+        for name in files {
+            let stem = name[0..(name.len() - 3)].clone()
+            if !is_python_name(stem) {
+                continue
+            }
+            let rel = repo_join(dir, name)
+            let .Some((variable, is_factory)) = python_app(repo_text(repo_dir, rel) ?? "", callee) else {
+                continue
+            }
+            // Code in src imports its own modules without src, unless src is a package itself
+            let in_src = folder == "src" || folder.starts_with("src/")
+            let app_dir = if in_src && repo_text(repo_dir, repo_join(subdir, "src/__init__.py")).is_none() { "src" } else { "" }
+            let parts: Vec<str> = []
+            for part in folder.split("/") {
+                if !part.is_empty() && !(part == "src" && app_dir == "src") {
+                    parts.push(part.clone())
+                }
+            }
+            if stem != "__init__" {
+                parts.push(stem)
+            }
+            if parts.is_empty() {
+                continue
+            }
+            return .Some(PythonApp { file: rel, module: std.text.join(parts, "."), app_dir: app_dir, variable: variable, is_factory: is_factory })
+        }
+    }
+    .None
+}
+
+/// The command that installs a Python project's packages into the image's own Python, or .None
+/// when no file lists them. The project itself is not installed.
+fn python_install(repo_dir: str, subdir: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let files = repo_names(repo_dir, subdir, std.sys.FileKind.File)
+    if files.contains("requirements.txt") {
+        return .Some(("requirements.txt", "pip install --no-cache-dir -r requirements.txt"))
+    }
+    if files.contains("uv.lock") {
+        // Without --python, uv would look for the exact version in .python-version
+        return .Some(("uv.lock", "pip install --no-cache-dir uv && UV_PROJECT_ENVIRONMENT=/usr/local uv sync --frozen --inexact --no-install-project --python /usr/local/bin/python3"))
+    }
+    let poetry = "pip install --no-cache-dir poetry && POETRY_VIRTUALENVS_CREATE=false poetry install --no-interaction --no-root"
+    if files.contains("poetry.lock") {
+        return .Some(("poetry.lock", poetry))
+    }
+    if files.contains("pyproject.toml") {
+        // uv reads the standard [project] table, but not Poetry's own
+        let text = "\n${repo_text(repo_dir, repo_join(subdir, "pyproject.toml")) ?? ""}"
+        if text.contains("\n[tool.poetry") && !text.contains("\n[project]") {
+            return .Some(("pyproject.toml", poetry))
+        }
+        return .Some(("pyproject.toml", "pip install --no-cache-dir uv && uv pip install --system -r pyproject.toml"))
+    }
+    .None
+}
+
+/// The Python version for the project in `dir`, and a warning when .python-version names one
+/// that has no image.
+fn python_version(repo_dir: str, dir: str) -> (str, str) needs { std.sys.Fs } {
+    let wanted = version_file(repo_dir, repo_join(dir, ".python-version"))
+    if wanted.is_empty() && !dir.is_empty() {
+        wanted = version_file(repo_dir, ".python-version")
+    }
+    let numbers = version_numbers(wanted)
+    if wanted.is_empty() || (numbers.len() == 1 && numbers[0] == 3) {
+        ("3.13", "")
+    } else if numbers.len() > 1 && numbers[0] == 3 && numbers[1] >= 8 && numbers[1] <= 14 {
+        ("3.${numbers[1]}", "")
+    } else {
+        ("3.13", ".python-version asks for ${clipped(wanted)}, which SiteForge does not know. The site uses Python 3.13")
+    }
+}
+
+/// The Django, FastAPI or Flask project in the folder `subdir`.
+fn python_project(repo_dir: str, repo_name: str, subdir: str) -> Option<RepoProject> needs { std.sys.Fs } {
+    let .Some(spec) = stack_spec("custom") else {
+        return .None
+    }
+    let label = "Django"
+    let packages = "django"
+    let admin_path = ""
+    let dev = ""
+    let reason = ""
+    // Tools that run a Procfile, such as heroku local, also load .env, and projects made for them
+    // turn on their debug mode in it
+    let loads_env = false
+    if (repo_text(repo_dir, repo_join(subdir, "manage.py")) ?? "").contains("django") {
+        loads_env = repo_text(repo_dir, repo_join(subdir, "Procfile")).is_some() && repo_text(repo_dir, repo_join(subdir, ".env")).is_some()
+        let manage = if loads_env { "python -m dotenv run --no-override python manage.py" } else { "python manage.py" }
+        dev = "${manage} migrate --noinput && ${manage} runserver 0.0.0.0:{port}"
+        admin_path = "/admin/"
+        reason = "${repo_join(subdir, "manage.py")} belongs to Django"
+    } else {
+        let folders = python_folders(repo_dir, subdir)
+        if find_python_app(repo_dir, subdir, folders.view_of(), "FastAPI") is .Some(app) {
+            label = "FastAPI"
+            packages = "fastapi uvicorn"
+            let options = if app.app_dir.is_empty() { "" } else { " --app-dir ${app.app_dir}" }
+            if app.is_factory {
+                options.push(" --factory")
+            }
+            dev = "uvicorn ${app.module}:${app.variable} --reload${options} --host 0.0.0.0 --port {port}"
+            reason = "${app.file} makes a FastAPI app"
+        } else if find_python_app(repo_dir, subdir, folders.view_of(), "Flask") is .Some(app) {
+            label = "Flask"
+            packages = "flask"
+            // Flask finds the variable or function itself when it has a usual name
+            let usual = if app.is_factory { ["create_app", "make_app"] } else { ["app", "application"] }
+            let target = if is_one_of(app.variable, usual) { app.module.clone() } else { "${app.module}:${app.variable}" }
+            let path = if app.app_dir.is_empty() { "" } else { "PYTHONPATH=${app.app_dir} " }
+            dev = "${path}flask --app ${target} run --debug --host 0.0.0.0 --port {port}"
+            reason = "${app.file} makes a Flask app"
+        } else {
+            return .None
+        }
+    }
+    let project = web_project("python", label, spec, repo_name, subdir)
+    project.reasons.push(reason)
+    let (version, warning) = python_version(repo_dir, subdir)
+    if !warning.is_empty() {
+        project.warnings.push(warning)
+    }
+    let install = "pip install --no-cache-dir ${packages}"
+    if python_install(repo_dir, subdir) is .Some((file, command)) {
+        project.reasons.push("${repo_join(subdir, file)} lists its packages")
+        install = command.clone()
+        // Many projects leave out the server that uvicorn is
+        if label == "FastAPI" && !(repo_text(repo_dir, repo_join(subdir, file)) ?? "").contains("uvicorn") {
+            install.push(" && pip install --no-cache-dir uvicorn")
+        }
+    } else {
+        project.warnings.push("No file lists its Python packages, so the site gets only ${packages}")
+    }
+    if loads_env {
+        project.reasons.push("it runs with the values in ${repo_join(subdir, ".env")}, because it has a Procfile")
+        install.push(" && pip install --no-cache-dir 'python-dotenv[cli]'")
+    }
+    install = install_in_folder(subdir, install)
+    project.blueprint.image = "python:${version}-slim"
+    project.blueprint.ports.push(PortSpec { name: "web", container_port: 8000, primary: true })
+    project.blueprint.env.push(ActionArg { key: "PYTHONUNBUFFERED", value: "1" })
+    project.blueprint.scaffold.push(install.clone())
+    project.blueprint.install_command = install
+    project.blueprint.dev_command = in_folder(subdir, dev)
+    project.blueprint.admin_path = admin_path
+    .Some(move project)
+}
+
+/// The folders that the repository's workspace names, such as apps/*; empty without a workspace.
+/// A pnpm-workspace.yaml that only has settings is no workspace.
+fn workspace_patterns(repo_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    if json_object(repo_text(repo_dir, "package.json") ?? "") is .Some(package) {
+        if package.get_view("workspaces") is .Some(workspaces) {
+            // Yarn also knows {"packages": [...]}
+            let list = workspaces.get_view("packages") ?? workspaces
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(entry) {
+                    found.push(entry.as_str() ?? "")
+                }
+            }
+        }
+    }
+    let in_packages = false
+    for line in (repo_text(repo_dir, "pnpm-workspace.yaml") ?? "").replace("\r", "").split("\n") {
+        let text = line.split(" #")[0].trim().replace("\"", "").replace("'", "")
+        if text.starts_with("- ") {
+            if in_packages {
+                found.push(text[2..text.len()].trim())
+            }
+        } else if !text.is_empty() && !text.starts_with("#") {
+            in_packages = text == "packages:"
+        }
+    }
+    let patterns: Vec<str> = []
+    for pattern in found {
+        let text = if pattern.starts_with("./") { pattern[2..pattern.len()].clone() } else { pattern.clone() }
+        if text.ends_with("/") {
+            text = text[0..(text.len() - 1)].clone()
+        }
+        if !text.is_empty() {
+            patterns.push(text)
+        }
+    }
+    patterns
+}
+
+/// Whether the workspace installs the packages of the folder `dir`.
+fn in_workspace(patterns: [str], dir: str) -> bool {
+    let parts = dir.split("/")
+    let parent = if parts.len() > 1 { "${parts[0]}/" } else { "" }
+    let member = false
+    for pattern in patterns {
+        let leaves_out = pattern.starts_with("!")
+        let wanted = if leaves_out { pattern[1..pattern.len()].clone() } else { pattern.clone() }
+        if wanted == dir || wanted == "${parent}*" || wanted == "${parent}**" || wanted == "**" {
+            member = !leaves_out
+        }
+    }
+    member
+}
+
+/// The folders to look in for projects when the root is not the only one, those that mostly hold
+/// helper packages and examples last.
+fn project_folders(repo_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = []
+    let groups = ["apps", "packages", "sites", "examples"]
+    for parent in ["apps", "sites", "", "packages", "examples"] {
+        for name in repo_names(repo_dir, parent, std.sys.FileKind.Dir) {
+            // The name goes into shell commands, where a - in front would be an option
+            let usable = folder_slug(name) == name && !name.starts_with("-")
+            let skipped = parent.is_empty() && is_one_of(name, groups) || is_one_of(name, ["node_modules", "vendor", "tests", "test"])
+            if usable && !skipped && folders.len() < MAX_PROJECT_FOLDERS {
+                folders.push(repo_join(parent, name))
+            }
+        }
+    }
+    folders
+}
+
+/// The folder of a repository without any other project that holds its HTML files.
+fn static_project(repo_dir: str, repo_name: str) -> Option<RepoProject> needs { std.sys.Fs } {
+    let .Some(spec) = stack_spec("static") else {
+        return .None
+    }
+    for dir in ["", "public", "docs", "dist", "site"] {
+        if repo_names(repo_dir, dir, std.sys.FileKind.File).contains("index.html") {
+            let project = web_project("static", "Static site", spec, repo_name, dir)
+            project.reasons.push("${repo_join(dir, "index.html")} is a web page")
+            return .Some(move project)
+        }
+    }
+    .None
+}
+
+/// Whether `word` is the Dockerfile instruction `name`, in capitals or not.
+fn is_instruction(word: str, name: str) -> bool {
+    word.len() == name.len() && starts_with_any_case(word, name)
+}
+
+/// A port of an EXPOSE line, such as 3000, 3000/tcp, 3000-3005 or $PORT with its value in
+/// `values`; .None for a UDP port and for a variable without a value.
+fn exposed_port(word: str, values: [ActionArg]) -> Option<u64> {
+    let text = word.replace("\"", "").replace("'", "")
+    if text.starts_with("$$") {
+        let name = text.replace("$$", "")
+        let parts = name.replace("{", "").replace("}", "").split("/")
+        let named = parts[0].split(":-")
+        text = if named.len() > 1 { named[1].clone() } else { "" }
+        for v in values {
+            if v.key == named[0] && !v.value.is_empty() {
+                text = v.value.clone()
+            }
+        }
+        if parts.len() > 1 {
+            text = "${text}/${parts[1]}"
+        }
+    }
+    let sides = text.split("/")
+    if sides.len() > 1 && !is_instruction(sides[1], "tcp") {
+        return .None
+    }
+    let port = std.num.parse_u64(sides[0].split("-")[0].trim()) catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+    if port >= 1 && port <= 65535 { .Some(port) } else { .None }
+}
+
+/// The first port a Dockerfile exposes. Only its last stage becomes the image, so the ports of
+/// earlier stages count only when that one has none, as it can be built from them.
+fn dockerfile_port(text: str) -> Option<u64> {
+    let values: Vec<ActionArg> = []
+    let earlier: Option<u64> = .None
+    let port: Option<u64> = .None
+    for line in text.replace("\r", "").replace("\\\n", " ").replace("\t", " ").split("\n") {
+        let words: Vec<str> = []
+        for word in line.split(" ") {
+            if !word.is_empty() {
+                words.push(word.clone())
+            }
+        }
+        if words.is_empty() {
+            continue
+        }
+        let is_env = is_instruction(words[0], "ENV")
+        if is_instruction(words[0], "FROM") {
+            if earlier.is_none() {
+                earlier = port
+            }
+            port = .None
+        } else if is_env && words.len() == 3 && !words[1].contains("=") {
+            values.push(ActionArg { key: words[1].clone(), value: words[2].clone() })
+        } else if is_env || is_instruction(words[0], "ARG") {
+            for i in 1..words.len() {
+                let sides = words[i].split("=")
+                if sides.len() == 2 {
+                    values.push(ActionArg { key: sides[0].clone(), value: sides[1].replace("\"", "").replace("'", "") })
+                }
+            }
+        } else if is_instruction(words[0], "EXPOSE") {
+            for i in 1..words.len() {
+                if port.is_none() {
+                    port = exposed_port(words[i], values.view_of())
+                }
+            }
+        }
+    }
+    if port.is_some() { port } else { earlier }
+}
+
+/// The repository as the image that the Dockerfile in its root builds.
+fn docker_project(repo_dir: str, repo_name: str) -> Option<RepoProject> needs { std.sys.Fs } {
+    let .Some(text) = repo_text(repo_dir, "Dockerfile") else {
+        return .None
+    }
+    let .Some(spec) = stack_spec("custom") else {
+        return .None
+    }
+    let project = web_project("docker", "Dockerfile", spec, repo_name, "")
+    project.reasons.push("Dockerfile builds its image")
+    let port: u64 = 8080
+    if dockerfile_port(text) is .Some(exposed) {
+        port = exposed
+        project.reasons.push("it listens on port ${port}")
+    } else {
+        project.warnings.push("The Dockerfile does not say which port the app listens on. SiteForge uses 8080 and gives the app that number in PORT")
+    }
+    let files = repo_names(repo_dir, "", std.sys.FileKind.File)
+    for name in ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"] {
+        if files.contains(name) {
+            project.warnings.push("SiteForge runs the Dockerfile, and not the other services in ${name}")
+        }
+    }
+    project.blueprint.image = REPO_IMAGE
+    project.blueprint.dev_command = IMAGE_COMMAND
+    project.blueprint.same_port = false
+    project.blueprint.ports.push(PortSpec { name: "web", container_port: port, primary: true })
+    .Some(move project)
+}
+
+/// The Node, Python and static projects of a cloned repository, best match first, also those in
+/// the folders of a monorepo. Like detect_repo_projects, it only reads.
+pub fn detect_web_projects(repo_dir: str, repo_name: str) -> Vec<RepoProject> needs { std.sys.Fs } {
+    let found: Vec<RepoProject> = []
+    let python = python_project(repo_dir, repo_name, "")
+    let is_django = if python is .Some(project) { project.label == "Django" } else { false }
+    let node = node_project(repo_dir, repo_name, "", true)
+    // The package.json of a Django project mostly builds its assets
+    if is_django && python is .Some(project) {
+        found.push(project.clone())
+    }
+    if node is .Some(project) {
+        found.push(project.clone())
+    }
+    if !is_django && python is .Some(project) {
+        found.push(project.clone())
+    }
+
+    let patterns = workspace_patterns(repo_dir)
+    if found.is_empty() || !patterns.is_empty() {
+        let has_member = false
+        let inside: Vec<RepoProject> = []
+        for dir in project_folders(repo_dir) {
+            let member = in_workspace(patterns.view_of(), dir)
+            if node_project(repo_dir, repo_name, dir, member) is .Some(project) {
+                inside.push(project.clone())
+                has_member = has_member || member
+            }
+            if python_project(repo_dir, repo_name, dir) is .Some(project) {
+                inside.push(project.clone())
+            }
+        }
+        // The dev script of a workspace's root only starts those of its folders
+        if has_member {
+            let kept: Vec<RepoProject> = []
+            for project in found {
+                if project.kind != "node" || project.label != "Node.js" {
+                    kept.push(project.clone())
+                }
+            }
+            found = kept
+        }
+        for project in inside {
+            found.push(project.clone())
+        }
+    }
+    if found.is_empty() && static_project(repo_dir, repo_name) is .Some(project) {
+        found.push(project.clone())
+    }
+    found
+}

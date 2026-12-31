@@ -1,0 +1,142 @@
+namespace siteforge
+
+test "github_connect_code finds the code that gh prints without a terminal" {
+    let log = "! One-time code (1A2B-C3D4) copied to clipboard\nOpen this URL to continue in your web browser: https://github.com/login/device\n"
+    assert github_connect_code(log) == .Some("1A2B-C3D4")
+    // The wording of older versions
+    assert github_connect_code("! First copy your one-time code: 1A2B-C3D4\n") == .Some("1A2B-C3D4")
+    assert github_connect_code("").is_none()
+    // Not a code yet, and a code-shaped word on another line
+    assert github_connect_code("One-time code (1A2B-").is_none()
+    assert github_connect_code("Request ABCD-1234 failed").is_none()
+}
+
+test "github_repos_from_output reads one repository a line and skips the rest" {
+    let first = "{\"full_name\":\"ada/shop\",\"description\":null,\"language\":\"PHP\",\"default_branch\":\"main\",\"pushed_at\":\"2026-12-01T10:00:00Z\",\"html_url\":\"https://github.com/ada/shop\",\"private\":true,\"fork\":false,\"archived\":false}"
+    let second = "{\"full_name\":\"ada/docs\",\"description\":\"The \\\"docs\\\"\",\"language\":null,\"default_branch\":\"trunk\",\"pushed_at\":\"2026-11-01T10:00:00Z\",\"html_url\":\"https://github.com/ada/docs\",\"private\":false,\"fork\":true,\"archived\":true}"
+    let repos = github_repos_from_output("${first}\nwarning: a new release of gh is available\n${second}\n")
+    assert repos.len() == 2
+    assert repos[0].full_name == "ada/shop"
+    assert repos[0].description == ""
+    assert repos[0].language == "PHP"
+    assert repos[0].private
+    assert !repos[0].fork
+    assert repos[1].description == "The \"docs\""
+    assert repos[1].language == ""
+    assert repos[1].default_branch == "trunk"
+    assert repos[1].fork
+    assert repos[1].archived
+    // What the API answers with when it refuses
+    assert github_repos_from_output("{\"message\":\"Not Found\"}\n[]\n\n").len() == 0
+}
+
+test "parse_repo_ref accepts the forms people copy from GitHub" {
+    for text in [
+        "ada/my_shop.js",
+        "https://github.com/ada/my_shop.js",
+        "https://github.com/ada/my_shop.js.git",
+        "https://github.com/ada/my_shop.js/",
+        "https://github.com/ada/my_shop.js/tree/feature/cart",
+        "git@github.com:ada/my_shop.js.git",
+        "  ada/my_shop.js\n"
+    ] {
+        assert parse_repo_ref(text) == .Ok("ada/my_shop.js")
+    }
+}
+
+test "parse_repo_ref refuses other hosts and names that are no repository" {
+    for text in [
+        "",
+        "ada",
+        "ada/",
+        "/shop",
+        "ada/shop/issues",
+        "https://gitlab.com/a/b",
+        "https://github.com.evil.example/a/b",
+        "https://github.com/ada",
+        "http://github.com/a/b",
+        "git@gitlab.com:a/b.git",
+        "-x/y",
+        "x/-y",
+        "a/..",
+        "../a",
+        "a/.",
+        "a/.git",
+        "a/b..c",
+        "a/b c",
+        "a/b;id",
+        "a/$$(id)",
+        "a/b?tab=readme",
+        "a/bé"
+    ] {
+        assert parse_repo_ref(text).is_err()
+    }
+}
+
+test "github_account_from_output reads gh auth status" {
+    let on = github_account_from_output("{\"hosts\":{\"github.com\":[{\"state\":\"success\",\"active\":true,\"host\":\"github.com\",\"login\":\"ada\",\"tokenSource\":\"keyring\"}]}}\n")
+    assert on == GithubAccount { installed: true, connected: true, login: "ada", problem: "" }
+    let off = github_account_from_output("You are not logged into any GitHub hosts. To log in, run: gh auth login\n{\"hosts\":{}}\n")
+    assert off == GithubAccount { installed: true, connected: false, login: "", problem: "" }
+
+    let expired = github_account_from_output("{\"hosts\":{\"github.com\":[{\"state\":\"error\",\"error\":\"non-200 OK status code: 401 Unauthorized\",\"active\":true,\"login\":\"ada\"}]}}")
+    assert !expired.connected
+    assert expired.login == "ada"
+    assert expired.problem.contains("Connect again")
+    let offline = github_account_from_output("{\"hosts\":{\"github.com\":[{\"state\":\"error\",\"error\":\"dial tcp: no route to host\",\"active\":true,\"login\":\"ada\"}]}}")
+    assert !offline.connected
+    assert offline.problem.contains("no route to host")
+    // A gh from before --json
+    let old = github_account_from_output("unknown flag: --json\n")
+    assert old.installed
+    assert !old.connected
+    assert old.problem.contains("brew upgrade gh")
+}
+
+test "without gh nothing starts, and the account says how to install it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let root = "/mem/github-none"
+        for begun in [begin_github_account(root), begin_github_connect(root), begin_github_repos(root)] {
+            assert !begun.ok
+            assert begun.job.is_none()
+            assert begun.message.contains("brew install gh")
+        }
+        assert list_jobs(root).len() == 0
+        let account = github_account_without_gh()
+        assert !account.installed
+        assert !account.connected
+        assert account.problem.contains("brew install gh")
+    }
+}
+
+test "the GitHub jobs run gh, and only connect stays in the job list" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/opt/homebrew/bin")?
+        std.sys.write_text("/opt/homebrew/bin/gh", "")?
+        assert resolve_gh_bin() == .Some("/opt/homebrew/bin/gh")
+        let root = "/mem/github-jobs"
+        let kinds: Vec<str> = []
+        for begun in [begin_github_account(root), begin_github_connect(root), begin_github_repos(root)] {
+            assert begun.ok
+            let .Some(job) = begun.job else {
+                assert false
+                return
+            }
+            assert job.site_id == GITHUB_JOB_ID
+            kinds.push(job.kind.clone())
+            let script = std.sys.Fs.read_text(job_file(root, job.id, "sh"))?
+            assert !script.contains("--show-token")
+            assert !script.contains("auth token")
+            if job.kind == "github-connect" {
+                assert script.contains("auth login --hostname github.com --git-protocol https --web </dev/null")
+            }
+            if job.kind == "github-repos" {
+                assert script.contains("api --hostname github.com --paginate 'user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member'")
+            }
+        }
+        assert kinds == ["github-account", "github-connect", "github-repos"]
+        assert is_check("github-account")
+        assert is_check("github-repos")
+        assert !is_check("github-connect")
+    }
+}

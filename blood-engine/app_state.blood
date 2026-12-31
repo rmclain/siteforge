@@ -1,0 +1,1907 @@
+namespace siteforge
+
+@derive(Copy, Eq)
+pub enum NavView {
+    Sites
+    NewSite
+    Settings
+    McpHub
+}
+
+/// The pages of the New Site sheet: choose a blueprint or stack, choose a GitHub repository,
+/// describe a Docker image, or fill in the form.
+@derive(Copy, Eq)
+pub enum NewSiteStep {
+    Gallery
+    Github
+    Image
+    Form
+}
+
+@derive(Copy, Eq)
+pub enum SiteTab {
+    Overview
+    Services
+    Database
+    Terminal
+    Logs
+}
+
+@derive(Eq)
+pub enum AppMsg {
+    SetView { view: NavView }
+    SelectSite { index: u64 }
+    SetSearch { query: str }
+    /// The position in site_tabs of the selected site.
+    SetTab { tab_idx: u64 }
+    ToggleStartSelected
+    PollJobs
+    /// Comes back every 2 seconds while the app is open.
+    CheckFiles
+    RequestDeleteSelected
+    ConfirmDeleteSelected
+    CancelDelete
+    StartAll
+    StopAll
+    StartDockerEngine
+    RefreshDockerStatus
+    /// Runs an action of the selected site with the inputs of its row. A destructive one first
+    /// asks for ConfirmAction.
+    RunAction { action_id: str }
+    /// The same with these inputs, for buttons outside the action's row.
+    RunActionWith { action_id: str, args: Vec<ActionArg> }
+    ConfirmAction
+    CancelAction
+    SetActionArg { action_id: str, key: str, value: str }
+    /// db | admin
+    ToggleSecret { name: str }
+    CopySecret { name: str }
+    RefreshPorts
+    HideToast { id: u64 }
+    ToggleMcp
+    ValidateDns
+    InvokeMcpTool { tool: str }
+    SetGallerySearch { query: str }
+    CreateFromBlueprint { bp_index: u64 }
+    /// Opens the form for a stack of the catalog, without a blueprint.
+    SetNewStack { stack: str }
+    BackToGallery
+    CancelNewSite
+    SetNewName { name: str }
+    SetNewDomain { domain: str }
+    /// key: template | app_version | runtime_version | web_server | db_engine
+    SetNewChoice { key: str, value: str }
+    ToggleNewService { service: str }
+    DescribeImage
+    /// From the From GitHub page.
+    Github { msg: GithubMsg }
+    /// key: name | image | command | ports
+    SetImageField { key: str, value: str }
+    /// Saves the described image as a blueprint and opens the form for it.
+    SaveImageBlueprint
+    ToggleNewSsl
+    ToggleNewMcp
+    SubmitNewSite
+    ExportComposeDialog
+    /// system | light | dark
+    SetTheme { theme: str }
+    SetJobsOpen { open: bool }
+    /// standard | localhost
+    SetRouterMode { mode: str }
+    TrustRouterCa
+    RevealWorkspace
+    CopyMcpCommand
+    SendTestNotification
+    Terminal { event: TerminalEvent }
+}
+
+/// How often PollJobs looks at an outside job that has ended before the app settles it itself.
+/// The process that waits for the job claims it within half a second, unless it has quit or, as an
+/// MCP tool does after a while, stopped waiting.
+const OUTSIDE_JOB_POLLS: u64 = 20
+
+/// How often, and how long apart, the app looks whether Docker Desktop has started: 2 minutes in all.
+const DOCKER_LOOKS: u64 = 30
+const DOCKER_LOOK_MS: i64 = 4000
+
+/// The window's first size.
+const WINDOW_W: f32 = 1160.0
+const WINDOW_H: f32 = 740.0
+
+/// How long a toast stays.
+const TOAST_MS: i64 = 4000
+
+/// Every how many CheckFiles, which are 2 seconds apart, the shown ports are looked at again.
+const PORT_LOOK_TICKS: u64 = 5
+
+/// A short message over the window that goes away by itself.
+pub struct Toast {
+    pub id: u64
+    pub text: str
+    pub ok: bool
+}
+
+/// What to open once a job has ended well.
+pub struct FollowUp {
+    pub job_id: str
+    pub open_url: Option<str>
+    pub reveal_path: Option<str>
+}
+
+/// What is typed or chosen in an action's row and has not been run yet.
+pub struct ActionInput {
+    pub action_id: str
+    pub key: str
+    pub value: str
+}
+
+/// A job that the app did not start: an MCP client or the CLI did, or an earlier run of the app.
+pub struct OutsideJob {
+    pub id: str
+    pub polls_left: u64
+}
+
+/// The 'Custom Docker image' page of the New Site sheet, as typed.
+pub struct ImageForm {
+    pub name: str = ""
+    pub image: str = ""
+    pub command: str = ""
+    pub ports: str = ""
+    /// Why the last save was refused.
+    pub problems: Vec<str> = []
+}
+
+pub struct MacAppState {
+    pub workspace_root: str
+    pub view: NavView
+    pub tab: SiteTab
+    pub search_query: str
+    pub sites: Vec<Site>
+    /// sites.json as the app last read or wrote it, to see what other processes change.
+    pub saved_sites: Vec<Site>
+    pub blueprints: Vec<Blueprint>
+    /// Blueprint files that were skipped, as already logged.
+    pub blueprint_errors: Vec<str>
+    pub selected_idx: u64
+    /// system | light | dark, as the person chose it.
+    pub theme: str
+    /// What `theme` comes down to right now.
+    pub dark_mode: bool
+    pub docker_ready: bool
+    /// How often the app still looks whether Docker Desktop, which it launched, is up.
+    pub docker_wait: u64
+    /// Whether the job list lies over the window.
+    pub jobs_open: bool
+    pub router_mode: str
+    pub status_banner: str
+    pub last_health: Vec<SiteHealth>
+    pub dns_report: DnsValidationReport
+    pub last_mcp_tool: str
+    pub last_mcp_output: str
+    pub live_container_logs: str
+    /// The site that live_container_logs is about.
+    pub logs_site_id: str
+    pub confirm_delete_id: Option<str>
+    pub toast: Option<Toast>
+    /// How many toasts there have been; the newest one's id.
+    pub toast_count: u64
+    pub follow_ups: Vec<FollowUp>
+    /// These belong to the selected site, and go when another one is selected.
+    pub action_inputs: Vec<ActionInput>
+    /// The destructive action that waits for its second click.
+    pub confirm_action_id: Option<str>
+    /// The password that is readable right now: db, admin or empty.
+    pub shown_secret: str
+    /// The actions of the site actions_site_id, with those that depend on its files.
+    pub site_actions: Vec<ServiceAction>
+    pub actions_site_id: str
+    /// The ports of the site ports_site_id, as the last look at its containers found them.
+    pub live_ports: Vec<LivePort>
+    pub ports_site_id: str
+    /// CheckFiles since the last look at the ports.
+    pub port_ticks: u64
+    pub activity_logs: Vec<str>
+    /// Background jobs, oldest first, including those of earlier runs of the app.
+    pub jobs: Vec<Job>
+    /// The ones in `jobs` that another process may be waiting for, until they are settled.
+    pub outside_jobs: Vec<OutsideJob>
+    /// Running background reads: "status" (Docker and every site) and "logs" (one site). They
+    /// are kept apart from `jobs` because they do not make a site busy.
+    pub checks: Vec<Job>
+    /// status_banner when the last status check was asked for.
+    pub banner_at_check: str
+    /// The command that adds SiteForge to Claude Code; empty when the app does not know its own path.
+    pub mcp_command: str
+    pub new_step: NewSiteStep
+    pub gallery_query: str
+    pub image_form: ImageForm
+    pub github: GithubPage
+    pub new_name: str
+    /// Only what was typed: until then the domain follows the name (form_domain).
+    pub new_domain: str
+    pub new_domain_typed: bool
+    /// The stack of the form when it is on no blueprint.
+    pub new_stack: str
+    pub new_bp_idx: Option<u64>
+    pub new_template: str
+    pub new_app_version: str
+    pub new_runtime: str
+    pub new_web_server: str
+    pub new_db_engine: str
+    pub new_services: Vec<str>
+    /// Why the form cannot make a site right now, from build_new_site.
+    pub new_errors: Vec<str>
+    pub new_ssl: bool
+    pub new_mcp: bool
+    pub window_w: f32
+    pub window_h: f32
+    /// One per site at most; a terminal goes when its site stops.
+    pub terminals: Vec<SiteTerminal>
+    /// When the next Tick is due; 0 when none is on its way.
+    pub terminal_tick_at: u64
+    /// Whether a Send is on its way.
+    pub terminal_sending: bool
+    /// For the window's loop, which has the running shells.
+    pub shell_requests: Vec<ShellRequest>
+}
+
+/// The state at launch, without asking Docker: the first RefreshDockerStatus does that.
+pub fn initial_mac_state_in(root_dir: str) -> MacAppState needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let jobs: Vec<Job> = []
+    let outside_jobs: Vec<OutsideJob> = []
+    for job in list_jobs(root_dir) {
+        if !is_check(job.kind) {
+            jobs.push(job.clone())
+            if job.status == "running" {
+                outside_jobs.push(OutsideJob { id: job.id.clone(), polls_left: OUTSIDE_JOB_POLLS })
+            }
+        } else if job.status != "running" {
+            remove_job_files(root_dir, job.id)
+        }
+    }
+    let sites: Vec<Site> = []
+    let before = load_or_init_sites(root_dir)
+    for saved in before {
+        if !deleted_while_closed(root_dir, jobs.view_of(), saved) {
+            let site = saved.clone()
+            // The app may have quit during a job. show_running_jobs puts back what still runs.
+            if site.status != "running" {
+                site.status = "stopped"
+            }
+            if latest_job(jobs.view_of(), site.id) is .Some(job) {
+                // Not claimed: a process that waits for it may still have to install the site's app
+                if !is_settled(root_dir, job.id) {
+                    let _ = settle_site_job(root_dir, mut site, job)
+                }
+            }
+            sites.push(move site)
+        }
+    }
+    // One by one: an MCP client may be changing other sites right now
+    for saved in before {
+        if site_index(sites.view_of(), saved.id) is .Some(i) {
+            if sites[i] != saved {
+                let _ = save_changes(root_dir, saved, sites[i])
+            }
+        } else {
+            let _ = remove_site(root_dir, saved.id)
+        }
+    }
+    let dns = validate_system_dns(root_dir, sites.view_of())
+    write_blueprints_readme(root_dir)
+    let (blueprints, bp_errors) = all_blueprints(root_dir)
+    let logs: Vec<str> = [
+        "SiteForge workspace ready at ${root_dir} (${std.tasks.Tasks.width()} parallel workers)",
+        "Loaded ${sites.len()} managed sites and ${blueprints.len()} stack blueprints",
+        "Local DNS checked: ${dns.valid_count} valid, ${dns.missing_count} missing"
+    ]
+    for e in bp_errors {
+        logs.push("Skipped ${e}")
+    }
+    let settings = load_settings(root_dir)
+    let theme = if settings.theme == "light" || settings.theme == "dark" { settings.theme.clone() } else { "system" }
+    let state = MacAppState {
+        workspace_root: root_dir.clone()
+        view: .Sites
+        tab: .Overview
+        search_query: ""
+        saved_sites: sites.clone()
+        sites: move sites
+        blueprints: move blueprints
+        blueprint_errors: move bp_errors
+        selected_idx: 0
+        theme: theme.clone()
+        dark_mode: wants_dark(theme)
+        docker_ready: false
+        docker_wait: 0
+        jobs_open: false
+        router_mode: settings.router_mode.clone()
+        status_banner: "Ready"
+        last_health: []
+        dns_report: move dns
+        last_mcp_tool: ""
+        last_mcp_output: "Choose a tool on the left to see what it answers."
+        live_container_logs: ""
+        logs_site_id: ""
+        confirm_delete_id: .None
+        toast: .None
+        toast_count: 0
+        follow_ups: []
+        action_inputs: []
+        confirm_action_id: .None
+        shown_secret: ""
+        site_actions: []
+        actions_site_id: ""
+        live_ports: []
+        ports_site_id: ""
+        port_ticks: 0
+        activity_logs: move logs
+        jobs: move jobs
+        outside_jobs: move outside_jobs
+        checks: []
+        banner_at_check: ""
+        mcp_command: ""
+        new_step: .Gallery
+        gallery_query: ""
+        image_form: ImageForm {}
+        github: GithubPage {}
+        new_name: ""
+        new_domain: ""
+        new_domain_typed: false
+        new_stack: "wordpress"
+        new_bp_idx: .None
+        new_template: ""
+        new_app_version: ""
+        new_runtime: ""
+        new_web_server: ""
+        new_db_engine: ""
+        new_services: []
+        new_errors: []
+        new_ssl: true
+        new_mcp: true
+        window_w: WINDOW_W
+        window_h: WINDOW_H
+        terminals: []
+        terminal_tick_at: 0
+        terminal_sending: false
+        shell_requests: []
+    }
+    reset_form_choices(mut state)
+    show_running_jobs(mut state)
+    refresh_site_actions(mut state)
+    state
+}
+
+/// Whether the window is dark under this theme setting; "system" follows macOS.
+fn wants_dark(theme: str) -> bool needs { std.sys.Process } {
+    if theme == "system" { system_is_dark() } else { theme == "dark" }
+}
+
+/// The blueprint of the form; for a repository, the one of its chosen project.
+fn form_blueprint(s: MacAppState) -> Option<Blueprint> {
+    if s.github.project is .Some(project) {
+        return .Some(project.blueprint.clone())
+    }
+    if s.new_bp_idx is .Some(i) {
+        if i < s.blueprints.len() {
+            return .Some(s.blueprints[i].clone())
+        }
+    }
+    .None
+}
+
+/// The stack the New Site form is set to: the blueprint's, or the chosen one.
+fn form_stack_spec(s: MacAppState) -> StackSpec {
+    let wanted = if form_blueprint(s) is .Some(bp) { bp.stack.clone() } else { s.new_stack.clone() }
+    let specs = stack_specs()
+    for spec in specs {
+        if spec.id == wanted {
+            return spec.clone()
+        }
+    }
+    specs[0].clone()
+}
+
+fn choice_index(choices: [str], wanted: str) -> u64 {
+    for i in 0..choices.len() {
+        if choices[i] == wanted {
+            return i
+        }
+    }
+    0
+}
+
+fn choice_at(choices: [str], i: u64) -> str {
+    if i < choices.len() { choices[i].clone() } else { "" }
+}
+
+/// The runtime versions the form offers: those with an image for the chosen app version.
+fn form_runtime_versions(s: MacAppState) -> Vec<str> {
+    runtime_versions_for(form_stack_spec(s), s.new_app_version)
+}
+
+/// Falls back to the stack's default runtime version when the chosen one is not offered.
+fn fix_form_runtime(mut s: MacAppState) {
+    let offered = form_runtime_versions(s)
+    if !offered.is_empty() && !offered.contains(s.new_runtime) {
+        s.new_runtime = form_stack_spec(s).default_runtime.clone()
+    }
+}
+
+/// Sets the form's pickers to the blueprint's choices, and to the stack's defaults for the rest.
+fn reset_form_choices(mut s: MacAppState) {
+    let spec = form_stack_spec(s)
+    let bp = form_blueprint(s) ?? Blueprint { id: "", name: "", stack: spec.id.clone() }
+    s.new_template = first_non_empty(bp.template, "", spec.default_template)
+    s.new_app_version = first_non_empty(bp.app_version, "", spec.default_app_version)
+    s.new_runtime = first_non_empty(bp.runtime_version, "", spec.default_runtime)
+    s.new_web_server = first_non_empty(bp.web_server, "", spec.default_web_server)
+    s.new_db_engine = first_non_empty(bp.db_engine, "", spec.default_db_engine)
+    s.new_services = bp.extra_services.clone()
+    fix_form_runtime(mut s)
+}
+
+/// Empties the New Site sheet and puts it back on its first page.
+fn reset_new_site(mut s: MacAppState) needs { std.sys.Fs } {
+    leave_import(mut s)
+    s.github.query = ""
+    s.github.address = ""
+    s.new_step = .Gallery
+    s.gallery_query = ""
+    s.image_form = ImageForm {}
+    s.new_name = ""
+    s.new_domain = ""
+    s.new_domain_typed = false
+    s.new_stack = "wordpress"
+    s.new_bp_idx = .None
+    s.new_ssl = true
+    s.new_mcp = true
+    s.new_errors = []
+    reset_form_choices(mut s)
+}
+
+/// Whether the form offers versions of the app: a repository decides that itself, except for the
+/// WordPress around a plugin or theme.
+fn form_has_app_version(s: MacAppState) -> bool {
+    s.github.project.is_none() || form_stack_spec(s).id == "wordpress"
+}
+
+/// The site the form asks for, and the blueprint it is made from, if any.
+fn form_request(s: MacAppState) -> (NewSiteRequest, Vec<Blueprint>) {
+    let bps: Vec<Blueprint> = []
+    let bp_id = ""
+    if form_blueprint(s) is .Some(bp) {
+        // The form starts with the blueprint's services. An empty list in the request would mean
+        // "those of the blueprint", also after the last one was switched off.
+        bp.extra_services = []
+        bp_id = bp.id.clone()
+        bps.push(move bp)
+    }
+    // A repository brings its own code, and only WordPress comes from outside it
+    let from_repo = s.github.project.is_some()
+    let spec = form_stack_spec(s)
+    let req = NewSiteRequest {
+        name: s.new_name.trim()
+        domain: if s.new_domain_typed { s.new_domain.trim() } else { "" }
+        stack: spec.id.clone()
+        template: if from_repo { "" } else { s.new_template.clone() }
+        app_version: if form_has_app_version(s) { s.new_app_version.clone() } else { "" }
+        runtime_version: s.new_runtime.clone()
+        web_server: s.new_web_server.clone()
+        db_engine: s.new_db_engine.clone()
+        extra_services: s.new_services.clone()
+        blueprint_id: bp_id
+        ssl: s.new_ssl
+        mcp: s.new_mcp
+    }
+    (move req, move bps)
+}
+
+/// Asks build_new_site what is wrong with the form. Ports do not matter yet, so it does not
+/// look for the ones in use, which takes a while.
+fn check_form(mut s: MacAppState) needs { std.sys.Random } {
+    if s.new_step != .Form {
+        s.new_errors = []
+        return
+    }
+    let (req, bps) = form_request(s)
+    let (_site, errors) = build_new_site(s.sites.view_of(), req, bps.view_of(), s.workspace_root, [])
+    s.new_errors = move errors
+}
+
+/// "Nginx", or what serves the site when its stack has no separate web server.
+fn web_server_text(web_server: str) -> str {
+    if web_server.is_empty() { "Built-in server" } else { component_label(web_server) }
+}
+
+fn blueprint_summary(bp: Blueprint) -> str {
+    "${web_server_text(bp.web_server)}  ·  ${runtime_text(bp.stack, bp.runtime_version)}  ·  ${db_text(bp.db_engine)}"
+}
+
+fn count_running(sites: [Site]) -> u64 {
+    let n: u64 = 0
+    for s in sites {
+        if s.status == "running" {
+            n += 1
+        }
+    }
+    n
+}
+
+fn push_log(mut s: MacAppState, entry: str) {
+    s.activity_logs.push(entry.clone())
+}
+
+/// The status a site shows while a job of this kind runs; .None for jobs that do not start or stop it.
+fn job_site_status(kind: str) -> Option<str> {
+    if kind == "stop" {
+        .Some("stopping")
+    } else if kind == "delete" {
+        .Some("deleting")
+    } else if kind == "start" || kind == "restart" || kind == "rebuild" {
+        .Some("starting")
+    } else {
+        .None
+    }
+}
+
+/// Whether the status only says that a job runs, so that it does not belong in the registry.
+fn job_in_status(status: str) -> bool {
+    status == "starting" || status == "stopping" || status == "deleting"
+}
+
+/// Whether jobs of this kind only read something, so that their files can go once it is read.
+fn is_check(kind: str) -> bool {
+    kind == "status" || kind == "logs" || kind == "ports" || kind == "github-account" || kind == "github-repos"
+}
+
+/// Whether the site's delete job ended after the app quit, so that only the registry still has it.
+fn deleted_while_closed(root_dir: str, jobs: [Job], site: Site) -> bool needs { std.sys.Fs } {
+    let .Some(job) = latest_job(jobs, site.id) else {
+        return false
+    }
+    // A newer site with the same id has a folder
+    job.kind == "delete" && job.status == "ok" && !path_exists(compute_site_layout(root_dir, site).site_root)
+}
+
+fn any_job_running(jobs: [Job]) -> bool {
+    for job in jobs {
+        if job.status == "running" {
+            return true
+        }
+    }
+    false
+}
+
+/// How many jobs run right now, for the indicator in the top bar.
+pub fn running_job_count(s: MacAppState) -> u64 {
+    let n: u64 = 0
+    for job in s.jobs {
+        if job.status == "running" {
+            n += 1
+        }
+    }
+    n
+}
+
+/// The site's newest job.
+fn latest_job(jobs: [Job], site_id: str) -> Option<Job> {
+    let found: Option<Job> = .None
+    for job in jobs {
+        if job.site_id == site_id {
+            found = .Some(job.clone())
+        }
+    }
+    found
+}
+
+fn site_index(sites: [Site], site_id: str) -> Option<u64> {
+    for i in 0..sites.len() {
+        if sites[i].id == site_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The kind of the running job that keeps the app from starting another one on the site.
+fn busy_with(s: MacAppState, site_id: str) -> Option<str> {
+    for job in s.jobs {
+        if job.site_id == site_id && job.status == "running" && blocks_site(job.kind) {
+            return .Some(job.kind.clone())
+        }
+    }
+    .None
+}
+
+/// Puts starting/stopping on the sites whose job still runs, after their status came from Docker.
+fn show_running_jobs(mut s: MacAppState) {
+    for job in s.jobs {
+        if job.status == "running" && job_site_status(job.kind) is .Some(status) {
+            if site_index(s.sites.view_of(), job.site_id) is .Some(i) {
+                s.sites[i].status = status
+            }
+        }
+    }
+}
+
+/// Takes the jobs that other processes have started since into the list. They count as running
+/// until PollJobs has looked at them. Returns whether there were any.
+fn find_outside_jobs(mut s: MacAppState) -> bool needs { std.sys.Fs } {
+    let known: Vec<str> = []
+    for job in s.jobs {
+        known.push(job.id.clone())
+    }
+    let found = false
+    for job in unknown_jobs(s.workspace_root, known) {
+        if is_check(job.kind) {
+            continue
+        }
+        found = true
+        let running = job.clone()
+        running.status = "running"
+        s.jobs.push(move running)
+        s.outside_jobs.push(OutsideJob { id: job.id.clone(), polls_left: OUTSIDE_JOB_POLLS })
+        if site_index(s.sites.view_of(), job.site_id) is .Some(i) {
+            push_log(mut s, "The ${job.kind} job of ${s.sites[i].name} was started outside the app")
+        }
+    }
+    if found {
+        show_running_jobs(mut s)
+    }
+    found
+}
+
+/// find_outside_jobs, and follows what it found.
+fn follow_outside_jobs(mut s: MacAppState, mut cmds: ui.Cmds<AppMsg>) needs { std.sys.Fs } {
+    let polling = is_polling(s)
+    if find_outside_jobs(mut s) && !polling {
+        schedule_poll(mut cmds)
+    }
+}
+
+/// Whether an outside job that has ended is still left to the process that waits for it. Each
+/// call uses up one of its polls.
+fn left_to_others(mut s: MacAppState, job: Job) -> bool needs { std.sys.Fs } {
+    let waiting = false
+    let kept: Vec<OutsideJob> = []
+    for outside in s.outside_jobs {
+        if outside.id != job.id {
+            kept.push(OutsideJob { id: outside.id.clone(), polls_left: outside.polls_left })
+        } else if outside.polls_left > 0 && !is_settled(s.workspace_root, job.id) && site_index(s.sites.view_of(), job.site_id).is_some() {
+            waiting = true
+            kept.push(OutsideJob { id: outside.id.clone(), polls_left: outside.polls_left - 1 })
+        }
+    }
+    s.outside_jobs = move kept
+    waiting
+}
+
+fn schedule_poll(mut cmds: ui.Cmds<AppMsg>) {
+    cmds.after(std.time.millis(500), AppMsg.PollJobs)
+}
+
+/// Whether a PollJobs message is already on its way.
+fn is_polling(s: MacAppState) -> bool {
+    any_job_running(s.jobs.view_of()) || any_job_running(s.checks.view_of())
+}
+
+/// Runs `script` as a background job that changes a site. Returns false, with the reason in the
+/// banner, when it could not start.
+fn begin_site_job(mut s: MacAppState, site_id: str, kind: str, script: str, mut cmds: ui.Cmds<AppMsg>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let polling = is_polling(s)
+    let job = start_job(s.workspace_root, site_id, kind, script)
+    let started = job.status == "running"
+    let problem = job.message.clone()
+    s.jobs.push(move job)
+    if started {
+        show_running_jobs(mut s)
+        if !polling {
+            schedule_poll(mut cmds)
+        }
+    } else {
+        push_log(mut s, problem)
+        s.status_banner = problem
+    }
+    started
+}
+
+/// Shows what an action did or began, and follows its job.
+fn track_outcome(mut s: MacAppState, begun: ActionOutcome, mut cmds: ui.Cmds<AppMsg>) {
+    push_log(mut s, begun.message)
+    s.status_banner = begun.message.clone()
+    show_toast(mut s, begun.message, begun.ok)
+    if begun.job is .Some(job) {
+        let polling = is_polling(s)
+        if is_check(job.kind) {
+            s.checks.push(job.clone())
+        } else {
+            s.jobs.push(job.clone())
+        }
+        if !polling {
+            schedule_poll(mut cmds)
+        }
+    }
+}
+
+/// Puts a message over the window. update_mac_state takes it away again after TOAST_MS.
+fn show_toast(mut s: MacAppState, text: str, ok: bool) {
+    s.toast_count += 1
+    s.toast = .Some(Toast { id: s.toast_count, text: text.clone(), ok: ok })
+}
+
+fn open_in_app(url: str) -> bool needs { ui.desktop.Host } {
+    try {
+        ui.desktop.open_url(url)?
+        true
+    } catch {
+        ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false
+    }
+}
+
+fn reveal_in_finder(path: str) -> bool needs { ui.desktop.Host } {
+    try {
+        ui.desktop.reveal_file(path)?
+        true
+    } catch {
+        ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false
+    }
+}
+
+/// Opens what a finished action leads to. An address is not repeated in the message: it can be a
+/// login link.
+fn open_results(mut s: MacAppState, open_url: Option<str>, reveal_path: Option<str>) needs { ui.desktop.Host } {
+    let problem = ""
+    if open_url is .Some(url) {
+        if !open_in_app(url) {
+            problem = "macOS could not open the page in the browser"
+        }
+    }
+    if reveal_path is .Some(path) {
+        if !reveal_in_finder(path) {
+            problem = "macOS could not show ${path} in Finder"
+        }
+    }
+    if !problem.is_empty() {
+        push_log(mut s, problem)
+        show_toast(mut s, problem, false)
+        s.status_banner = problem
+    }
+}
+
+/// The value an action's row shows for `param`.
+pub fn input_value(s: MacAppState, action_id: str, param: ActionParam) -> str {
+    for input in s.action_inputs {
+        if input.action_id == action_id && input.key == param.key {
+            return input.value.clone()
+        }
+    }
+    param.default_value.clone()
+}
+
+/// The inputs of the action's row that differ from their defaults.
+fn row_args(s: MacAppState, action_id: str) -> Vec<ActionArg> {
+    let args: Vec<ActionArg> = []
+    for input in s.action_inputs {
+        if input.action_id == action_id {
+            args.push(ActionArg { key: input.key.clone(), value: input.value.clone() })
+        }
+    }
+    args
+}
+
+fn drop_inputs(mut s: MacAppState, action_id: str, key: Option<str>) {
+    let kept: Vec<ActionInput> = []
+    for input in s.action_inputs {
+        if input.action_id != action_id || (key is .Some(k) && input.key != k) {
+            kept.push(ActionInput { action_id: input.action_id.clone(), key: input.key.clone(), value: input.value.clone() })
+        }
+    }
+    s.action_inputs = move kept
+}
+
+/// Forgets what was typed, chosen and revealed on the page of the site selected before.
+fn forget_site_page(mut s: MacAppState) {
+    s.action_inputs = []
+    s.confirm_action_id = .None
+    s.confirm_delete_id = .None
+    s.shown_secret = ""
+}
+
+/// The actions depend on the site's settings and files, so this runs after every message.
+fn refresh_site_actions(mut s: MacAppState) needs { std.sys.Fs } {
+    if s.selected_idx < s.sites.len() {
+        s.site_actions = site_actions_with_files(s.workspace_root, s.sites[s.selected_idx])
+        s.actions_site_id = s.sites[s.selected_idx].id.clone()
+    }
+}
+
+/// Runs an action of the selected site and follows what comes of it.
+fn run_selected_action(mut s: MacAppState, action_id: str, args: [ActionArg], mut cmds: ui.Cmds<AppMsg>) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if s.selected_idx >= s.sites.len() {
+        return
+    }
+    follow_outside_jobs(mut s, mut cmds)
+    let index = s.selected_idx
+    let site = s.sites[index].clone()
+    if action_id == "logs" {
+        for check in s.checks {
+            if check.kind == "logs" && check.site_id == site.id {
+                return
+            }
+        }
+    }
+    let begun = run_site_action(s.workspace_root, mut site, action_id, args)
+    if action_id == "logs" {
+        s.logs_site_id = site.id.clone()
+        s.live_container_logs = if begun.ok { "Reading the container logs..." } else { begun.message.clone() }
+    }
+    track_outcome(mut s, begun, mut cmds)
+    if begun.site_changed {
+        s.sites[index] = move site
+        if !save_app_site(mut s, index) {
+            show_toast(mut s, s.status_banner.clone(), false)
+        }
+    }
+    show_running_jobs(mut s)
+    if !begun.ok {
+        return
+    }
+    drop_inputs(mut s, action_id, .None)
+    if begun.job is .Some(job) {
+        if begun.open_url.is_some() || begun.reveal_path.is_some() {
+            s.follow_ups.push(FollowUp { job_id: job.id.clone(), open_url: begun.open_url.clone(), reveal_path: begun.reveal_path.clone() })
+        }
+    } else {
+        open_results(mut s, begun.open_url, begun.reveal_path)
+    }
+}
+
+/// Opens what the action behind a finished job was for.
+fn settle_follow_up(mut s: MacAppState, job: Job) needs { ui.desktop.Host } {
+    let kept: Vec<FollowUp> = []
+    let found: Option<FollowUp> = .None
+    for f in s.follow_ups {
+        let copy = FollowUp { job_id: f.job_id.clone(), open_url: f.open_url.clone(), reveal_path: f.reveal_path.clone() }
+        if f.job_id == job.id {
+            found = .Some(move copy)
+        } else {
+            kept.push(move copy)
+        }
+    }
+    s.follow_ups = move kept
+    if found is .Some(f) {
+        if job.status == "ok" {
+            open_results(mut s, f.open_url, f.reveal_path)
+        }
+    }
+}
+
+/// Looks at the ports of the selected site in the background, if it runs.
+fn begin_ports_check(mut s: MacAppState, mut cmds: ui.Cmds<AppMsg>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    s.port_ticks = 0
+    if s.selected_idx >= s.sites.len() || s.sites[s.selected_idx].status != "running" {
+        return
+    }
+    let site = s.sites[s.selected_idx].clone()
+    if begin_check(mut s, site.id, "ports", port_check_script(s.workspace_root, site), mut cmds) is .Some(problem) {
+        push_log(mut s, problem)
+    }
+}
+
+/// The password that ToggleSecret and CopySecret mean.
+fn site_secret(site: Site, name: str) -> str {
+    if name == "admin" { site.admin_password.clone() } else { site.db_password.clone() }
+}
+
+/// Starts a lifecycle action on a site as a background job. Returns false, with the reason in
+/// the banner, when it could not start.
+fn begin_lifecycle(mut s: MacAppState, index: u64, action: str, mut cmds: ui.Cmds<AppMsg>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    follow_outside_jobs(mut s, mut cmds)
+    let site = s.sites[index].clone()
+    if busy_with(s, site.id) is .Some(kind) {
+        s.status_banner = "The ${kind} job of ${site.name} is still running. Try again when it has finished."
+        return false
+    }
+    let (ready, script) = prepare_lifecycle(s.workspace_root, site, action)
+    if ready {
+        if begin_site_job(mut s, site.id, action, script, mut cmds) {
+            return true
+        }
+    } else {
+        push_log(mut s, script)
+        s.status_banner = script
+    }
+    if s.sites[index].status == "starting" {
+        s.sites[index].status = "stopped"
+    }
+    false
+}
+
+/// Starts deleting a site as a background job. The site leaves the list when the job ends ok.
+fn begin_delete(mut s: MacAppState, index: u64, mut cmds: ui.Cmds<AppMsg>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    follow_outside_jobs(mut s, mut cmds)
+    let site = s.sites[index].clone()
+    s.confirm_delete_id = .None
+    if busy_with(s, site.id) is .Some(kind) {
+        s.status_banner = if kind == "delete" { "${site.name} is already being deleted" } else { "The ${kind} job of ${site.name} is still running. Delete the site when it has finished." }
+        return false
+    }
+    let script = delete_script(s.workspace_root, site, resolve_docker_bin().is_some())
+    let begun = begin_site_job(mut s, site.id, "delete", script, mut cmds)
+    if begun {
+        push_log(mut s, "Deleting ${site.name}...")
+        s.status_banner = "Deleting ${site.name}..."
+    }
+    begun
+}
+
+/// Starts a background read, unless the same one is still running. Returns why it could not start.
+fn begin_check(mut s: MacAppState, site_id: str, kind: str, script: str, mut cmds: ui.Cmds<AppMsg>) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for check in s.checks {
+        if check.kind == kind && check.site_id == site_id {
+            return .None
+        }
+    }
+    let polling = is_polling(s)
+    let check = start_job(s.workspace_root, site_id, kind, script)
+    if check.status != "running" {
+        return .Some(check.message.clone())
+    }
+    s.checks.push(move check)
+    if !polling {
+        schedule_poll(mut cmds)
+    }
+    .None
+}
+
+/// Asks Docker and every site how they are, in the background.
+fn begin_status_check(mut s: MacAppState, mut cmds: ui.Cmds<AppMsg>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if begin_check(mut s, "all-sites", "status", status_script(s.sites.view_of()), mut cmds) is .Some(problem) {
+        push_log(mut s, problem)
+        s.status_banner = problem
+    }
+    s.banner_at_check = s.status_banner.clone()
+}
+
+/// Replaces one site's entry in the health list.
+fn set_health(mut s: MacAppState, health: SiteHealth) {
+    for i in 0..s.last_health.len() {
+        if s.last_health[i].site_id == health.site_id {
+            s.last_health[i] = health.clone()
+            return
+        }
+    }
+    s.last_health.push(health.clone())
+}
+
+/// Takes over the result of a background read that has just ended.
+fn settle_check(mut s: MacAppState, check: Job) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let output = job_output(s.workspace_root, check.id)
+    remove_job_files(s.workspace_root, check.id)
+    if check.site_id == GITHUB_JOB_ID {
+        settle_github_check(mut s, check, output)
+        return
+    }
+    if check.kind == "logs" {
+        // The person may have asked for another site's logs since
+        if check.site_id == s.logs_site_id {
+            s.live_container_logs = if check.status != "ok" {
+                "Could not read container logs (is Docker Desktop running?).\n${tail_lines(output, 5)}"
+            } else if output.trim().is_empty() {
+                "Container has no logs yet (start the site to boot containers)."
+            } else {
+                output
+            }
+            // Nothing else has happened since the read began
+            if s.status_banner.starts_with("Reading the logs of ") {
+                s.status_banner = if check.status == "ok" { "Read the container logs" } else { "Could not read the container logs" }
+            }
+        }
+        return
+    }
+    if check.kind == "ports" {
+        if s.selected_idx < s.sites.len() && s.sites[s.selected_idx].id == check.site_id {
+            s.live_ports = ports_with_answers(output, ports_from_output(output, s.sites[s.selected_idx], s.router_mode))
+            s.ports_site_id = check.site_id.clone()
+        }
+        return
+    }
+    let text = "The Docker check did not finish. Try again."
+    if check.status == "ok" && site_checks(output, s.sites.view_of()) is .Some((docker_up, results)) {
+        s.docker_ready = docker_up
+        for health in results {
+            // A job that ended during the check knows better
+            let is_old = if latest_job(s.jobs.view_of(), health.site_id) is .Some(job) { job.finished_unix >= check.started_unix } else { false }
+            if !is_old && site_index(s.sites.view_of(), health.site_id) is .Some(i) {
+                s.sites[i].status = if health.container_ok { "running" } else { "stopped" }
+                let entry = health.clone()
+                entry.status = s.sites[i].status.clone()
+                set_health(mut s, entry)
+            }
+        }
+        show_running_jobs(mut s)
+        sync_mac_dock_badge(s.sites.view_of())
+        text = if docker_up {
+            "Docker is running: ${count_running(s.sites.view_of())} of ${s.sites.len()} sites are up"
+        } else {
+            "Docker Desktop is not running, or is still starting"
+        }
+    }
+    if s.last_mcp_tool == "list_sites" {
+        s.last_mcp_output = if check.status == "ok" { sites_json(s.workspace_root, s.sites.view_of(), s.docker_ready, s.last_health.view_of()) } else { text.clone() }
+    }
+    push_log(mut s, text)
+    // Anything the banner has said since then, such as why a job failed, matters more
+    if s.status_banner == s.banner_at_check {
+        s.status_banner = text
+    }
+}
+
+/// Runs a tool of the MCP server on the selected site for the MCP Hub, and returns what to show.
+/// Tools that wait for Docker run in the background, so the window does not freeze.
+fn show_mcp_tool(mut s: MacAppState, tool: str, mut cmds: ui.Cmds<AppMsg>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if tool == "list_sites" {
+        s.status_banner = "Checking ${s.sites.len()} sites..."
+        begin_status_check(mut s, mut cmds)
+        return "Asking Docker. The answer will show here."
+    }
+    if tool == "list_stacks" {
+        return stacks_json()
+    }
+    if tool == "list_blueprints" {
+        return blueprints_json(s.workspace_root)
+    }
+    if tool == "get_blueprint_schema" {
+        return blueprint_help_json()
+    }
+    if tool == "validate_local_dns" {
+        s.dns_report = validate_system_dns(s.workspace_root, s.sites.view_of())
+        return std.json.encode(s.dns_report)
+    }
+    let on_site = tool == "get_site" || tool == "list_site_actions" || tool == "start_site" || tool == "stop_site" || tool == "delete_site"
+    if on_site && s.selected_idx >= s.sites.len() {
+        return "Select a site first."
+    }
+    if tool == "get_site" {
+        return site_details_json(s.workspace_root, s.sites[s.selected_idx])
+    }
+    if tool == "list_site_actions" {
+        return site_actions_json(s.workspace_root, s.sites[s.selected_idx])
+    }
+    if tool == "start_site" || tool == "stop_site" {
+        let index = s.selected_idx
+        let begun = begin_lifecycle(mut s, index, if tool == "start_site" { "start" } else { "stop" }, mut cmds)
+        return if begun { "Running ${tool} in the background. The site's page shows its progress." } else { s.status_banner.clone() }
+    }
+    if tool == "delete_site" {
+        // The tool wants confirm: true, and so does the app
+        let site = s.sites[s.selected_idx].clone()
+        s.confirm_delete_id = .Some(site.id.clone())
+        return "Confirm on the site's page to delete ${site.name} with its files and database."
+    }
+    let .Some(def) = mcp_tool(tool) else {
+        return "Unknown tool: ${tool}"
+    }
+    "Not run: this tool needs arguments from an MCP client. It takes:\n${tool_input_schema(def)}"
+}
+
+/// Replaces the list. The selection stays on the site it was on, if that is still there.
+fn set_sites(mut s: MacAppState, move sites: Vec<Site>) {
+    let selected = if s.selected_idx < s.sites.len() { s.sites[s.selected_idx].id.clone() } else { "" }
+    s.sites = move sites
+    if site_index(s.sites.view_of(), selected) is .Some(i) {
+        s.selected_idx = i
+    } else if s.selected_idx > 0 && s.selected_idx >= s.sites.len() {
+        s.selected_idx = if s.sites.is_empty() { 0 } else { s.sites.len() - 1 }
+    }
+    if s.selected_idx >= s.sites.len() || s.sites[s.selected_idx].id != selected {
+        forget_site_page(mut s)
+    }
+    let health: Vec<SiteHealth> = []
+    for h in s.last_health {
+        if site_index(s.sites.view_of(), h.site_id).is_some() {
+            health.push(h.clone())
+        }
+    }
+    s.last_health = move health
+    if s.confirm_delete_id is .Some(id) {
+        if site_index(s.sites.view_of(), id).is_none() {
+            s.confirm_delete_id = .None
+        }
+    }
+}
+
+/// Takes a deleted site off the list.
+fn drop_site(mut s: MacAppState, index: u64) needs { std.sys.Fs, std.sys.Random } {
+    let id = s.sites[index].id.clone()
+    if !remove_site(s.workspace_root, id) {
+        push_log(mut s, "SiteForge could not take ${id} off the list in ${registry_file_path(s.workspace_root)}")
+    }
+    let kept: Vec<Site> = []
+    for site in s.sites {
+        if site.id != id {
+            kept.push(site.clone())
+        }
+    }
+    set_sites(mut s, move kept)
+    s.dns_report = validate_system_dns(s.workspace_root, s.sites.view_of())
+}
+
+/// Saves one site after the app changed it. False, with the reason in the banner, when that failed.
+fn save_app_site(mut s: MacAppState, index: u64) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let site = s.sites[index].clone()
+    let before = if site_index(s.saved_sites.view_of(), site.id) is .Some(i) { s.saved_sites[i].clone() } else { site.clone() }
+    if job_in_status(site.status) {
+        site.status = before.status.clone()
+    }
+    if !save_changes(s.workspace_root, before, site) {
+        s.status_banner = "SiteForge could not save the settings of ${site.name}"
+        push_log(mut s, s.status_banner.clone())
+        return false
+    }
+    if site_index(s.saved_sites.view_of(), site.id) is .Some(i) {
+        s.saved_sites[i] = move site
+    }
+    true
+}
+
+/// Takes over what MCP clients and the CLI changed in sites.json since the app last read it.
+/// A file that cannot be read, such as one that is being edited, changes nothing.
+fn reload_sites(mut s: MacAppState) needs { ui.desktop.Host, std.sys.Fs, std.sys.Random } {
+    let .Some(on_disk) = read_registry(s.workspace_root) else {
+        return
+    }
+    if on_disk == s.saved_sites {
+        return
+    }
+    let sites: Vec<Site> = []
+    let notes: Vec<str> = []
+    for found in on_disk {
+        let site = found.clone()
+        if site_index(s.sites.view_of(), site.id) is .Some(i) {
+            // Docker checks do not save the status, so the file's one only counts when it is new
+            if site_index(s.saved_sites.view_of(), site.id) is .Some(old) {
+                if s.saved_sites[old].status == site.status {
+                    site.status = s.sites[i].status.clone()
+                }
+            }
+        } else {
+            notes.push("Added ${site.name}, made outside the app")
+        }
+        sites.push(move site)
+    }
+    for site in s.sites {
+        if site_index(on_disk.view_of(), site.id).is_none() {
+            notes.push("${site.name} was deleted outside the app")
+        }
+    }
+    for note in notes {
+        push_log(mut s, note)
+    }
+    s.saved_sites = on_disk.clone()
+    set_sites(mut s, move sites)
+    show_running_jobs(mut s)
+    s.dns_report = validate_system_dns(s.workspace_root, s.sites.view_of())
+    sync_mac_dock_badge(s.sites.view_of())
+}
+
+/// Takes over changed blueprint files. The New Site form stays on its blueprint.
+fn reload_blueprints(mut s: MacAppState) needs { std.sys.Fs } {
+    let (blueprints, errors) = all_blueprints(s.workspace_root)
+    for e in errors {
+        if !s.blueprint_errors.contains(e) {
+            push_log(mut s, "Skipped ${e}")
+        }
+    }
+    s.blueprint_errors = move errors
+    if blueprints == s.blueprints {
+        return
+    }
+    if s.github.project.is_some() {
+        // The form is about a repository, whose blueprint is in no file
+        s.blueprints = move blueprints
+        return
+    }
+    let before = form_blueprint(s)
+    s.blueprints = move blueprints
+    let .Some(old) = before else {
+        return
+    }
+    s.new_bp_idx = .None
+    for i in 0..s.blueprints.len() {
+        if s.blueprints[i].id == old.id {
+            s.new_bp_idx = .Some(i)
+        }
+    }
+    if s.new_bp_idx.is_none() {
+        // The form must not go on with some other stack
+        s.new_step = .Gallery
+        s.status_banner = "The blueprint ${old.name} was deleted outside the app. Choose another one."
+        push_log(mut s, s.status_banner.clone())
+    }
+    if form_blueprint(s) != .Some(old) {
+        reset_form_choices(mut s)
+    }
+}
+
+/// What a message needs from the files before it is handled.
+@derive(Copy, Eq)
+enum Freshness {
+    Any
+    Sites
+    /// The site that is selected in the window must still be there.
+    SelectedSite
+    /// The blueprint that the New Site form is on must still be there.
+    FormBlueprint
+}
+
+/// Messages with an index point into the lists as the window shows them, so those are not
+/// reloaded first.
+fn needed_freshness(msg: AppMsg) -> Freshness {
+    match msg {
+        .StartAll | .StopAll | .PollJobs | .CheckFiles | .RefreshDockerStatus | .ValidateDns | .SetRouterMode { .. } => .Sites
+        .ToggleStartSelected | .RequestDeleteSelected | .ConfirmDeleteSelected | .RunAction { .. } | .RunActionWith { .. } | .ConfirmAction | .CopySecret { .. } | .ToggleMcp | .InvokeMcpTool { .. } | .ExportComposeDialog => .SelectedSite
+        .SubmitNewSite => .FormBlueprint
+        _ => .Any
+    }
+}
+
+/// Reloads what the message works with. False, with the reason in the banner, when the thing it
+/// is about was deleted outside the app: the message would hit another one instead.
+fn freshen(mut s: MacAppState, need: Freshness) -> bool needs { ui.desktop.Host, std.sys.Fs, std.sys.Random } {
+    if need == .Any {
+        return true
+    }
+    let selected = if s.selected_idx < s.sites.len() { Option<Site>.Some(s.sites[s.selected_idx].clone()) } else { Option<Site>.None }
+    reload_sites(mut s)
+    if need == .SelectedSite && selected is .Some(site) {
+        if site_index(s.sites.view_of(), site.id).is_none() {
+            s.status_banner = "${site.name} was deleted outside the app"
+            return false
+        }
+    }
+    if need == .FormBlueprint && s.new_bp_idx.is_some() && s.github.project.is_none() {
+        reload_blueprints(mut s)
+        return s.new_bp_idx.is_some()
+    }
+    true
+}
+
+/// Asks Docker about one site: a check of every site would hold up the window.
+fn show_docker_status(mut s: MacAppState, index: u64) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    s.sites[index].status = if is_container_running(s.sites[index].container_id) { "running" } else { "stopped" }
+    set_health(mut s, check_single_site_health(s.sites[index]))
+    sync_mac_dock_badge(s.sites.view_of())
+}
+
+/// Takes over the result of a job that has just ended.
+fn settle_job(mut s: MacAppState, job: Job) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if job.site_id == GITHUB_JOB_ID {
+        settle_github_job(mut s, job)
+        return
+    }
+    push_log(mut s, job.message)
+    s.status_banner = job.message.clone()
+    show_toast(mut s, job.message, job.status == "ok")
+    settle_follow_up(mut s, job)
+    let .Some(i) = site_index(s.sites.view_of(), job.site_id) else {
+        return
+    }
+    if !claim_job_end(s.workspace_root, job.id) {
+        // The process that waited for it saves the site, which reload_sites brings here
+        if is_lifecycle(job.kind) || (job.kind == "delete" && job.status != "ok") {
+            show_docker_status(mut s, i)
+        }
+        return
+    }
+    let name = s.sites[i].name.clone()
+    if job.kind == "delete" && job.status == "ok" {
+        drop_site(mut s, i)
+        sync_mac_dock_badge(s.sites.view_of())
+    } else if job_site_status(job.kind).is_some() {
+        show_docker_status(mut s, i)
+        // The first start of a Node site also creates its project
+        let _ = settle_site_job(s.workspace_root, mut s.sites[i], job)
+        let _ = save_app_site(mut s, i)
+        if job.status == "ok" && starts_site(job.kind) && needs_install(s.sites[i]) {
+            // PollJobs goes on while this job runs
+            let begun = begin_install(s.workspace_root, s.sites[i])
+            push_log(mut s, begun.message)
+            s.status_banner = begun.message.clone()
+            if begun.job is .Some(install) {
+                s.jobs.push(install.clone())
+            }
+        }
+    } else {
+        let settled = s.sites[i].clone()
+        if settle_site_job(s.workspace_root, mut settled, job) is .Some(message) {
+            // Not in the log or the notification: it can hold a password
+            s.status_banner = message
+        }
+        if settled != s.sites[i] {
+            s.sites[i] = move settled
+            let _ = save_app_site(mut s, i)
+        }
+        if begin_code_restart(s.workspace_root, s.sites[i], job) is .Some(begun) {
+            // PollJobs goes on while this job runs, and its end begins the installation
+            push_log(mut s, begun.message)
+            s.status_banner = begun.message.clone()
+            if begun.job is .Some(restart) {
+                s.jobs.push(restart.clone())
+                show_running_jobs(mut s)
+            } else {
+                show_toast(mut s, begun.message, false)
+            }
+        }
+    }
+    notify_mac("${name}: ${job.kind} ${if job.status == "ok" { "finished" } else { "failed" }}", job.message)
+}
+
+/// Starts a lifecycle action on every site that is not in `skip_status` and has no job running.
+fn begin_bulk(mut s: MacAppState, action: str, skip_status: str, mut cmds: ui.Cmds<AppMsg>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let count: u64 = 0
+    for i in 0..s.sites.len() {
+        if s.sites[i].status != skip_status && begin_lifecycle(mut s, i, action, mut cmds) {
+            count += 1
+        }
+    }
+    if count > 0 {
+        let text = "${if action == "stop" { "Stopping" } else { "Starting" }} ${count} ${if count == 1 { "site" } else { "sites" }}..."
+        push_log(mut s, text)
+        s.status_banner = text
+    }
+}
+
+fn sync_mac_dock_badge(sites: [Site]) needs { ui.desktop.Host } {
+    let running = count_running(sites)
+    let badge: Option<str> = if running > 0 {
+        .Some("${running}")
+    } else {
+        .None
+    }
+    let _ = try {
+        ui.desktop.set_dock_badge(badge)?
+        true
+    } catch {
+        ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false
+    }
+}
+
+fn notify_mac(title: str, body: str) needs { ui.desktop.Host } {
+    let _ = try {
+        ui.desktop.notify(ui.desktop.Notification {
+            title: title.clone()
+            body: body.clone()
+            subtitle: .Some("SiteForge")
+        })?
+        true
+    } catch {
+        ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false
+    }
+}
+
+/// The positions in `sites` of those whose name or domain contains the search text.
+pub fn visible_sites(s: MacAppState) -> Vec<u64> {
+    let wanted = std.text.lower(s.search_query.trim())
+    let found: Vec<u64> = []
+    for i in 0..s.sites.len() {
+        if std.text.lower(s.sites[i].name).contains(wanted) || std.text.lower(s.sites[i].domain).contains(wanted) {
+            found.push(i)
+        }
+    }
+    found
+}
+
+/// Whether the site's newest job failed in a way that still matters: a failed start of a site that
+/// runs by now does not.
+pub fn has_failed_job(s: MacAppState, site: Site) -> bool {
+    let .Some(job) = latest_job(s.jobs.view_of(), site.id) else {
+        return false
+    }
+    job.status == "failed" && (site.status != "running" || job.kind == "delete")
+}
+
+/// What the dot of a site in the sidebar says.
+@derive(Copy, Eq)
+pub enum SiteDot {
+    Running
+    Busy
+    Stopped
+    Failed
+}
+
+pub fn site_dot(s: MacAppState, site: Site) -> SiteDot {
+    if job_in_status(site.status) {
+        .Busy
+    } else if has_failed_job(s, site) {
+        .Failed
+    } else if site.status == "running" {
+        .Running
+    } else {
+        .Stopped
+    }
+}
+
+/// Makes and saves the site of the form, or says why not.
+fn make_form_site(s: MacAppState) -> Result<Site, str> needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let (req, bps) = form_request(s)
+    let (made, errors) = build_new_site(s.sites.view_of(), req, bps.view_of(), s.workspace_root, listening_ports().view_of())
+    let .Some(site) = made else {
+        return .Err(std.text.join(errors, "; "))
+    }
+    let scaffold = scaffold_site_on_disk(s.workspace_root, site)
+    if !scaffold.ok {
+        return .Err(scaffold.message.clone())
+    }
+    if !add_site(s.workspace_root, site) {
+        return .Err("SiteForge could not save ${site.name} in ${registry_file_path(s.workspace_root)}")
+    }
+    .Ok(move site)
+}
+
+/// The same for the form of a repository: its clone moves into the site's folder.
+fn make_repo_site(s: MacAppState, import: RepoImport, project: RepoProject) -> Result<Site, str> needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let (req, bps) = form_request(s)
+    let chosen = project.clone()
+    // form_request has moved the blueprint's services into the request
+    chosen.blueprint = bps[0].clone()
+    create_repo_site(s.workspace_root, s.sites.view_of(), import, chosen, req)
+}
+
+/// Shows a site that was just made and saved, and starts it.
+fn open_new_site(mut s: MacAppState, site: Site, mut cmds: ui.Cmds<AppMsg>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let name = site.name.clone()
+    let root = compute_site_layout(s.workspace_root, site).site_root
+    s.saved_sites.push(site.clone())
+    s.sites.push(site.clone())
+    let index = s.sites.len() - 1
+    s.selected_idx = index
+    forget_site_page(mut s)
+    s.dns_report = validate_system_dns(s.workspace_root, s.sites.view_of())
+    reset_new_site(mut s)
+    s.view = .Sites
+    s.tab = .Overview
+    push_log(mut s, "Scaffolded ${name} at ${root}")
+    if begin_lifecycle(mut s, index, "start", mut cmds) {
+        push_log(mut s, "Starting ${name}: pulling images and booting its containers...")
+        s.status_banner = "Starting ${name}..."
+    }
+}
+
+pub fn update_mac_state(mut s: MacAppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let toasts = s.toast_count
+    handle_message(mut s, move msg, mut cmds)
+    refresh_site_actions(mut s)
+    check_form(mut s)
+    if s.toast_count != toasts {
+        cmds.after(std.time.millis(TOAST_MS), AppMsg.HideToast { id: s.toast_count })
+    }
+}
+
+fn handle_message(mut s: MacAppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !freshen(mut s, needed_freshness(msg)) {
+        return
+    }
+    match move msg {
+        // run_app_message has dealt with it
+        .Terminal { .. } => {}
+        .SetView { view } => {
+            s.view = view
+        }
+        .SetSearch { query } => {
+            s.search_query = query
+        }
+        .SelectSite { index } => {
+            if index < s.sites.len() {
+                if index != s.selected_idx {
+                    s.selected_idx = index
+                    forget_site_page(mut s)
+                }
+                s.confirm_delete_id = .None
+                s.view = .Sites
+                begin_ports_check(mut s, mut cmds)
+            }
+        }
+        .SetTab { tab_idx } => {
+            if s.selected_idx < s.sites.len() {
+                let tabs = site_tabs(s.sites[s.selected_idx])
+                if tab_idx < tabs.len() {
+                    s.tab = tabs[tab_idx]
+                }
+                s.confirm_action_id = .None
+            }
+        }
+        .ToggleStartSelected => {
+            if s.selected_idx < s.sites.len() {
+                let stop = s.sites[s.selected_idx].status == "running"
+                run_selected_action(mut s, if stop { "stop" } else { "start" }, [], mut cmds)
+            }
+        }
+        .RunAction { action_id } => {
+            let asks = false
+            for action in s.site_actions {
+                if action.id == action_id && action.destructive {
+                    asks = true
+                }
+            }
+            if asks {
+                s.confirm_action_id = .Some(action_id.clone())
+            } else {
+                s.confirm_action_id = .None
+                let args = row_args(s, action_id)
+                run_selected_action(mut s, action_id, args.view_of(), mut cmds)
+            }
+        }
+        .RunActionWith { action_id, args } => {
+            run_selected_action(mut s, action_id, args.view_of(), mut cmds)
+        }
+        .ConfirmAction => {
+            if s.confirm_action_id is .Some(id) {
+                let action_id = id.clone()
+                s.confirm_action_id = .None
+                let args = row_args(s, action_id)
+                run_selected_action(mut s, action_id, args.view_of(), mut cmds)
+            }
+        }
+        .CancelAction => {
+            s.confirm_action_id = .None
+        }
+        .SetActionArg { action_id, key, value } => {
+            // What was about to be confirmed is not what the row says any more
+            s.confirm_action_id = .None
+            drop_inputs(mut s, action_id, .Some(key.clone()))
+            s.action_inputs.push(ActionInput { action_id: action_id.clone(), key: key.clone(), value: value.clone() })
+        }
+        .ToggleSecret { name } => {
+            s.shown_secret = if s.shown_secret == name { "" } else { name.clone() }
+        }
+        .CopySecret { name } => {
+            if s.selected_idx < s.sites.len() {
+                let copied = copy_to_clipboard(site_secret(s.sites[s.selected_idx], name))
+                show_toast(mut s, if copied { "Copied the password" } else { "SiteForge could not copy the password" }, copied)
+            }
+        }
+        .RefreshPorts => {
+            begin_ports_check(mut s, mut cmds)
+        }
+        .HideToast { id } => {
+            // A newer one has its own time
+            if s.toast is .Some(toast) {
+                if toast.id == id {
+                    s.toast = .None
+                }
+            }
+        }
+        .PollJobs => {
+            // An installation follows a first start at once
+            let _ = find_outside_jobs(mut s)
+            let ended: Vec<Job> = []
+            for i in 0..s.jobs.len() {
+                if s.jobs[i].status == "running" {
+                    let now = poll_job(s.workspace_root, s.jobs[i])
+                    if now.status != "running" {
+                        if left_to_others(mut s, now) {
+                            now.status = "running"
+                            now.message = ""
+                            now.finished_unix = 0
+                        } else {
+                            ended.push(now.clone())
+                        }
+                    }
+                    s.jobs[i] = move now
+                }
+            }
+            show_github_progress(mut s)
+            for job in ended {
+                settle_job(mut s, job)
+            }
+            let checks: Vec<Job> = []
+            let read: Vec<Job> = []
+            for check in s.checks {
+                let now = poll_job(s.workspace_root, check)
+                if now.status == "running" {
+                    checks.push(move now)
+                } else {
+                    read.push(move now)
+                }
+            }
+            s.checks = move checks
+            let look_at_ports = !ended.is_empty()
+            for check in read {
+                settle_check(mut s, check)
+                if check.kind == "status" {
+                    look_at_ports = true
+                }
+                if check.kind == "status" && s.docker_ready {
+                    s.docker_wait = 0
+                } else if check.kind == "status" && s.docker_wait > 0 {
+                    s.docker_wait -= 1
+                    s.status_banner = if s.docker_wait > 0 { "Waiting for Docker Desktop..." } else { "Docker Desktop did not start. Open it and look at what it says." }
+                    if s.docker_wait > 0 {
+                        cmds.after(std.time.millis(DOCKER_LOOK_MS), AppMsg.RefreshDockerStatus)
+                    }
+                }
+            }
+            if is_polling(s) {
+                schedule_poll(mut cmds)
+            }
+            if look_at_ports {
+                begin_ports_check(mut s, mut cmds)
+            }
+        }
+        .CheckFiles => {
+            reload_blueprints(mut s)
+            follow_outside_jobs(mut s, mut cmds)
+            s.port_ticks += 1
+            if s.port_ticks >= PORT_LOOK_TICKS && s.view == .Sites && s.tab == .Overview {
+                begin_ports_check(mut s, mut cmds)
+            }
+            // macOS switches by itself at sunset when it is set to
+            s.dark_mode = wants_dark(s.theme)
+            cmds.after(std.time.millis(2000), AppMsg.CheckFiles)
+        }
+        .RequestDeleteSelected => {
+            if s.selected_idx < s.sites.len() {
+                s.confirm_delete_id = .Some(s.sites[s.selected_idx].id.clone())
+            }
+        }
+        .CancelDelete => {
+            s.confirm_delete_id = .None
+        }
+        .ConfirmDeleteSelected => {
+            if s.selected_idx < s.sites.len() {
+                let _ = begin_delete(mut s, s.selected_idx, mut cmds)
+            }
+        }
+        .StartAll => {
+            begin_bulk(mut s, "start", "running", mut cmds)
+        }
+        .StopAll => {
+            begin_bulk(mut s, "stop", "stopped", mut cmds)
+        }
+        .ToggleMcp => {
+            if s.selected_idx < s.sites.len() {
+                s.sites[s.selected_idx].mcp_enabled = !s.sites[s.selected_idx].mcp_enabled
+                let name = s.sites[s.selected_idx].name.clone()
+                if !save_app_site(mut s, s.selected_idx) {
+                    s.sites[s.selected_idx].mcp_enabled = !s.sites[s.selected_idx].mcp_enabled
+                    return
+                }
+                push_log(mut s, "Updated MCP bridge for ${name}")
+                s.status_banner = "Updated MCP bridge for ${name}"
+            }
+        }
+        .ValidateDns => {
+            let (rep, _synced, summary) = sync_system_dns_with_admin(s.workspace_root, s.sites.view_of())
+            s.dns_report = move rep
+            push_log(mut s, "Local DNS: ${summary}")
+            notify_mac("Local DNS", summary)
+            show_toast(mut s, summary, s.dns_report.all_valid)
+            s.status_banner = summary
+        }
+        .InvokeMcpTool { tool } => {
+            s.last_mcp_tool = tool.clone()
+            s.last_mcp_output = show_mcp_tool(mut s, tool, mut cmds)
+        }
+        .SetNewName { name } => {
+            s.new_name = name
+        }
+        .SetNewDomain { domain } => {
+            s.new_domain = domain
+            s.new_domain_typed = true
+        }
+        .StartDockerEngine => {
+            let launched = launch_docker_desktop()
+            let text = if launched { "Waiting for Docker Desktop..." } else { "SiteForge could not open Docker Desktop. Is it installed?" }
+            push_log(mut s, text)
+            s.status_banner = text
+            if launched {
+                s.docker_wait = DOCKER_LOOKS
+                cmds.after(std.time.millis(DOCKER_LOOK_MS), AppMsg.RefreshDockerStatus)
+            }
+        }
+        .RefreshDockerStatus => {
+            begin_status_check(mut s, mut cmds)
+        }
+        .SetGallerySearch { query } => {
+            s.gallery_query = query
+        }
+        .SetNewStack { stack } => {
+            leave_import(mut s)
+            s.new_stack = stack
+            s.new_bp_idx = .None
+            s.new_step = .Form
+            reset_form_choices(mut s)
+        }
+        .BackToGallery => {
+            let importing = s.github.import.is_some() || !s.github.clone_job.is_empty()
+            if importing && s.new_step == .Github {
+                leave_import(mut s)
+            } else if importing {
+                // Back to what was found in the repository
+                s.github.project = .None
+                s.new_step = .Github
+            } else {
+                s.new_step = .Gallery
+            }
+        }
+        .Github { msg } => {
+            handle_github(mut s, move msg, mut cmds)
+        }
+        .CancelNewSite => {
+            reset_new_site(mut s)
+            s.view = .Sites
+        }
+        .SetNewChoice { key, value } => {
+            if key == "template" {
+                s.new_template = value
+            } else if key == "app_version" {
+                s.new_app_version = value
+                fix_form_runtime(mut s)
+            } else if key == "runtime_version" {
+                s.new_runtime = value
+            } else if key == "web_server" {
+                s.new_web_server = value
+            } else if key == "db_engine" {
+                s.new_db_engine = value
+            }
+        }
+        .ToggleNewService { service } => {
+            let kept: Vec<str> = []
+            for each in s.new_services {
+                if each != service {
+                    kept.push(each.clone())
+                }
+            }
+            if kept.len() == s.new_services.len() {
+                kept.push(service.clone())
+            }
+            s.new_services = move kept
+        }
+        .DescribeImage => {
+            s.new_step = .Image
+        }
+        .SetImageField { key, value } => {
+            if key == "name" {
+                s.image_form.name = value
+            } else if key == "image" {
+                s.image_form.image = value
+            } else if key == "command" {
+                s.image_form.command = value
+            } else if key == "ports" {
+                s.image_form.ports = value
+            }
+            s.image_form.problems = []
+        }
+        .SaveImageBlueprint => {
+            let problems = image_problems(s.image_form)
+            let bp = image_blueprint(s.image_form)
+            if problems.is_empty() {
+                let (_saved, refused) = save_blueprint(s.workspace_root, bp, false)
+                problems = move refused
+            }
+            if !problems.is_empty() {
+                s.status_banner = std.text.join(problems, "; ")
+                s.image_form.problems = move problems
+                return
+            }
+            push_log(mut s, "Saved the blueprint ${bp.name}")
+            reload_blueprints(mut s)
+            if s.github.import.is_some() {
+                s.image_form = ImageForm {}
+                open_import_form(mut s, manual_repo_project(bp))
+                return
+            }
+            for i in 0..s.blueprints.len() {
+                if s.blueprints[i].id == bp.id {
+                    s.new_bp_idx = .Some(i)
+                }
+            }
+            s.image_form = ImageForm {}
+            s.new_step = .Form
+            reset_form_choices(mut s)
+            if s.new_name.trim().is_empty() {
+                s.new_name = bp.name.clone()
+            }
+        }
+        .ToggleNewSsl => {
+            s.new_ssl = !s.new_ssl
+        }
+        .ToggleNewMcp => {
+            s.new_mcp = !s.new_mcp
+        }
+        .SubmitNewSite => {
+            let made: Result<Site, str> = if s.github.import is .Some(import) && s.github.project is .Some(project) {
+                make_repo_site(s, import, project)
+            } else {
+                make_form_site(s)
+            }
+            match made {
+                .Err(problem) => {
+                    push_log(mut s, problem)
+                    show_toast(mut s, problem, false)
+                    s.status_banner = problem.clone()
+                }
+                .Ok(site) => open_new_site(mut s, site.clone(), mut cmds)
+            }
+        }
+        .CreateFromBlueprint { bp_index } => {
+            if bp_index < s.blueprints.len() {
+                leave_import(mut s)
+                s.new_bp_idx = .Some(bp_index)
+                s.new_step = .Form
+                reset_form_choices(mut s)
+                s.view = .NewSite
+            }
+        }
+        .ExportComposeDialog => {
+            if s.selected_idx < s.sites.len() {
+                let yaml = generate_compose_yaml(s.sites[s.selected_idx])
+                let saved = try {
+                    ui.desktop.save_file(ui.desktop.SaveFileOptions {
+                        title: .Some("Export docker-compose.yml")
+                        default_name: .Some("${s.sites[s.selected_idx].id}-docker-compose.yml")
+                    })?
+                } catch {
+                    ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => .None
+                }
+                if saved is .Some(dest) {
+                    let wrote = try {
+                        std.sys.write_text(dest, yaml)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if wrote {
+                        notify_mac("Exported docker-compose.yml", "Saved manifest to ${dest}")
+                        push_log(mut s, "Exported docker-compose.yml to ${dest}")
+                        s.status_banner = "Saved docker-compose.yml"
+                    }
+                } else {
+                    s.status_banner = "Export cancelled"
+                }
+            }
+        }
+        .SetTheme { theme } => {
+            let settings = load_settings(s.workspace_root)
+            settings.theme = theme.clone()
+            if !save_settings(s.workspace_root, settings) {
+                s.status_banner = "SiteForge could not save the appearance in ${s.workspace_root}"
+                return
+            }
+            s.dark_mode = wants_dark(theme)
+            s.theme = move theme
+        }
+        .SetJobsOpen { open } => {
+            s.jobs_open = open
+        }
+        .SetRouterMode { mode } => {
+            if mode == s.router_mode {
+                return
+            }
+            let begun = set_router_mode(s.workspace_root, s.sites.view_of(), mode)
+            if begun.ok {
+                s.router_mode = mode
+            }
+            track_outcome(mut s, begun, mut cmds)
+        }
+        .TrustRouterCa => {
+            let begun = trust_router_ca(s.workspace_root)
+            track_outcome(mut s, begun, mut cmds)
+        }
+        .RevealWorkspace => {
+            if !reveal_in_finder(s.workspace_root) {
+                show_toast(mut s, "Finder could not show ${s.workspace_root}", false)
+            }
+        }
+        .CopyMcpCommand => {
+            let copied = copy_to_clipboard(s.mcp_command)
+            show_toast(mut s, if copied { "Copied the command" } else { "SiteForge could not copy the command" }, copied)
+        }
+        .SendTestNotification => {
+            notify_mac("SiteForge", "${count_running(s.sites.view_of())} of ${s.sites.len()} sites running.")
+            s.status_banner = "Notification sent"
+        }
+    }
+}

@@ -1,0 +1,78 @@
+namespace siteforge
+
+test "lifecycle_script runs the compose commands of each action" {
+    provide { std.sys.Random.Fixed } {
+        let site = migrate_site(default_sites()[0])
+        let start = lifecycle_script("/mem/My Sites", site, "start")
+        assert start.contains("docker compose -f '/mem/My Sites/wp-editorial/docker-compose.yml'")
+        assert start.contains("compose up -d --wait")
+        assert start.contains("compose build")
+        assert start.contains("-f '/mem/My Sites/wp-editorial/.siteforge/php/Dockerfile'")
+        assert !start.contains("compose --profile tools down")
+
+        let stop = lifecycle_script("/mem/x", site, "stop")
+        assert stop.contains("compose --profile tools down")
+        assert !stop.contains("compose up")
+
+        assert lifecycle_script("/mem/x", site, "restart").contains("compose stop")
+        assert lifecycle_script("/mem/x", site, "rebuild").contains("--force-recreate")
+    }
+}
+
+test "a start writes the site's files, or leaves the password change to the script" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/prepare"
+        let site = migrate_site(default_sites()[0])
+        let layout = compute_site_layout(root, site)
+        let (no_docker, why) = prepare_lifecycle(root, site, "start")
+        assert !no_docker
+        assert why.contains("Docker is not installed")
+
+        std.sys.Fs.make_dir_all("/usr/local/bin")?
+        std.sys.write_text("/usr/local/bin/docker", "")?
+        let (ok, script) = prepare_lifecycle(root, site, "start")
+        assert ok
+        assert script == lifecycle_script_with(root, site, "start", "", start_address_lines(root, site, "standard"))
+        assert script.contains("check_router_ports")
+        assert path_exists(layout.config_file)
+
+        let old = "services:\n  db:\n    image: mysql:8.4\n"
+        std.sys.write_text(layout.config_file, old)?
+        let (old_ok, old_script) = prepare_lifecycle(root, site, "start")
+        assert old_ok
+        assert old_script.contains("ALTER USER")
+        assert old_script.contains(COMPOSE_HEADER)
+        assert std.sys.Fs.read_text(layout.config_file)? == old
+    }
+}
+
+test "delete_script removes containers before files, and touches Docker only when it is installed" {
+    provide { std.sys.Random.Fixed } {
+        let site = migrate_site(default_sites()[0])
+        let script = delete_script("/mem/My Sites", site, true)
+        let down = script.find("compose --profile tools down -v")?
+        let rm = script.find("rm -rf -- '/mem/My Sites/wp-editorial'")?
+        assert down < rm
+        assert !delete_script("/mem/My Sites", site, false).contains("compose --profile tools down")
+    }
+}
+
+test "parse_port_lines keeps each port once and ignores other lines" {
+    assert parse_port_lines("10000\n10024\n10000\n*\n\nDocker took too long and was stopped") == [10000, 10024]
+    assert parse_port_lines("").is_empty()
+}
+
+test "a start checks the site's saved ports before it touches a container" {
+    provide { std.sys.Random.Fixed } {
+        let site = migrate_site(default_sites()[0])
+        site.tools_port = 10020
+        for action in ["start", "restart", "rebuild"] {
+            let script = lifecycle_script("/mem/x", site, action)
+            let check = script.find("for p in 10000 10001; do")?
+            assert check < script.find("compose up -d")?
+            // The database browser is not part of a start
+            assert !script.contains("10020")
+        }
+        assert !lifecycle_script("/mem/x", site, "stop").contains("for p in")
+    }
+}

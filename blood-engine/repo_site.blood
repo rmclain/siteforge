@@ -1,0 +1,273 @@
+namespace siteforge
+
+const WP_CONTENT: str = "/var/www/html/wp-content"
+
+/// The folder of the site that holds the clone. "app" is where the containers of these stacks
+/// already look; WordPress and static sites mount parts of "repo" instead.
+fn repo_folder(stack: str) -> str {
+    if stack == "wordpress" || stack == "static" { "repo" } else { "app" }
+}
+
+/// Where a plugin, theme or static project goes in the web container; .None for other kinds.
+fn single_mount_target(repo: SiteRepo) -> Option<str> {
+    if repo.kind == "wp-plugin" {
+        .Some("${WP_CONTENT}/plugins/${repo.slug}")
+    } else if repo.kind == "wp-theme" {
+        .Some("${WP_CONTENT}/themes/${repo.slug}")
+    } else if repo.kind == "static" {
+        .Some("/usr/share/caddy")
+    } else {
+        .None
+    }
+}
+
+/// Whether the site runs the image that the Dockerfile of its repository builds. The code is in
+/// that image, so the site has no mount and shows a change only after a new build.
+fn runs_own_dockerfile(site: Site) -> bool {
+    if site.repo is .Some(repo) { repo.kind == "docker" } else { false }
+}
+
+/// The parts of the clone that the site's containers mount, as they are on disk now. Compose
+/// follows a symbolic link on the Mac, so links are left out. Before the clone is in its place,
+/// these are the mounts saved in the site.
+pub fn repo_mounts(root_dir: str, site: Site) -> Vec<RepoMount> needs { std.sys.Fs } {
+    let mounts: Vec<RepoMount> = []
+    let .Some(repo) = site.repo else {
+        return mounts
+    }
+    let clone_dir = std.path.join(std.path.join(root_dir, site.id), repo.folder)
+    if !path_exists(clone_dir) {
+        return repo.mounts.clone()
+    }
+    if single_mount_target(repo) is .Some(target) {
+        if repo_path(clone_dir, repo.subdir).is_some() {
+            mounts.push(RepoMount { from: repo_join(repo.folder, repo.subdir), to: target })
+        }
+        return mounts
+    }
+    if repo.kind != "wp-content" {
+        return mounts
+    }
+    for group in ["plugins", "themes", "mu-plugins"] {
+        let dir = repo_join(repo.subdir, group)
+        let names = repo_names(clone_dir, dir, std.sys.FileKind.Dir)
+        if group == "mu-plugins" {
+            for name in repo_names(clone_dir, dir, std.sys.FileKind.File) {
+                // SiteForge writes its own file there
+                if !LOGIN_PLUGIN.ends_with("/${name}") {
+                    names.push(name.clone())
+                }
+            }
+        }
+        for name in names {
+            if folder_slug(name) == name {
+                mounts.push(RepoMount { from: repo_join(repo.folder, repo_join(dir, name)), to: "${WP_CONTENT}/${group}/${name}" })
+            }
+        }
+    }
+    mounts
+}
+
+/// `site` with the mounts its clone needs now, for writing its compose file.
+fn with_current_mounts(root_dir: str, site: Site) -> Site needs { std.sys.Fs } {
+    let current = site.clone()
+    if site.repo is .Some(repo) {
+        let updated = repo.clone()
+        updated.mounts = repo_mounts(root_dir, site)
+        current.repo = .Some(updated)
+    }
+    current
+}
+
+/// Builds the site of a project found in a cloned repository, or returns every reason it cannot
+/// be built. It writes nothing: place_repo then moves the clone into the site's folder.
+pub fn build_repo_site(sites: [Site], req: NewSiteRequest, project: RepoProject, full_name: str, branch: str, root_dir: str, listening: [u64]) -> (Option<Site>, Vec<str>) needs { std.sys.Random } {
+    let wanted = req.clone()
+    wanted.blueprint_id = project.blueprint.id.clone()
+    let (made, errors) = build_new_site(sites, wanted, [project.blueprint.clone()], root_dir, listening)
+    let .Some(site) = made else {
+        return (.None, move errors)
+    }
+    let repo = SiteRepo {
+        full_name: full_name.clone()
+        branch: branch.clone()
+        folder: repo_folder(site.stack)
+        subdir: project.subdir.clone()
+        kind: project.kind.clone()
+        slug: project.slug.clone()
+        parent_theme: project.parent_theme.clone()
+        required_plugins: project.required_plugins.clone()
+    }
+    if single_mount_target(repo) is .Some(target) {
+        // Compose separates the two sides of a mount with a colon
+        if repo.subdir.contains(":") {
+            return (.None, ["Docker cannot use the folder '${repo.subdir}' of ${full_name}, because its name has a colon"])
+        }
+        repo.mounts.push(RepoMount { from: repo_join(repo.folder, repo.subdir), to: target })
+    }
+    site.blueprint_id = ""
+    if !project.app_version.is_empty() {
+        site.app_version = project.app_version.clone()
+    }
+    // The scaffold of other stacks creates a project, and the clone already is one
+    if site.stack != "custom" {
+        site.scaffold = []
+    }
+    site.repo = .Some(repo)
+    if runs_own_dockerfile(site) {
+        site.image = "${custom_image_name(site)}:repo"
+    }
+    (.Some(move site), [])
+}
+
+/// Moves the clone at `checkout` into the folder of the site. Returns why it could not, and then
+/// the clone is still where it was.
+pub fn place_repo(root_dir: str, site: Site, checkout: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(repo) = site.repo else {
+        return .Some("${site.name} has no repository")
+    }
+    if !path_exists(checkout) {
+        return .Some("The clone of ${repo.full_name} is gone. Import it again")
+    }
+    let site_root = std.path.join(root_dir, site.id)
+    let target = std.path.join(site_root, repo.folder)
+    if path_exists(target) {
+        let is_free = try {
+            std.sys.Fs.stat(target)?.kind == std.sys.FileKind.Dir && std.sys.Fs.list(target)?.is_empty()
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !is_free {
+            return .Some("${target} already has files, so the repository was not put there")
+        }
+    }
+    try {
+        std.sys.Fs.make_dir_all(site_root)?
+        std.sys.Fs.rename(checkout, target)?
+        .None
+    } catch {
+        std.sys.IoError { .. } => .Some("Could not move the clone of ${repo.full_name} to ${target}")
+    }
+}
+
+/// Puts the clone at `checkout` into the folder of a site from build_repo_site, writes the site's
+/// files and saves the site. Returns the saved site, or what went wrong after moving the clone
+/// back, so that it can be tried again.
+pub fn add_repo_site(root_dir: str, site: Site, checkout: str) -> Result<Site, str> needs { std.sys.Fs, std.sys.Random } {
+    if place_repo(root_dir, site, checkout) is .Some(problem) {
+        return .Err(problem)
+    }
+    let ready = with_current_mounts(root_dir, site)
+    let written = scaffold_site_on_disk(root_dir, ready)
+    if written.ok && add_site(root_dir, ready) {
+        return .Ok(ready)
+    }
+    let problem = if written.ok { "SiteForge could not save ${site.name} in ${registry_file_path(root_dir)}" } else { written.message.clone() }
+    let placed = compute_site_layout(root_dir, site).site_root
+    if site.repo is .Some(repo) {
+        placed = std.path.join(placed, repo.folder)
+    }
+    try {
+        std.sys.Fs.rename(placed, checkout)?
+        .Err(problem)
+    } catch {
+        std.sys.IoError { .. } => .Err("${problem}. The clone is in ${placed} now")
+    }
+}
+
+/// The branch a clone has checked out, or "" when it is on a single commit.
+fn checked_out_branch(checkout: str) -> str needs { std.sys.Fs } {
+    let head = (repo_text(checkout, ".git/HEAD") ?? "").trim()
+    let mark = "ref: refs/heads/"
+    if head.starts_with(mark) { head[mark.len()..head.len()].clone() } else { "" }
+}
+
+/// Makes a site of a repository that is already cloned on this Mac, from the first project found
+/// in it. The clone moves into the site's folder.
+pub fn import_cloned_folder(root_dir: str, sites: [Site], checkout: str, repo_ref: str, listening: [u64]) -> Result<Site, str> needs { std.sys.Fs, std.sys.Random } {
+    let full_name = match parse_repo_ref(repo_ref) {
+        .Ok(name) => name.clone()
+        .Err(problem) => return .Err(problem.clone())
+    }
+    // Anything else, such as a home folder, must not be moved
+    if repo_text(checkout, ".git/HEAD").is_none() {
+        return .Err("'${checkout}' is not a cloned repository")
+    }
+    let parts = full_name.split("/")
+    let projects = detect_repo_projects(checkout, parts[1])
+    if projects.is_empty() {
+        return .Err("SiteForge does not recognise a project in ${full_name}")
+    }
+    let (made, errors) = build_repo_site(sites, NewSiteRequest { name: parts[1].clone() }, projects[0], full_name, checked_out_branch(checkout), root_dir, listening)
+    let .Some(site) = made else {
+        return .Err(std.text.join(errors, "; "))
+    }
+    add_repo_site(root_dir, site, checkout)
+}
+
+/// The volume lines of the clone's parts.
+fn repo_volumes(site: Site) -> str {
+    let out = ""
+    if site.repo is .Some(repo) {
+        for m in repo.mounts {
+            out.push("      - ${yaml_str("./${m.from}:${m.to}")}\n")
+        }
+    }
+    out
+}
+
+/// Shell command that gives a cloned project a .env from its example, or "" for other sites. It
+/// runs in the container, where a link in the repository cannot lead to the person's files, and
+/// it never keeps the app from starting.
+fn repo_env_step(site: Site) -> str {
+    let .Some(repo) = site.repo else {
+        return ""
+    }
+    let file = shell_quote(repo_join(repo.subdir, ".env"))
+    let example = shell_quote(repo_join(repo.subdir, ".env.example"))
+    "{ [ -e ${file} ] || [ -L ${file} ] || [ ! -f ${example} ] || cp ${example} ${file} || :; }"
+}
+
+/// compute_site_layout for a site made from a repository.
+fn repo_layout(root_dir: str, site: Site, repo: SiteRepo) -> SiteLayout {
+    let site_root = std.path.join(root_dir, site.id)
+    let project = repo_join(repo.folder, repo.subdir)
+    let project_dir = std.path.join(site_root, project)
+    let origin = "This site is a clone of ${repo.full_name}, branch ${repo.branch}, in ${repo.folder}/."
+    let public_dir = project_dir.clone()
+    let secondary = project_dir.clone()
+    let guide = ""
+    if site.stack == "wordpress" {
+        public_dir = std.path.join(site_root, "app/public")
+        secondary = std.path.join(site_root, "app/public/wp-content/plugins")
+        let place = if repo.kind == "wp-theme" {
+            "as wp-content/themes/${repo.slug}"
+        } else if repo.kind == "wp-plugin" {
+            "as wp-content/plugins/${repo.slug}"
+        } else {
+            "as the plugins, themes and mu-plugins of wp-content. Rebuild the site after adding a new one"
+        }
+        guide = "Edit the code in ${project}/, which WordPress sees ${place}. app/public holds WordPress itself, which is not part of the repository."
+    } else if runs_own_dockerfile(site) {
+        guide = "Edit the code in ${project}/. The site runs the image that ${project}/Dockerfile builds, and the container does not see the folder: after a change, rebuild the site (action rebuild) to show it."
+    } else if site.stack == "static" {
+        guide = "Edit the pages in ${project}/, which is the folder the web server serves."
+    } else {
+        if site.stack == "laravel" || site.stack == "symfony" || site.stack == "nextjs" {
+            public_dir = std.path.join(project_dir, "public")
+        }
+        let mount = if site.stack == "custom" { site.mount.clone() } else { "/app" }
+        guide = "The project is in ${project}/, and the container sees ${repo.folder}/ as ${mount}. Follow the layout the project already has."
+    }
+    SiteLayout {
+        site_id: site.id.clone()
+        stack: site.stack.clone()
+        site_root: site_root
+        public_dir: public_dir
+        primary_code_dir: project_dir
+        secondary_code_dir: secondary
+        config_file: std.path.join(site_root, "docker-compose.yml")
+        metadata_file: std.path.join(site_root, "siteforge.json")
+        agent_instructions: "${origin} ${guide}"
+    }
+}

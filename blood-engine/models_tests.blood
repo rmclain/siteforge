@@ -1,0 +1,88 @@
+namespace siteforge
+
+test "port allocator follows Local base 10000 and skips blacklisted port 10080" {
+    let used: Vec<u64> = [10000, 10001, 10079]
+    assert allocate_next_port(used.view_of(), 10000) == 10002
+    assert allocate_next_port(used.view_of(), 10079) == 10081
+
+    let sites = default_sites()
+    assert detect_port_conflicts(sites.view_of()).len() == 0
+}
+
+test "unique_site_id slugifies and avoids collisions" {
+    let sites = default_sites()
+    sites[0].id = "blog"
+    let one = sites.slice(0, 1)
+    assert unique_site_id(one.view_of(), "Blog") == "blog-2"
+    let none: Vec<Site> = []
+    assert unique_site_id(none.view_of(), "My  Site!") == "my-site"
+    assert unique_site_id(none.view_of(), "--Hi--there--") == "hi-there"
+    assert unique_site_id(none.view_of(), "!!!") == "site"
+    sites[1].id = "blog-2"
+    assert unique_site_id(sites.view_of(), "blog") == "blog-3"
+}
+
+test "validate_domain rejects bad and duplicate domains" {
+    let sites = default_sites()
+    let taken = sites[0].domain.clone()
+    let own = sites[0].id.clone()
+    assert validate_domain(sites.view_of(), "", "").is_some()
+    assert validate_domain(sites.view_of(), "bad domain", "").is_some()
+    assert validate_domain(sites.view_of(), "nodot", "").is_some()
+    assert validate_domain(sites.view_of(), "Caps.local", "").is_some()
+    assert validate_domain(sites.view_of(), taken, "").is_some()
+    assert validate_domain(sites.view_of(), taken, own).is_none()
+    assert validate_domain(sites.view_of(), "fresh-site.local", "").is_none()
+}
+
+test "migrate_site turns old labels into ids and named ports" {
+    provide { std.sys.Random.Fixed } {
+        let old = default_sites()
+        let wp = migrate_site(old[0])
+        assert wp.runtime_version == "8.3"
+        assert wp.web_server == "apache"
+        assert wp.db_engine == "mysql"
+        assert wp.ports.len() == 2
+        assert wp.ports[0].name == "web"
+        assert wp.ports[0].host_port == 10000
+        assert wp.ports[0].container_port == 80
+        assert wp.ports[0].primary
+        assert wp.ports[1].name == "mail"
+        assert wp.ports[1].host_port == 10001
+        assert wp.schema_version == 2
+        assert wp.db_password.len() == 16
+        assert wp.admin_password.len() == 16
+        assert migrate_site(wp) == wp
+
+        let laravel = migrate_site(old[1])
+        assert laravel.web_server == "frankenphp"
+        assert laravel.db_engine == "postgres"
+        assert migrate_site(old[2]).db_engine == "mariadb"
+        let next = migrate_site(old[3])
+        assert next.runtime_version == "22"
+        assert next.web_server == ""
+        assert next.ports[0].container_port == 3000
+        assert !next.same_port
+
+        // The longer labels the old blueprints saved
+        old[0].web_server = "Nginx 1.26.1"
+        old[0].runtime_version = "PHP 8.3 + Node 22"
+        assert migrate_site(old[0]).web_server == "nginx"
+        assert bare_runtime_version("PHP 8.2.29") == "8.2"
+        assert bare_runtime_version("Node 22.12") == "22"
+        assert component_id("None") == "none"
+        old[1].web_server = "Caddy 2.9"
+        assert migrate_site(old[1]).web_server == "frankenphp"
+    }
+}
+
+test "port conflicts cover every named port" {
+    provide { std.sys.Random.Fixed } {
+        let sites = default_sites()
+        sites[0] = migrate_site(sites[0])
+        sites[1] = migrate_site(sites[1])
+        assert detect_port_conflicts(sites.view_of()).len() == 0
+        sites[1].ports.push(SitePort { name: "api", host_port: 10000, container_port: 8000, protocol: "http", primary: false, path: "/" })
+        assert detect_port_conflicts(sites.view_of()) == [10000]
+    }
+}

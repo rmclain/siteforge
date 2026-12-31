@@ -1,0 +1,182 @@
+namespace siteforge
+
+/// A new site as SiteForge would create it, or a failed test.
+fn made_site(req: NewSiteRequest, blueprints: [Blueprint]) -> Site needs { std.sys.Random } {
+    let none: Vec<Site> = []
+    let (made, errors) = build_new_site(none.view_of(), req, blueprints, "/ws", [])
+    assert errors.len() == 0
+    made ?? default_sites()[0].clone()
+}
+
+fn file_body(site: Site, rel_path: str) -> str {
+    for f in generate_stack_files(site, "standard") {
+        if f.rel_path == rel_path {
+            return f.body.clone()
+        }
+    }
+    ""
+}
+
+test "wordpress compose follows the web server, PHP version, database and Xdebug" {
+    provide { std.sys.Random.Fixed } {
+        let site = made_site(NewSiteRequest { name: "Blog", stack: "wordpress", runtime_version: "8.1", db_engine: "mariadb" }, [])
+        let yaml = generate_compose_yaml(site)
+        assert yaml.contains("wordpress:6.7-php8.1-fpm")
+        assert yaml.contains("nginx:1.27-alpine")
+        assert yaml.contains("mariadb:10.11")
+        assert yaml.contains("wordpress:cli-php8.1")
+        assert yaml.contains("siteforge.site: \"blog\"")
+        assert yaml.contains(site.db_password)
+        assert !yaml.contains("MYSQL_ROOT_PASSWORD: root")
+        assert !yaml.contains("PASSWORD: \"root\"")
+        assert file_body(site, ".siteforge/nginx.conf").contains("fastcgi_pass php:9000;")
+        assert file_body(site, ".siteforge/nginx.conf").contains("try_files $$uri $$uri/ /index.php?$$args;")
+        assert file_body(site, ".siteforge/php/siteforge.ini").contains("--host=mailpit --port=1025")
+        assert file_body(site, ".siteforge/php/Dockerfile").contains("FROM wordpress:6.7-php8.1-fpm\n")
+        assert !file_body(site, ".siteforge/php/Dockerfile").contains("xdebug")
+
+        site.web_server = "apache"
+        site.xdebug_enabled = true
+        site.app_version = "latest"
+        let apache = generate_compose_yaml(site)
+        assert apache.contains("siteforge/wordpress:php8.1-apache-xdebug")
+        assert !apache.contains("nginx")
+        assert file_body(site, ".siteforge/nginx.conf").is_empty()
+        assert file_body(site, ".siteforge/php/Dockerfile").contains("pecl install xdebug")
+    }
+}
+
+test "php sites get an app.env that matches their database and services" {
+    provide { std.sys.Random.Fixed } {
+        let site = made_site(NewSiteRequest { name: "Api", stack: "laravel", db_engine: "mysql", extra_services: ["redis"] }, [])
+        let yaml = generate_compose_yaml(site)
+        assert file_body(site, ".siteforge/php/Dockerfile").contains("FROM dunglas/frankenphp:1-php8.4\n")
+        assert yaml.contains("mysql:8.4")
+        assert yaml.contains("redis:7-alpine")
+        let env = file_body(site, ".siteforge/app.env")
+        for line in ["DB_CONNECTION=mysql", "DB_HOST=db", "DB_PASSWORD=${site.db_password}", "MAIL_HOST=mailpit", "MAIL_PORT=1025", "REDIS_HOST=redis", "APP_URL=https://api.localhost"] {
+            assert env.contains("${line}\n")
+        }
+        // Another engine never starts on this one's files
+        assert yaml.contains("mysql_data:/var/lib/mysql")
+        site.db_engine = "postgres"
+        assert generate_compose_yaml(site).contains("db_data:/var/lib/postgresql/data")
+    }
+}
+
+test "a PHP site of a repository has a setup service with PHP and Node" {
+    provide { std.sys.Random.Fixed } {
+        let site = made_site(NewSiteRequest { name: "Shop", stack: "laravel" }, [])
+        let plain = generate_compose_yaml(site)
+        assert !plain.contains("  setup:\n")
+        assert !plain.contains("target:")
+        assert !file_body(site, ".siteforge/php/Dockerfile").contains("node")
+
+        site.repo = .Some(SiteRepo { full_name: "acme/shop", branch: "main", folder: "app", subdir: "", kind: "laravel", slug: "shop" })
+        let yaml = generate_compose_yaml(site)
+        // A start builds and runs only the app; the image with Node waits for the install
+        assert yaml.contains("      target: app\n")
+        let setup = yaml[yaml.find("  setup:\n")?..yaml.len()]
+        assert setup.contains("siteforge/frankenphp-node:22-php8.4")
+        assert setup.contains("      target: setup\n")
+        assert setup.contains("    profiles: [\"tools\"]\n")
+        assert setup.contains("      - ./app:/app\n")
+        let dockerfile = file_body(site, ".siteforge/php/Dockerfile")
+        assert dockerfile.contains("FROM dunglas/frankenphp:1-php8.4 AS app\n")
+        assert dockerfile.contains("\nFROM app AS setup\n")
+        site.xdebug_enabled = true
+        assert generate_compose_yaml(site).contains("siteforge/frankenphp-node:22-php8.4-xdebug")
+    }
+}
+
+test "node sites listen on their host port inside the container too" {
+    provide { std.sys.Random.Fixed } {
+        let vite = made_site(NewSiteRequest { name: "App", stack: "vite" }, [])
+        vite.port = 10010
+        vite.ports[0].host_port = 10010
+        let yaml = generate_compose_yaml(vite)
+        assert yaml.contains("\"10010:10010\"")
+        assert yaml.contains("npm install; fi && npx vite --host 0.0.0.0 --port 10010 --strictPort")
+        assert yaml.contains("node:22-bookworm-slim")
+        assert yaml.contains("node_modules_22:/app/node_modules")
+        assert yaml.contains("PORT: \"10010\"")
+
+        let express = generate_compose_yaml(made_site(NewSiteRequest { name: "Api", stack: "express", db_engine: "mongodb" }, []))
+        assert express.contains("mongo:7")
+        assert express.contains("MONGODB_URI")
+        assert express.contains("mongo-express")
+        assert !express.contains("adminer")
+
+        let next = generate_compose_yaml(made_site(NewSiteRequest { name: "Docs", stack: "nextjs", db_engine: "none" }, []))
+        assert !next.contains("  db:")
+        assert !next.contains("DATABASE_URL")
+        assert !next.contains("adminer")
+    }
+}
+
+test "a migrated Next.js site keeps its fixed container port and its command" {
+    provide { std.sys.Random.Fixed } {
+        let yaml = generate_compose_yaml(migrate_site(default_sites()[3]))
+        assert yaml.contains("\"10006:3000\"")
+        assert yaml.contains("[\"sh\", \"-c\", \"node server.mjs\"]")
+        assert yaml.contains("PORT: \"3000\"")
+        assert yaml.contains("db_data:/var/lib/postgresql/data")
+    }
+}
+
+test "custom sites run their blueprint's image, command, mount and ports" {
+    provide { std.sys.Random.Fixed } {
+        let bp = Blueprint {
+            id: "bp-fastapi"
+            name: "FastAPI"
+            category: "Custom"
+            stack: "custom"
+            description: "FastAPI"
+            image: "python:3.13-slim"
+            dev_command: "uvicorn main:app --host 0.0.0.0 --port {port}"
+            ports: [PortSpec { name: "docs", container_port: 9000 }, PortSpec { name: "web", container_port: 8000, primary: true }]
+            env: [ActionArg { key: "HOST", value: "::" }, ActionArg { key: "GREETING", value: "say \"hi\" for $$5" }]
+            mount: "/srv/app"
+            db_engine: "postgres"
+        }
+        let site = made_site(NewSiteRequest { name: "Fast", blueprint_id: "bp-fastapi" }, [bp])
+        let yaml = generate_compose_yaml(site)
+        assert yaml.contains("python:3.13-slim")
+        assert yaml.contains("[\"sh\", \"-c\", \"uvicorn main:app --host 0.0.0.0 --port 10001\"]")
+        assert yaml.contains("\"10000:9000\"")
+        assert yaml.contains("\"10001:10001\"")
+        assert yaml.contains("./app:/srv/app")
+        assert yaml.contains("DATABASE_URL: \"postgresql://postgres:")
+        // The site's own value replaces the generated one, and $ survives compose
+        assert yaml.contains("HOST: \"::\"")
+        assert !yaml.contains("      HOST: \"0.0.0.0\"")
+        assert yaml.contains("GREETING: \"say \\\"hi\\\" for $$$$5\"")
+    }
+}
+
+test "placeholders are filled once, each as one shell word" {
+    let site = default_sites()[0].clone()
+    site.name = "It's {port}; rm -rf /"
+    site.template = "react-ts"
+    assert fill_command("make {name} --t {template} {other} {", site) == "make 'It'\\''s {port}; rm -rf /' --t react-ts {other} {"
+    assert shell_quote("") == "''"
+}
+
+test "every stack in the catalog has a compose file" {
+    provide { std.sys.Random.Fixed } {
+        for spec in stack_specs() {
+            let req = if spec.id == "custom" {
+                NewSiteRequest { name: "Site", blueprint_id: "bp-django" }
+            } else if spec.id == "node" {
+                NewSiteRequest { name: "Site", blueprint_id: "bp-node" }
+            } else {
+                NewSiteRequest { name: "Site", stack: spec.id.clone() }
+            }
+            let yaml = generate_compose_yaml(made_site(req, [django_blueprint(), Blueprint { id: "bp-node", name: "Node", stack: "node" }]))
+            assert yaml.starts_with(COMPOSE_HEADER)
+            assert yaml.contains("mailpit")
+            assert yaml.contains("container_name: \"sf-site\"")
+            assert yaml.contains("\"10000:")
+        }
+    }
+}

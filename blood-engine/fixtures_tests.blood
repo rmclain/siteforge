@@ -1,0 +1,120 @@
+namespace siteforge
+
+/// Sample sites for tests only; a fresh workspace starts empty.
+fn default_sites() -> Vec<Site> {
+    let sites: Vec<Site> = []
+    sites.push(Site {
+        id: "wp-editorial"
+        name: "Editorial Studio"
+        domain: "editorial.local"
+        stack: "wordpress"
+        app_version: "6.7"
+        status: "stopped"
+        web_server: "Apache 2.4"
+        runtime_version: "PHP 8.3"
+        db_engine: "MySQL"
+        db_version: "8.4.0"
+        port: 10000
+        mailpit_port: 10001
+        ssl_enabled: true
+        xdebug_enabled: false
+        mcp_enabled: true
+        auto_start: true
+        container_id: "sf-wp-editorial"
+        path: "~/SiteForge/wp-editorial"
+        memory_mb: 1024
+        cpu_cores: 2
+    })
+    sites.push(Site {
+        id: "laravel-billing"
+        name: "Billing API"
+        domain: "billing.local"
+        stack: "laravel"
+        app_version: "11"
+        status: "stopped"
+        web_server: "FrankenPHP"
+        runtime_version: "PHP 8.4"
+        db_engine: "PostgreSQL"
+        db_version: "16.6"
+        port: 10002
+        mailpit_port: 10003
+        ssl_enabled: true
+        xdebug_enabled: true
+        mcp_enabled: true
+        auto_start: true
+        container_id: "sf-laravel-billing"
+        path: "~/SiteForge/laravel-billing"
+        memory_mb: 2048
+        cpu_cores: 4
+    })
+    sites.push(Site {
+        id: "wp-commerce"
+        name: "Storefront Pro"
+        domain: "storefront.local"
+        stack: "wordpress"
+        app_version: "6.6"
+        status: "stopped"
+        web_server: "Apache 2.4"
+        runtime_version: "PHP 8.2"
+        db_engine: "MariaDB"
+        db_version: "10.11.18"
+        port: 10004
+        mailpit_port: 10005
+        ssl_enabled: true
+        xdebug_enabled: false
+        mcp_enabled: true
+        auto_start: false
+        container_id: "sf-wp-commerce"
+        path: "~/SiteForge/wp-commerce"
+        memory_mb: 1536
+        cpu_cores: 2
+    })
+    sites.push(Site {
+        id: "next-docs"
+        name: "Developer Portal"
+        domain: "docs.local"
+        stack: "nextjs"
+        app_version: "15"
+        status: "stopped"
+        web_server: "Node"
+        runtime_version: "Node 22"
+        db_engine: "PostgreSQL"
+        db_version: "16.6"
+        port: 10006
+        mailpit_port: 10007
+        ssl_enabled: true
+        xdebug_enabled: false
+        mcp_enabled: true
+        auto_start: true
+        container_id: "sf-next-docs"
+        path: "~/SiteForge/next-docs"
+        memory_mb: 1024
+        cpu_cores: 2
+    })
+    sites
+}
+
+/// A custom-stack blueprint with two ports, as an MCP client would define it.
+fn django_blueprint() -> Blueprint {
+    Blueprint {
+        id: "bp-django"
+        name: "Django"
+        category: "Custom"
+        stack: "custom"
+        description: "Django with an API"
+        runtime_version: "3.13"
+        image: "python:3.13-slim"
+        dev_command: "python manage.py runserver 0.0.0.0:{port}"
+        ports: [PortSpec { name: "web", container_port: 5173 }, PortSpec { name: "api", container_port: 8000 }]
+        env: [ActionArg { key: "DEBUG", value: "1" }]
+        admin_path: "/admin/"
+    }
+}
+
+/// Saves the site as it is, whatever the registry holds. False when it holds no such site.
+fn save_site(root: str, site: Site) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let .Some(found) = find_site((read_registry(root) ?? []).view_of(), site.id) else {
+        return false
+    }
+    save_changes(root, found, site)
+}

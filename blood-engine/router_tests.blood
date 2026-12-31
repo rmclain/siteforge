@@ -1,0 +1,124 @@
+namespace siteforge
+
+fn two_sites() -> Vec<Site> needs { std.sys.Random } {
+    let shop = migrate_site(default_sites()[0])
+    let docs = migrate_site(default_sites()[1])
+    docs.ssl_enabled = false
+    [shop, docs]
+}
+
+test "build_caddyfile has one block for each site, with a certificate only for HTTPS" {
+    provide { std.sys.Random.Fixed } {
+        let sites = two_sites()
+        let text = build_caddyfile(sites.view_of())
+        assert text.contains("\n${sites[0].domain} {\n\ttls internal\n\treverse_proxy host.docker.internal:${sites[0].port}\n}\n")
+        assert text.contains("\nhttp://${sites[1].domain} {\n\treverse_proxy host.docker.internal:${sites[1].port}\n}\n")
+        assert text.split("tls internal").len() == 2
+
+        // One block that Caddy refuses would take every site down
+        sites[1].domain = "bad domain {"
+        sites.push(sites[0].clone())
+        let safe = build_caddyfile(sites.view_of())
+        assert !safe.contains("bad domain")
+        assert safe.split("reverse_proxy").len() == 2
+    }
+}
+
+test "site_url follows the router mode and the SSL setting" {
+    provide { std.sys.Random.Fixed } {
+        let sites = two_sites()
+        assert site_url(sites[0], "standard") == "https://${sites[0].domain}"
+        assert site_url(sites[1], "standard") == "http://${sites[1].domain}"
+        assert site_url(sites[0], "localhost") == "http://127.0.0.1:${sites[0].port}"
+        // Its subdomains only work on localhost
+        sites[0].post_install.push("multisite-init")
+        assert site_url(sites[0], "standard") == "http://localhost:${sites[0].port}"
+    }
+}
+
+test "AppSettings survive a restart, and a missing or broken file gives the defaults" {
+    provide { std.sys.MemFs } {
+        let root = "/mem/settings"
+        assert load_settings(root) == AppSettings {}
+        let chosen = AppSettings { router_mode: "localhost", theme: "light" }
+        assert save_settings(root, chosen)
+        assert load_settings(root) == chosen
+        assert write_file("${root}/settings.json", "{broken")
+        assert load_settings(root) == AppSettings {}
+    }
+}
+
+test "apps get the site's address, and the router follows the registry" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/router-files"
+        let sites = two_sites()
+        assert save_site_registry(root, sites.view_of())
+        assert (read_file("${root}/.siteforge/router/Caddyfile") ?? "") == build_caddyfile(sites.view_of())
+
+        let ghost = sites[0].clone()
+        ghost.stack = "ghost"
+        for f in generate_stack_files(ghost, "standard") {
+            if f.rel_path == ".siteforge/app.env" {
+                assert f.body.contains("\nurl=https://${ghost.domain}\n")
+            }
+        }
+        assert php_app_env(sites[1], "localhost").contains("APP_URL=http://127.0.0.1:${sites[1].port}\n")
+        assert install_script(root, sites[0], "standard").contains("--url=https://${sites[0].domain} ")
+    }
+}
+
+test "toggle-ssl and set-domain change the site and move WordPress to the new address" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/router-actions"
+        std.sys.Fs.make_dir_all("/usr/local/bin")?
+        std.sys.write_text("/usr/local/bin/docker", "")?
+        let sites = two_sites()
+        sites[0].installed = true
+        assert save_site_registry(root, sites.view_of())
+        let site = sites[0].clone()
+
+        let out = run_site_action(root, mut site, "toggle-ssl", [])
+        assert out.ok
+        assert out.site_changed
+        assert !site.ssl_enabled
+        assert (read_file("${root}/.siteforge/router/Caddyfile") ?? "").contains("http://${site.domain} {")
+        let .Some(job) = out.job else {
+            assert false
+            return
+        }
+        let script = read_file(job_file(root, job.id, "sh")) ?? ""
+        assert script.contains("url=http://${site.domain}\n")
+        assert script.contains("wp search-replace")
+        assert script.contains("check_router_ports")
+
+        // No other site's domain, and nothing that is not a domain
+        let other = sites[1].clone()
+        let taken = run_site_action(root, mut other, "set-domain", [ActionArg { key: "domain", value: site.domain.clone() }])
+        assert !taken.ok
+        assert other == sites[1]
+        assert run_site_action(root, mut other, "set-domain", [ActionArg { key: "domain", value: "new.local" }]).ok
+        assert other.domain == "new.local"
+    }
+}
+
+test "without the router a site is not opened on its domain, and localhost mode needs none" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/router-open"
+        let sites = two_sites()
+        match open_address(root, sites[0]) {
+            .Ok(_url) => assert false
+            .Err(problem) => assert problem.contains("localhost mode")
+        }
+        assert !set_router_mode(root, sites.view_of(), "other").ok
+        assert set_router_mode(root, sites.view_of(), "localhost").ok
+        assert load_settings(root).router_mode == "localhost"
+        assert open_address(root, sites[0]) is .Ok(_)
+    }
+}
+
+test "trust-ca starts the router first, so that a taken port is what it reports" {
+    let script = trust_script("/mem/trust")
+    let checks = script.find("\ncheck_router_ports\n") catch { std.NotFound { .. } => script.len() }
+    let copies = script.find("docker cp") catch { std.NotFound { .. } => 0u64 }
+    assert checks < copies
+}

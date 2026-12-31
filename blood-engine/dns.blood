@@ -25,12 +25,20 @@ pub struct DnsValidationReport {
     pub setup_command: str
 }
 
-/// Builds the managed /etc/hosts block for all SiteForge local domains (IPv4 + IPv6).
+/// Whether macOS and browsers send this domain to this Mac by themselves, without /etc/hosts.
+pub fn needs_no_hosts_entry(domain: str) -> bool {
+    domain.ends_with(".localhost")
+}
+
+/// Builds the managed /etc/hosts block for the domains that need an entry (IPv4 + IPv6).
 pub fn build_hosts_block(sites: [Site]) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str(HOSTS_START_MARKER)
     out.push_str("\n")
     for s in sites {
+        if needs_no_hosts_entry(s.domain) {
+            continue
+        }
         out.push_str("127.0.0.1 ")
         out.push_str(s.domain)
         out.push_str("\n::1 ")
@@ -62,7 +70,17 @@ fn hosts_has_mapping(lines: [str], ip: str, domain: str) -> bool {
         if line.is_empty() || line.starts_with("#") {
             continue
         }
-        if line.starts_with(ip) && line.contains(domain) {
+        let words: Vec<str> = []
+        for word in line.replace("\t", " ").split(" ") {
+            if word.starts_with("#") {
+                break
+            }
+            if !word.is_empty() {
+                words.push(word.clone())
+            }
+        }
+        // The whole name: shop.local is not in a line with myshop.local
+        if words.len() > 1 && words[0] == ip && words.contains(domain) {
             return true
         }
     }
@@ -78,8 +96,8 @@ pub fn validate_dns_against_hosts(hosts_path: str, hosts_text: str, sites: [Site
     let missing_count: u64 = 0
 
     for s in sites {
-        let v4 = hosts_has_mapping(lines.view_of(), "127.0.0.1", s.domain)
-        let v6 = hosts_has_mapping(lines.view_of(), "::1", s.domain)
+        let v4 = needs_no_hosts_entry(s.domain) || hosts_has_mapping(lines.view_of(), "127.0.0.1", s.domain)
+        let v6 = needs_no_hosts_entry(s.domain) || hosts_has_mapping(lines.view_of(), "::1", s.domain)
         let st = if v4 && v6 {
             valid_count += 1
             "valid"
@@ -174,30 +192,4 @@ pub fn sync_system_dns_with_admin(root_dir: str, sites: [Site]) -> (DnsValidatio
     } else {
         (move updated, false, "Admin permission cancelled — run ${updated.setup_command} to sync manually")
     }
-}
-
-test "local DNS hosts merge and validation passes end-to-end" {
-    let sites = default_sites()
-    let base_hosts = "127.0.0.1 localhost\n::1 localhost\n"
-
-    // Before syncing, all 4 sites are missing
-    let before = validate_dns_against_hosts("/etc/hosts", base_hosts, sites.view_of(), "/tmp/sync.sh")
-    assert !before.all_valid
-    assert before.missing_count == 4
-    assert !before.managed_block_present
-
-    // After merging the SiteForge hosts block, all 4 sites validate IPv4 + IPv6
-    let merged = merge_hosts_block(base_hosts, sites.view_of())
-    assert merged.contains("127.0.0.1 localhost")
-    let after = validate_dns_against_hosts("/etc/hosts", merged, sites.view_of(), "/tmp/sync.sh")
-    assert after.all_valid
-    assert after.valid_count == 4
-    assert after.missing_count == 0
-    assert after.managed_block_present
-
-    // Idempotent second merge preserves existing entries cleanly
-    let merged_again = merge_hosts_block(merged, sites.view_of())
-    let after2 = validate_dns_against_hosts("/etc/hosts", merged_again, sites.view_of(), "/tmp/sync.sh")
-    assert after2.all_valid
-    assert after2.valid_count == 4
 }

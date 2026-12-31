@@ -1,0 +1,345 @@
+namespace siteforge
+
+/// Where the person's and MCP clients' own blueprints are, one JSON file each.
+fn blueprints_dir(root_dir: str) -> str {
+    std.path.join(root_dir, "blueprints")
+}
+
+fn is_builtin_blueprint(id: str) -> bool {
+    for bp in default_blueprints() {
+        if bp.id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Everything wrong with a custom blueprint on its own. Its id becomes a file name.
+fn custom_blueprint_problems(bp: Blueprint) -> Vec<str> {
+    let errors: Vec<str> = []
+    if bp.id.is_empty() || slugify_site_id(bp.id, "") != bp.id {
+        errors.push("id '${bp.id}' may only contain a-z, 0-9 and single '-' between them")
+    } else if is_builtin_blueprint(bp.id) {
+        errors.push("id '${bp.id}' belongs to a built-in blueprint")
+    }
+    if bp.name.trim().is_empty() {
+        errors.push("name is required")
+    }
+    for e in validate_blueprint(bp) {
+        errors.push(e.clone())
+    }
+    errors
+}
+
+fn read_blueprint(path: str) -> Result<Blueprint, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.json.decode<Blueprint>(std.sys.Fs.read_text(path)?)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("could not be read")
+        std.Malformed { .. } => .Err("not a blueprint: the file is not UTF-8 text")
+        std.json.Bad { at, field, expected, .. } => {
+            let place = if field is .Some(name) { " in field '${name}'" } else { "" }
+            .Err("not a blueprint: expected ${expected}${place} at byte ${at}")
+        }
+    }
+}
+
+/// The names of the blueprint files, sorted, or .None when the folder cannot be listed.
+fn blueprint_files(root_dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let dir = blueprints_dir(root_dir)
+    if !path_exists(dir) {
+        return .Some(names)
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    for entry in entries {
+        if entry.name.ends_with(".json") && !entry.name.starts_with(".") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    .Some(names)
+}
+
+/// The file that holds the custom blueprint `id`, also when that file has another name or the
+/// blueprint has other mistakes. `<id>.json` counts even when it cannot be read.
+fn blueprint_file(root_dir: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    for name in blueprint_files(root_dir) ?? [] {
+        if read_blueprint(std.path.join(blueprints_dir(root_dir), name)) is .Ok(bp) {
+            if bp.id == id {
+                return .Some(name.clone())
+            }
+        }
+    }
+    let own = "${id}.json"
+    if path_exists(std.path.join(blueprints_dir(root_dir), own)) { .Some(own) } else { .None }
+}
+
+/// The valid blueprints in `<root>/blueprints/*.json`, and one error for each file that is not.
+pub fn load_custom_blueprints(root_dir: str) -> (Vec<Blueprint>, Vec<str>) needs { std.sys.Fs } {
+    let loaded: Vec<Blueprint> = []
+    let errors: Vec<str> = []
+    let files: Vec<str> = []
+    let .Some(names) = blueprint_files(root_dir) else {
+        return (loaded, ["blueprints: the folder could not be read"])
+    }
+    for name in names {
+        match read_blueprint(std.path.join(blueprints_dir(root_dir), name)) {
+            .Err(why) => errors.push("blueprints/${name}: ${why}")
+            .Ok(found) => {
+                let bp = found.clone()
+                let problems = custom_blueprint_problems(bp)
+                for i in 0..loaded.len() {
+                    if loaded[i].id == bp.id {
+                        problems.push("id '${bp.id}' is already used by blueprints/${files[i]}")
+                    }
+                }
+                if problems.is_empty() {
+                    if bp.category.trim().is_empty() {
+                        bp.category = "Custom"
+                    }
+                    loaded.push(move bp)
+                    files.push(name.clone())
+                } else {
+                    errors.push("blueprints/${name}: ${std.text.join(problems, "; ")}")
+                }
+            }
+        }
+    }
+    (loaded, errors)
+}
+
+/// The built-in blueprints, then the custom ones, and the errors of load_custom_blueprints.
+pub fn all_blueprints(root_dir: str) -> (Vec<Blueprint>, Vec<str>) needs { std.sys.Fs } {
+    let (custom, errors) = load_custom_blueprints(root_dir)
+    let bps = default_blueprints()
+    for bp in custom {
+        bps.push(bp.clone())
+    }
+    (bps, errors)
+}
+
+/// Writes a custom blueprint, by default to `<root>/blueprints/<id>.json`. Returns whether it is
+/// saved, or everything that is wrong. An existing one is only overwritten with `replace`.
+pub fn save_blueprint(root_dir: str, bp: Blueprint, replace: bool) -> (bool, Vec<str>) needs { std.sys.Fs } {
+    let problems = custom_blueprint_problems(bp)
+    if !problems.is_empty() {
+        return (false, problems)
+    }
+    let file = "${bp.id}.json"
+    if blueprint_file(root_dir, bp.id) is .Some(existing) {
+        if !replace {
+            return (false, ["Blueprint '${bp.id}' exists already (blueprints/${existing})"])
+        }
+        file = existing.clone()
+    }
+    let out = bp.clone()
+    if out.category.trim().is_empty() {
+        out.category = "Custom"
+    }
+    let json = std.json.encode(out)
+    let body = std.json.format_pretty(json) catch { std.json.Bad { .. } => json.clone() }
+    if !write_file(std.path.join(blueprints_dir(root_dir), file), "${body}\n") {
+        return (false, ["Could not write blueprints/${file}"])
+    }
+    (true, [])
+}
+
+/// Deletes a custom blueprint; sites made from it keep working. Returns false when there is no
+/// such custom blueprint, as for a built-in one.
+pub fn delete_blueprint(root_dir: str, id: str) -> bool needs { std.sys.Fs } {
+    if id.is_empty() || slugify_site_id(id, "") != id || is_builtin_blueprint(id) {
+        return false
+    }
+    let .Some(file) = blueprint_file(root_dir, id) else {
+        return false
+    }
+    try {
+        std.sys.Fs.remove(std.path.join(blueprints_dir(root_dir), file))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// `value`, or empty when the stack gives a new site the same one anyway.
+fn unless_default(value: str, usual: str) -> str {
+    if value == usual { "" } else { value.clone() }
+}
+
+/// A blueprint for more sites like this one, without its passwords, or why there cannot be one.
+fn blueprint_from_site(site: Site, name: str) -> Result<Blueprint, str> {
+    let .Some(spec) = stack_spec(site.stack) else {
+        return .Err("SiteForge has no stack '${site.stack}'")
+    }
+    // {port} is the primary port of a new site, so that must be where the app listens. In this
+    // site it can be another one, after set-primary-port.
+    let listens = listen_port(site)
+    let has_main = false
+    let ports: Vec<PortSpec> = []
+    for p in site.ports {
+        if p.name != "mail" {
+            let main = !has_main && if site.app_port == 0 { p.primary } else { port_inside(site, p) == listens }
+            has_main = has_main || main
+            ports.push(PortSpec { name: p.name.clone(), container_port: p.container_port, protocol: p.protocol.clone(), primary: main, path: p.path.clone() })
+        }
+    }
+    if !has_main {
+        return .Err("The app of ${site.name} listens on port ${listens}, which is not published. Publish it first")
+    }
+    // Older versions of SiteForge wrote the file that this command runs
+    let old_next = site.stack == "nextjs" && site.dev_command == OLD_NEXT_COMMAND
+    .Ok(Blueprint {
+        id: slugify_site_id(name, site.id)
+        name: name.trim()
+        category: "Custom"
+        stack: site.stack.clone()
+        description: "Saved from the site ${site.name}."
+        template: site.template.clone()
+        app_version: site.app_version.clone()
+        runtime_version: site.runtime_version.clone()
+        web_server: site.web_server.clone()
+        db_engine: site.db_engine.clone()
+        extra_services: site.extra_services.clone()
+        post_install: site.post_install.clone()
+        image: site.image.clone()
+        scaffold: if site.scaffold == spec.scaffold { [] } else { site.scaffold.clone() }
+        install_command: unless_default(site.install_command, spec.install_command)
+        dev_command: if old_next { "" } else { unless_default(site.dev_command, spec.dev_command) }
+        ports: move ports
+        env: site.env.clone()
+        mount: site.mount.clone()
+        same_port: old_next || !spec.same_port && spec.family != "custom" || site.same_port
+        admin_path: unless_default(site.admin_path, spec.admin_path)
+    })
+}
+
+fn save_as_blueprint_action(site: Site) -> ServiceAction {
+    ServiceAction {
+        id: "save-as-blueprint"
+        label: "Save as blueprint"
+        group: "Site"
+        description: "Saves the site's stack, versions, services, ports and commands as a blueprint for new sites. Its files and database are not in it, but its environment variables are."
+        params: [
+            ActionParam { key: "name", label: "Blueprint name", kind: "text", default_value: site.name.clone() }
+            choice_param("replace", "Replace an existing one", ["no", "yes"], "no")
+        ]
+    }
+}
+
+fn save_as_blueprint(root_dir: str, site: Site, name: str, replace: bool) -> ActionOutcome needs { std.sys.Fs } {
+    match blueprint_from_site(site, name) {
+        .Err(why) => refused(why)
+        .Ok(bp) => {
+            let (saved, errors) = save_blueprint(root_dir, bp, replace)
+            if saved {
+                ActionOutcome { ok: true, message: "Saved the blueprint '${bp.name}' with the id ${bp.id}" }
+            } else {
+                refused(std.text.join(errors, "; "))
+            }
+        }
+    }
+}
+
+const BLUEPRINTS_README: str = r#"# Your own blueprints
+
+Every `.json` file in this folder is a blueprint: SiteForge can create, start and open sites from
+it. SiteForge reads the folder when it starts. `siteforge blueprints` lists all blueprints and says
+what is wrong with a file it had to skip. The action "Save as blueprint" of a site writes one here.
+
+A blueprint runs its commands in Docker containers on your Mac, so read one from somebody else
+before you use it.
+
+## Fields
+
+`id`, `name` and `stack` are required. Leave out any other field to get the stack's default.
+SiteForge ignores fields it does not know, so check the spelling when one has no effect.
+
+- `id`: a-z, 0-9 and single `-` between them. No other blueprint may have it.
+- `name`, `description`, `category`: what SiteForge shows. The category is `Custom` by default.
+- `stack`: `wordpress`, `laravel`, `symfony`, `ghost`, `static`, `nextjs`, `vite`, `express`, `node`
+  for any other Node project, which needs a `scaffold`, or `custom` for any Docker image.
+- `template`: the starter of the stack's own tool, such as `react-ts` or `svelte-ts` for `vite`.
+- `app_version`: the version of WordPress, Laravel and so on, such as `6.7`.
+- `runtime_version`: the PHP or Node version, such as `8.3` or `22`.
+- `web_server`: `nginx` or `apache` for WordPress. The other stacks have only one.
+- `db_engine`: `mysql`, `mariadb`, `postgres`, `mongodb` or `none`, as far as the stack supports it.
+- `extra_services`: a list; `redis` is the only one, and not every stack has it.
+- `image`: `custom` only, and required there: the Docker image, such as `python:3.13-slim`.
+- `scaffold`: a list of commands that create the project, run once before the first start. What
+  they install outside the app folder is kept.
+- `install_command`: runs before `dev_command` at every start, such as `npm install`.
+- `dev_command`: starts the server. Required for `custom`. It has to listen on 0.0.0.0.
+- `post_install`: a list of steps for after the first start. For `nextjs`, `vite`, `express`, `node`
+  and `custom`, write `run:` and a shell command that can safely run twice. The other stacks know
+  these names: `woo-install`, `multisite-init`, `wpgraphql-enable` (WordPress); `filament-user`,
+  `inertia-react` (Laravel); `mercure-ready`, `api-platform` (Symfony).
+- `ports`: a list, and at least one for `custom`. Each has a `name` and a `container_port`, and can
+  have `protocol` (`http` by default), `primary` (the site's address; the first port by default)
+  and `path` (the page to open). SiteForge chooses the ports on your Mac.
+- `env`: a list of environment variables: `[{"key": "DEBUG", "value": "1"}]`.
+- `mount`: where the app folder is in the container, `/app` by default.
+- `same_port`: true by default: the server listens on the same port in the container as on your
+  Mac, which `{port}` gives it. With false, `{port}` is the primary port's `container_port`.
+- `admin_path`: the admin page, such as `/admin/`.
+
+Commands can contain `{port}`, `{name}`, `{template}` and `{app_version}`.
+
+## Example: Vite, React and Tailwind
+
+```json
+{
+  "id": "vite-react-tailwind",
+  "name": "Vite React + Tailwind",
+  "stack": "vite",
+  "description": "React and TypeScript with Tailwind CSS.",
+  "template": "react-ts",
+  "runtime_version": "22",
+  "post_install": [
+    "run:npm install -D tailwindcss @tailwindcss/vite",
+    "run:echo '@import \"tailwindcss\";' > src/index.css",
+    "run:grep -q tailwindcss vite.config.ts || sed -i -e \"1i import tailwindcss from '@tailwindcss/vite'\" -e 's/plugins: \\[/plugins: [tailwindcss(), /' vite.config.ts"
+  ]
+}
+```
+
+## Example: Django
+
+```json
+{
+  "id": "django",
+  "name": "Django",
+  "stack": "custom",
+  "description": "Django on Python 3.13 with SQLite.",
+  "image": "python:3.13-slim",
+  "scaffold": [
+    "pip install --no-cache-dir django",
+    "django-admin startproject config ."
+  ],
+  "dev_command": "python manage.py migrate --noinput && python manage.py runserver 0.0.0.0:{port}",
+  "ports": [
+    { "name": "web", "container_port": 8000, "primary": true }
+  ],
+  "env": [
+    { "key": "PYTHONUNBUFFERED", "value": "1" }
+  ],
+  "admin_path": "/admin/"
+}
+```
+
+Django has no admin login until you make one. With the action "Run a command" of the site:
+
+    DJANGO_SUPERUSER_PASSWORD=choose-one python manage.py createsuperuser --noinput --username admin --email admin@example.test
+"#
+
+/// Explains the blueprint files to the person, in their folder, unless a README is there.
+pub fn write_blueprints_readme(root_dir: str) needs { std.sys.Fs } {
+    let path = std.path.join(blueprints_dir(root_dir), "README.md")
+    if !path_exists(path) {
+        let _ = write_file(path, BLUEPRINTS_README)
+    }
+}

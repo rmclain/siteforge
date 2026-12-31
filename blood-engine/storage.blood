@@ -24,6 +24,15 @@ pub struct ScaffoldResult {
     pub message: str
 }
 
+/// What the person chose for the whole app, saved in <root>/settings.json.
+@derive(std.Json, Eq)
+pub struct AppSettings {
+    /// standard | localhost
+    pub router_mode: str = "standard"
+    /// system | light | dark
+    pub theme: str = "system"
+}
+
 pub fn path_exists(p: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
 }
@@ -42,6 +51,9 @@ pub fn default_workspace_root() -> str needs { std.sys.Env } {
 
 /// Computes the canonical directory layout and MCP agent file-placement guide for any stack.
 pub fn compute_site_layout(root_dir: str, site: Site) -> SiteLayout {
+    if site.repo is .Some(repo) {
+        return repo_layout(root_dir, site, repo)
+    }
     let site_root = std.path.join(root_dir, site.id)
     let compose = std.path.join(site_root, "docker-compose.yml")
     let meta = std.path.join(site_root, "siteforge.json")
@@ -121,6 +133,20 @@ pub fn compute_site_layout(root_dir: str, site: Site) -> SiteLayout {
             metadata_file: meta
             agent_instructions: "Ghost: Place custom Handlebars themes in content/themes/<theme-name> and store SQLite/media assets under content/data."
         }
+    } else if site.stack != "static" {
+        // vite, express and custom: ./app is the whole project, laid out as its framework likes
+        let app_dir = std.path.join(site_root, "app")
+        SiteLayout {
+            site_id: site.id.clone()
+            stack: site.stack.clone()
+            site_root: site_root
+            public_dir: app_dir.clone()
+            primary_code_dir: app_dir.clone()
+            secondary_code_dir: app_dir
+            config_file: compose
+            metadata_file: meta
+            agent_instructions: "The whole project lives in app/, which the container sees as ${site.mount}. Follow the framework's own layout inside it."
+        }
     } else {
         let pub_dir = std.path.join(site_root, "public")
         let assets = std.path.join(site_root, "public/assets")
@@ -138,8 +164,9 @@ pub fn compute_site_layout(root_dir: str, site: Site) -> SiteLayout {
     }
 }
 
-fn starter_file_path_and_content(layout: SiteLayout, site: Site) -> (str, str) {
-    if site.stack == "wordpress" {
+/// A first page for a new site, or .None when the stack's own tools create the project.
+fn starter_file(layout: SiteLayout, site: Site) -> Option<(str, str)> {
+    let (path, body) = if site.stack == "wordpress" {
         // Leave app/public/index.php untouched so the official WordPress Docker image
         // automatically unpacks the exact selected WordPress core version into app/public.
         let p = std.path.join(layout.primary_code_dir, "README.txt")
@@ -149,143 +176,445 @@ fn starter_file_path_and_content(layout: SiteLayout, site: Site) -> (str, str) {
         let p = std.path.join(layout.public_dir, "index.php")
         let body = "<?php\n// SiteForge ${site.stack} container for ${site.domain}\necho '<!doctype html><html><body style=\"font-family:system-ui;padding:40px\"><h1>${site.name}</h1><p>${site.stack} running on PHP ' . phpversion() . ' at ${site.domain}</p></body></html>';\n"
         (p, body)
-    } else if site.stack == "nextjs" {
-        let p = std.path.join(layout.site_root, "app/server.mjs")
-        let body = "import http from 'node:http';\nconst server = http.createServer((req, res) => {\n  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });\n  res.end('<!doctype html><html><body style=\"font-family:system-ui;padding:40px\"><h1>${site.name}</h1><p>Node container live on ${site.domain}</p></body></html>');\n});\nserver.listen(3000, '0.0.0.0');\n"
-        (p, body)
     } else if site.stack == "ghost" {
         let p = std.path.join(layout.primary_code_dir, "README.txt")
         let body = "Place custom Ghost themes in this folder for ${site.domain}.\n"
         (p, body)
-    } else {
+    } else if site.stack == "static" {
         let p = std.path.join(layout.public_dir, "index.html")
         let body = "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>${site.name}</title></head><body style=\"font-family:system-ui;padding:40px\"><h1>${site.name}</h1><p>Served by SiteForge Caddy container at ${site.domain}</p></body></html>\n"
         (p, body)
+    } else {
+        return .None
+    }
+    .Some((path, body))
+}
+
+/// Writes every generated file (overwriting the last ones) and siteforge.json. The first time
+/// it also creates the code folders and a starter page; after that it leaves app code alone.
+/// A site made from a repository gets neither, because its clone brings them.
+/// A site from the old generator whose database is not ready for the new compose file keeps its
+/// files: ok, nothing created, and the message says why.
+pub fn scaffold_site_on_disk(root_dir: str, site: Site) -> ScaffoldResult needs { std.sys.Fs } {
+    match plan_for_site(root_dir, site) {
+        .Replace => write_site_files(root_dir, site)
+        .ChangePassword => scaffold_result(root_dir, site, true, [], "Kept the old compose file of ${site.name}: the next start sets its new database password first")
+        .Keep { why } => scaffold_result(root_dir, site, true, [], "Kept the old compose file of ${site.name}: ${why}")
     }
 }
 
-/// Scaffolds all directories, docker-compose.yml, starter entry file, and siteforge.json on disk.
-pub fn scaffold_site_on_disk(root_dir: str, site: Site) -> ScaffoldResult needs { std.sys.Fs } {
-    let layout = compute_site_layout(root_dir, site)
-    let created: Vec<str> = []
-
-    let dirs_ok = try {
-        std.sys.Fs.make_dir_all(layout.site_root)?
-        std.sys.Fs.make_dir_all(layout.public_dir)?
-        std.sys.Fs.make_dir_all(layout.primary_code_dir)?
-        std.sys.Fs.make_dir_all(layout.secondary_code_dir)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-
-    if !dirs_ok {
-        return ScaffoldResult {
-            site_id: site.id.clone()
-            domain: site.domain.clone()
-            port: site.port
-            ok: false
-            created_files: move created
-            layout: move layout
-            message: "Failed to create site directories"
-        }
-    }
-
-    let compose_yaml = generate_compose_yaml(site)
-    let meta_json = std.json.encode(layout)
-    let (starter_path, starter_body) = starter_file_path_and_content(layout, site)
-
-    let files_ok = try {
-        std.sys.write_text(layout.config_file, compose_yaml)?
-        std.sys.write_text(layout.metadata_file, meta_json)?
-        std.sys.write_text(starter_path, starter_body)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-
-    if files_ok {
-        created.push(layout.config_file.clone())
-        created.push(layout.metadata_file.clone())
-        created.push(starter_path)
-    }
-
-    let verified = files_ok
-        && path_exists(layout.config_file)
-        && path_exists(layout.metadata_file)
-
+fn scaffold_result(root_dir: str, site: Site, ok: bool, move created: Vec<str>, message: str) -> ScaffoldResult {
     ScaffoldResult {
         site_id: site.id.clone()
         domain: site.domain.clone()
         port: site.port
-        ok: verified
+        ok: ok
         created_files: move created
-        layout: move layout
-        message: if verified {
-            "Scaffolded and verified ${site.stack} site at ${root_dir}/${site.id}"
-        } else {
-            "Scaffold verification failed"
-        }
+        layout: compute_site_layout(root_dir, site)
+        message: message.clone()
     }
+}
+
+/// scaffold_site_on_disk without the check for an old compose file; for callers that have
+/// just dealt with the plan themselves.
+pub fn write_site_files(root_dir: str, site: Site) -> ScaffoldResult needs { std.sys.Fs } {
+    if stack_spec(site.stack).is_none() {
+        return scaffold_result(root_dir, site, false, [], "SiteForge has no stack '${site.stack}'")
+    }
+    if site.db_password.is_empty() && site.db_engine != "none" {
+        return scaffold_result(root_dir, site, false, [], "${site.name} has no database password: restart SiteForge to create one")
+    }
+    let layout = compute_site_layout(root_dir, site)
+    let is_new = !path_exists(layout.metadata_file)
+    let created: Vec<str> = []
+    let router_mode = load_settings(root_dir).router_mode
+
+    let files_ok = try {
+        std.sys.Fs.make_dir_all(layout.site_root)?
+        if is_new && site.repo.is_none() {
+            std.sys.Fs.make_dir_all(layout.public_dir)?
+            std.sys.Fs.make_dir_all(layout.primary_code_dir)?
+            std.sys.Fs.make_dir_all(layout.secondary_code_dir)?
+            if starter_file(layout, site) is .Some((path, body)) {
+                if !path_exists(path) {
+                    std.sys.write_text(path, body)?
+                    created.push(path)
+                }
+            }
+        }
+        if site.repo.is_none() && !path_exists(std.path.join(layout.site_root, "app/package.json")) {
+            for f in node_starter_files(site) {
+                let path = std.path.join(layout.site_root, f.rel_path)
+                if !path_exists(path) {
+                    std.sys.write_text(path, f.body)?
+                    created.push(path)
+                }
+            }
+        }
+        for f in generate_stack_files(with_current_mounts(root_dir, site), router_mode) {
+            let path = std.path.join(layout.site_root, f.rel_path)
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? layout.site_root)?
+            std.sys.write_text(path, f.body)?
+            created.push(path)
+        }
+        std.sys.write_text(layout.metadata_file, std.json.encode(layout))?
+        created.push(layout.metadata_file.clone())
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let message = if files_ok {
+        "Scaffolded ${site.stack} site at ${layout.site_root}"
+    } else {
+        "Could not write the files of ${site.name} under ${layout.site_root}"
+    }
+    scaffold_result(root_dir, site, files_ok, move created, message)
 }
 
 pub fn registry_file_path(root_dir: str) -> str {
     std.path.join(root_dir, "sites.json")
 }
 
+fn settings_file_path(root_dir: str) -> str {
+    std.path.join(root_dir, "settings.json")
+}
+
+/// The app's settings, with the defaults for a missing or unreadable file.
+pub fn load_settings(root_dir: str) -> AppSettings needs { std.sys.Fs } {
+    let settings = try {
+        std.json.decode<AppSettings>(read_file(settings_file_path(root_dir)) ?? "{}")?
+    } catch {
+        std.json.Bad { .. } => AppSettings {}
+    }
+    if settings.router_mode != "localhost" {
+        settings.router_mode = "standard"
+    }
+    settings
+}
+
+pub fn save_settings(root_dir: str, settings: AppSettings) -> bool needs { std.sys.Fs } {
+    write_file(settings_file_path(root_dir), std.json.encode(settings))
+}
+
+/// The registry as it is on disk, without migrating it. Empty when it cannot be read.
+fn saved_sites(root_dir: str) -> Vec<Site> needs { std.sys.Fs } {
+    decoded_registry(root_dir) ?? []
+}
+
+/// saved_sites, but .None when the file is there and cannot be read.
+fn decoded_registry(root_dir: str) -> Option<Vec<Site>> needs { std.sys.Fs } {
+    let path = registry_file_path(root_dir)
+    if !path_exists(path) {
+        return .Some([])
+    }
+    let .Some(text) = read_file(path) else {
+        return .None
+    }
+    if text.trim().is_empty() {
+        return .Some([])
+    }
+    try {
+        .Some(std.json.decode<Vec<Site>>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// The registry's sites, migrated. Unlike load_or_init_sites it leaves a file that cannot be
+/// read where it is and returns .None, so it is safe to call again and again.
+pub fn read_registry(root_dir: str) -> Option<Vec<Site>> needs { std.sys.Fs, std.sys.Random } {
+    let .Some(sites) = decoded_registry(root_dir) else {
+        return .None
+    }
+    .Some(migrate_registry(root_dir, sites.view_of()))
+}
+
+/// saved_sites, with `site` as it is now.
+fn sites_with(root_dir: str, site: Site) -> Vec<Site> needs { std.sys.Fs } {
+    let sites: Vec<Site> = []
+    let found = false
+    for s in saved_sites(root_dir) {
+        if s.id == site.id {
+            found = true
+            sites.push(site.clone())
+        } else {
+            sites.push(s.clone())
+        }
+    }
+    if !found {
+        sites.push(site.clone())
+    }
+    sites
+}
+
+/// Replaces the whole registry, and has the router follow it. The app, the CLI and MCP servers
+/// share the file, so use add_site, save_changes or remove_site to change a site in it.
 pub fn save_site_registry(root_dir: str, sites: [Site]) -> bool needs { std.sys.Fs } {
     let owned: Vec<Site> = []
     for s in sites {
         owned.push(s.clone())
     }
+    let _ = write_router_files(root_dir, sites)
     try {
         std.sys.Fs.make_dir_all(root_dir)?
-        std.sys.write_text(registry_file_path(root_dir), std.json.encode(owned))?
+        // Atomic: another process may be reading it
+        std.sys.Fs.write_atomic(registry_file_path(root_dir), std.bytes.of_str(std.json.encode(owned)).view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false
     }
 }
 
-pub fn load_or_init_sites(root_dir: str) -> Vec<Site> needs { std.sys.Fs } {
-    let reg_path = registry_file_path(root_dir)
-    if path_exists(reg_path) {
-        let loaded: Option<Vec<Site>> = try {
-            let txt = std.sys.Fs.read_text(reg_path)?
-            let parsed = std.json.decode<Vec<Site>>(txt)?
-            .Some(move parsed)
-        } catch {
-            std.sys.IoError { .. } => .None
-            std.Malformed { .. } => .None
-            std.json.Bad { .. } => .None
+/// What change_registry does to the site with the given id.
+enum RegistryChange {
+    Add { site: Site }
+    /// Only the fields in which `after` differs from `before`.
+    Save { before: Site, after: Site }
+    Remove { site_id: str }
+}
+
+/// Changes one site in the registry as it is on disk now. The lock keeps another SiteForge
+/// process from saving in between. False when nothing could be saved.
+fn change_registry(root_dir: str, change: RegistryChange) -> bool needs { std.sys.Fs, std.sys.Random } {
+    try {
+        std.sys.Fs.make_dir_all(root_dir)?
+        std.sys.Fs.with_lock("${registry_file_path(root_dir)}.lock", std.os.FlockMode.Exclusive, { =>
+            apply_change(root_dir, change)
+        })?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// `saved` with every field in which `after` differs from `before`. It goes by the JSON of the
+/// sites, so that a new field of Site cannot be forgotten here.
+fn merge_changes(saved: Site, before: Site, after: Site) -> Option<Site> {
+    try {
+        let base = std.json.decode<std.json.Value>(std.json.encode(saved))?
+        let old = std.json.decode<std.json.Value>(std.json.encode(before))?
+        let new = std.json.decode<std.json.Value>(std.json.encode(after))?
+        let members: Vec<str> = []
+        if base is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let now = new.get_view(keys[i])
+                let value = values[i].encode()
+                if now is .Some(changed) {
+                    let was = if old.get_view(keys[i]) is .Some(v) { v.encode() } else { "" }
+                    if changed.encode() != was {
+                        value = changed.encode()
+                    }
+                }
+                members.push("${std.json.encode(keys[i])}:${value}")
+            }
         }
-        if loaded is .Some(sites) {
-            if !sites.is_empty() {
-                return sites
+        .Some(std.json.decode<Site>("{${std.text.join(members, ",")}}")?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+fn apply_change(root_dir: str, change: RegistryChange) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let .Some(sites) = read_registry(root_dir) else {
+        return false
+    }
+    let id = match change {
+        .Add { site } => site.id.clone()
+        .Save { before, .. } => before.id.clone()
+        .Remove { site_id } => site_id.clone()
+    }
+    let found = false
+    let changed: Vec<Site> = []
+    for s in sites {
+        if s.id != id {
+            changed.push(s.clone())
+            continue
+        }
+        found = true
+        if change is .Save { before, after } {
+            let .Some(merged) = merge_changes(s, before, after) else {
+                return false
+            }
+            changed.push(move merged)
+        }
+    }
+    match change {
+        .Add { site } => {
+            if found {
+                return false
+            }
+            changed.push(site.clone())
+        }
+        .Save { .. } => {
+            if !found {
+                return false
+            }
+        }
+        .Remove { .. } => {
+            if !found {
+                return true
             }
         }
     }
-    let defaults = default_sites()
-    let _ = save_site_registry(root_dir, defaults.view_of())
-    defaults
+    save_site_registry(root_dir, changed.view_of())
 }
 
-test "scaffolds and verifies wordpress, laravel, nextjs, and static sites on disk" {
-    provide { std.sys.MemFs } {
-        let root = "/mem/siteforge-test"
-        let sites = default_sites()
-        for s in sites {
-            let res = scaffold_site_on_disk(root, s)
-            assert res.ok
-            assert res.created_files.len() == 3
-            assert path_exists(res.layout.config_file)
-            assert path_exists(res.layout.metadata_file)
-            assert !res.layout.agent_instructions.is_empty()
-        }
+/// Adds a new site to the registry. False when its id is taken or the file cannot be saved.
+pub fn add_site(root_dir: str, site: Site) -> bool needs { std.sys.Fs, std.sys.Random } {
+    change_registry(root_dir, RegistryChange.Add { site: site.clone() })
+}
 
-        assert save_site_registry(root, sites.view_of())
-        let reloaded = load_or_init_sites(root)
-        assert reloaded.len() == sites.len()
-        assert reloaded[0].id == sites[0].id
+/// Saves what an action changed in a site: the fields in which `after` differs from `before`, the
+/// caller's copy from before the action. The other fields keep what another process has saved
+/// since. False when the registry has no such site any more, so that a deleted site does not come
+/// back, or when the file cannot be saved.
+pub fn save_changes(root_dir: str, before: Site, after: Site) -> bool needs { std.sys.Fs, std.sys.Random } {
+    change_registry(root_dir, RegistryChange.Save { before: before.clone(), after: after.clone() })
+}
+
+/// Takes a site off the registry. True when it is not in there any more.
+pub fn remove_site(root_dir: str, site_id: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    change_registry(root_dir, RegistryChange.Remove { site_id: site_id.clone() })
+}
+
+/// Loads `<root>/sites.json`. A missing or empty registry is an empty list (no demo
+/// sites). A registry that cannot be read as JSON is moved aside to
+/// `sites.json.corrupt-<unix seconds>` so it is never overwritten, and the list starts empty.
+/// Sites from an older version are migrated and saved, after copying the file to sites.json.bak.
+pub fn load_or_init_sites(root_dir: str) -> Vec<Site> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let reg_path = registry_file_path(root_dir)
+    if !path_exists(reg_path) {
+        return []
+    }
+    let loaded: Result<Vec<Site>, str> = try {
+        let txt = std.sys.Fs.read_text(reg_path)?
+        if txt.trim().is_empty() {
+            return []
+        }
+        .Ok(std.json.decode<Vec<Site>>(txt)?)
+    } catch {
+        std.sys.IoError { .. } => return []
+        std.Malformed { .. } => .Err("not UTF-8")
+        std.json.Bad { .. } => .Err("not valid JSON")
+    }
+    match loaded {
+        .Ok(sites) => migrate_registry(root_dir, sites)
+        .Err(_why) => {
+            let _kept = quarantine_corrupt_registry(reg_path)
+            []
+        }
+    }
+}
+
+/// An old Next.js site without its server.mjs, such as one that never started, has nothing to
+/// run: it becomes a site as the catalog makes them now.
+fn use_catalog_next(root_dir: str, mut site: Site) needs { std.sys.Fs } {
+    if site.stack != "nextjs" || site.dev_command != OLD_NEXT_COMMAND || path_exists(std.path.join(compute_site_layout(root_dir, site).site_root, "app/server.mjs")) {
+        return
+    }
+    if stack_spec(site.stack) is .Some(spec) {
+        site.scaffold = spec.scaffold.clone()
+        site.install_command = spec.install_command.clone()
+        site.dev_command = spec.dev_command.clone()
+        site.same_port = true
+    }
+}
+
+/// Migrates every site. Saves only when something changed and the old file was backed up.
+fn migrate_registry(root_dir: str, sites: [Site]) -> Vec<Site> needs { std.sys.Fs, std.sys.Random } {
+    let migrated: Vec<Site> = []
+    let changed = false
+    for s in sites {
+        let m = migrate_site(s)
+        use_catalog_next(root_dir, mut m)
+        if m != s {
+            changed = true
+        }
+        migrated.push(move m)
+    }
+    if changed {
+        let reg_path = registry_file_path(root_dir)
+        let backed_up = try {
+            let bytes = std.sys.Fs.read(reg_path)?
+            std.sys.Fs.write("${reg_path}.bak", bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if backed_up {
+            let _saved = save_site_registry(root_dir, migrated.view_of())
+        }
+    }
+    migrated
+}
+
+/// Moves an unreadable registry aside to `<path>.corrupt-<unix seconds>` so it is kept;
+/// if the rename fails it copies the bytes there instead. Returns whether a copy exists.
+fn quarantine_corrupt_registry(reg_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let secs = std.time.wall_ns() / 1000000000
+    let target = "${reg_path}.corrupt-${secs}"
+    try {
+        std.sys.Fs.rename(reg_path, target)?
+        true
+    } catch {
+        std.sys.IoError { .. } => try {
+            let bytes = std.sys.Fs.read(reg_path)?
+            std.sys.Fs.write(target, bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+test "load_or_init_sites starts empty and never overwrites a corrupt registry" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/empty-registry"
+        assert load_or_init_sites(root).len() == 0
+        assert !path_exists(registry_file_path(root))
+
+        let bad = "/mem/corrupt-registry"
+        let wrote = try {
+            std.sys.Fs.make_dir_all(bad)?
+            std.sys.write_text(registry_file_path(bad), "{not json")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert wrote
+        assert load_or_init_sites(bad).len() == 0
+        assert !path_exists(registry_file_path(bad))
+        assert path_exists("${registry_file_path(bad)}.corrupt-0")
+    }
+}
+
+test "load_or_init_sites migrates an old registry once and keeps a backup" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/old-registry"
+        let reg = registry_file_path(root)
+        // A registry exactly as the previous version wrote it: old labels, none of the new fields
+        let old = "[{\"id\":\"shop\",\"name\":\"Shop\",\"domain\":\"shop.local\",\"stack\":\"wordpress\",\"app_version\":\"6.7\",\"status\":\"running\",\"web_server\":\"Nginx 1.26.1\",\"runtime_version\":\"PHP 8.3.14\",\"db_engine\":\"MySQL\",\"db_version\":\"8.4.0\",\"port\":10000,\"mailpit_port\":10001,\"ssl_enabled\":true,\"xdebug_enabled\":false,\"mcp_enabled\":true,\"auto_start\":true,\"container_id\":\"sf-shop\",\"path\":\"/x/shop\",\"memory_mb\":1024,\"cpu_cores\":2}]"
+        let ok = try {
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.write_text(reg, old)?
+            let sites = load_or_init_sites(root)
+            assert sites.len() == 1
+            assert sites[0].runtime_version == "8.3"
+            assert sites[0].web_server == "nginx"
+            assert sites[0].ports.len() == 2
+            assert std.sys.Fs.read_text("${reg}.bak")? == old
+            let saved = std.sys.Fs.read_text(reg)?
+            assert saved.contains("\"schema_version\":2")
+
+            // Already migrated: nothing changes, and the backup still holds the old file
+            assert load_or_init_sites(root) == sites
+            assert std.sys.Fs.read_text(reg)? == saved
+            assert std.sys.Fs.read_text("${reg}.bak")? == old
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed { .. } => false
+        }
+        assert ok
     }
 }

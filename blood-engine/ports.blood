@@ -1,0 +1,498 @@
+namespace siteforge
+
+/// A port of a site as it is right now. One that only listens inside the app container has
+/// no name, no host port and published=false. A named port of a stopped site also has
+/// published=false, but keeps its host port.
+@derive(std.Json, Eq)
+pub struct LivePort {
+    pub name: str
+    pub host_port: u64
+    pub container_port: u64
+    pub protocol: str
+    pub published: bool
+    pub listening: bool
+    pub http_status: u64
+    pub url: str
+}
+
+/// One entry of Publishers in `docker compose ps --format json`. PublishedPort is 0 for a port
+/// the image only declares.
+@derive(std.Json, Copy)
+struct ComposePublisher {
+    @std.Json(rename: "TargetPort") target: u64 = 0
+    @std.Json(rename: "PublishedPort") published: u64 = 0
+}
+
+@derive(std.Json)
+struct ComposeContainer {
+    @std.Json(rename: "Service") service: str = ""
+    @std.Json(rename: "Publishers") publishers: Option<Vec<ComposePublisher>> = .None
+}
+
+/// A host port that Docker publishes for a container port of one compose service.
+@derive(Eq)
+struct PublishedPort {
+    service: str
+    host_port: u64
+    container_port: u64
+}
+
+/// Reads `docker compose ps --format json`: one object a line, or one array from an older
+/// Compose. A port published for IPv4 and for IPv6 counts once.
+fn parse_compose_ps(text: str) -> Vec<PublishedPort> {
+    let containers: Vec<ComposeContainer> = []
+    for line in text.lines() {
+        let row = line.trim()
+        let read: Vec<ComposeContainer> = if row.starts_with("[") {
+            std.json.decode<Vec<ComposeContainer>>(row) catch { std.json.Bad { .. } => [] }
+        } else if row.starts_with("{") {
+            try {
+                [std.json.decode<ComposeContainer>(row)?]
+            } catch {
+                std.json.Bad { .. } => []
+            }
+        } else {
+            []
+        }
+        for c in read {
+            containers.push(c.clone())
+        }
+    }
+    let found: Vec<PublishedPort> = []
+    for c in containers {
+        if c.publishers is .Some(publishers) {
+            for p in publishers {
+                let port = PublishedPort { service: c.service.clone(), host_port: p.published, container_port: p.target }
+                if p.published != 0 && !found.contains(port) {
+                    found.push(port)
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The value of a hexadecimal number such as "1771", or 0 when it is not one.
+fn parse_hex(text: str) -> u64 {
+    let value: u64 = 0
+    if text.len() > 8 {
+        return 0
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i).to_u64()
+        let digit = if b >= 48 && b <= 57 {
+            b - 48
+        } else if b >= 65 && b <= 70 {
+            b - 55
+        } else if b >= 97 && b <= 102 {
+            b - 87
+        } else {
+            return 0
+        }
+        value = value * 16 + digit
+    }
+    value
+}
+
+/// The ports in state LISTEN (0A) in /proc/net/tcp and /proc/net/tcp6, lowest first. Docker's
+/// own name server, on 127.0.0.11 in every container, does not count.
+fn parse_proc_net_tcp(text: str) -> Vec<u64> {
+    let ports: Vec<u64> = []
+    for line in text.lines() {
+        let fields: Vec<str> = []
+        for word in line.split(" ") {
+            if !word.is_empty() {
+                fields.push(word.clone())
+            }
+        }
+        if fields.len() > 3 && fields[3] == "0A" {
+            let local = fields[1].split(":")
+            if local.len() == 2 && local[0] != "0B00007F" {
+                let port = parse_hex(local[1])
+                if port != 0 && !ports.contains(port) {
+                    ports.push(port)
+                }
+            }
+        }
+    }
+    ports.sort()
+    ports
+}
+
+const PORTS_SCRIPT_MARK: str = "--- listening in the app container"
+
+/// Shell script that prints what Docker publishes for the site, a marker line, and the TCP
+/// tables of its app container. ports_from_output reads that.
+fn ports_script(root_dir: str, site: Site) -> str {
+    let compose = "perl -e 'alarm 10; exec @ARGV' docker compose -f ${shell_quote(compute_site_layout(root_dir, site).config_file)}"
+    "exec 2>/dev/null </dev/null\n${compose} --profile tools ps --format json\necho '${PORTS_SCRIPT_MARK}'\n${compose} exec -T ${app_service(site)} cat /proc/net/tcp /proc/net/tcp6\nexit 0\n"
+}
+
+/// ports_script for the app's background check: before that, it asks each named HTTP port of the
+/// site for an answer. ports_with_answers reads those lines.
+fn port_check_script(root_dir: str, site: Site) -> str {
+    let out = "exec 2>/dev/null </dev/null\n"
+    for p in site.ports {
+        if p.protocol == "http" {
+            let url = "http://127.0.0.1:${p.host_port}${if p.path.starts_with("/") { "" } else { "/" }}${p.path}"
+            out.push("echo \"answer ${p.host_port} $$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 ${shell_quote(url)})\" &\n")
+        }
+    }
+    out.push("wait\n")
+    out.push(ports_script(root_dir, site))
+    out
+}
+
+/// `live` with the HTTP answers in the output of port_check_script.
+fn ports_with_answers(output: str, live: [LivePort]) -> Vec<LivePort> {
+    let out: Vec<LivePort> = []
+    for port in live {
+        let now = port.clone()
+        for line in output.lines() {
+            let parts = line.split(" ")
+            if parts.len() == 3 && parts[0] == "answer" && number_or_zero(parts[1]) == port.host_port && port.published {
+                now.http_status = number_or_zero(parts[2])
+                if now.http_status != 0 {
+                    now.listening = true
+                }
+            }
+        }
+        out.push(move now)
+    }
+    out
+}
+
+/// Whether the stack itself listens on this port of the app container, for its own use:
+/// PHP-FPM behind Nginx, and FrankenPHP's admin interface.
+fn is_internal_port(site: Site, port: u64) -> bool {
+    (site.stack == "wordpress" && site.web_server != "apache" && port == 9000) || (is_php_stack(site) && port == 2019)
+}
+
+/// The ports in the output of ports_script, before any of them is asked over HTTP: the site's
+/// named ports, others that Docker publishes, then those that only listen in the app container.
+fn ports_from_output(output: str, site: Site, router_mode: str) -> Vec<LivePort> {
+    let halves = output.split(PORTS_SCRIPT_MARK)
+    let published = parse_compose_ps(halves[0])
+    let inside = if halves.len() > 1 { parse_proc_net_tcp(halves[1]) } else { [] }
+    let app = app_service(site)
+    let live: Vec<LivePort> = []
+    let known: Vec<u64> = []
+    for p in site.ports {
+        let is_published = false
+        for q in published {
+            if q.host_port == p.host_port {
+                is_published = true
+            }
+        }
+        let container_port = port_inside(site, p)
+        // Mailpit is a container of its own
+        let in_app = p.name != "mail"
+        if in_app {
+            known.push(container_port)
+        }
+        live.push(LivePort {
+            name: p.name.clone()
+            host_port: p.host_port
+            container_port: container_port
+            protocol: p.protocol.clone()
+            published: is_published
+            listening: in_app && inside.contains(container_port)
+            http_status: 0
+            url: if is_published && p.protocol == "http" { port_url(site, p, router_mode) } else { "" }
+        })
+    }
+    for q in published {
+        let is_named = false
+        for p in site.ports {
+            if p.host_port == q.host_port {
+                is_named = true
+            }
+        }
+        if !is_named {
+            let is_db_tool = q.host_port == site.tools_port
+            if q.service == app {
+                known.push(q.container_port)
+            }
+            live.push(LivePort {
+                name: q.service.clone()
+                host_port: q.host_port
+                container_port: q.container_port
+                protocol: if is_db_tool { "http" } else { "tcp" }
+                published: true
+                // Nobody looks into the other containers
+                listening: if q.service == app { inside.contains(q.container_port) } else { !is_db_tool }
+                http_status: 0
+                url: if is_db_tool { db_tool_url(site) } else { "" }
+            })
+        }
+    }
+    for port in inside {
+        if !known.contains(port) && !is_internal_port(site, port) {
+            live.push(LivePort { name: "", host_port: 0, container_port: port, protocol: "tcp", published: false, listening: true, http_status: 0, url: "" })
+        }
+    }
+    live
+}
+
+/// The site's ports as they are now, with those that listen inside the app container but are
+/// not published. Waits for Docker and for each HTTP port, so not for the UI thread.
+pub fn discover_site_ports(root_dir: str, site: Site) -> Vec<LivePort> needs { std.sys.Fs, std.sys.Process } {
+    let output = if resolve_docker_bin().is_some() && path_exists(compute_site_layout(root_dir, site).config_file) {
+        let (_ok, text) = run_docker_sh(ports_script(root_dir, site), 25000000000u64)
+        text
+    } else {
+        ""
+    }
+    let live = ports_from_output(output, site, load_settings(root_dir).router_mode)
+    for i in 0..live.len() {
+        if live[i].published && live[i].protocol == "http" {
+            let path = "/"
+            for p in site.ports {
+                if p.host_port == live[i].host_port {
+                    path = p.path.clone()
+                }
+            }
+            let (_ready, code) = probe_http_ready(live[i].host_port, path)
+            live[i].http_status = code
+            if code != 0 {
+                live[i].listening = true
+            }
+        }
+    }
+    live
+}
+
+/// Where the browser finds one of the site's ports. The router only serves the primary one.
+pub fn port_url(site: Site, port: SitePort, router_mode: str) -> str {
+    let base = if port.primary { site_url(site, router_mode) } else { "http://127.0.0.1:${port.host_port}" }
+    if port.path.starts_with("/") { "${base}${port.path}" } else { "${base}/${port.path}" }
+}
+
+/// Whether the app stores its own address, so that its port must stay the primary one.
+fn knows_its_address(site: Site) -> bool {
+    site.stack == "wordpress" || site.stack == "ghost"
+}
+
+/// Why the named port cannot be given to unpublish-port or set-primary-port, or .None.
+fn port_choice_problem(site: Site, action_id: str, name: str) -> Option<str> {
+    for p in site.ports {
+        if p.name == name {
+            if action_id == "unpublish-port" && p.primary {
+                return .Some("'${name}' is the primary port of ${site.name} and has to stay published")
+            }
+            if name == "mail" && (action_id == "unpublish-port" || action_id == "set-primary-port") {
+                return .Some("'mail' belongs to Mailpit, which catches the site's mail")
+            }
+            if action_id == "set-primary-port" && !p.primary {
+                if knows_its_address(site) {
+                    return .Some("${site.name} has its own address saved in its settings, so its primary port cannot change")
+                }
+                if p.protocol != "http" {
+                    return .Some("'${name}' is not an HTTP port, so it cannot be the site's address")
+                }
+            }
+            if action_id == "open-port" && p.protocol != "http" {
+                return .Some("'${name}' is not an HTTP port, so a browser cannot open it")
+            }
+        }
+    }
+    .None
+}
+
+/// port_choice_problem for the arguments of any action.
+fn port_args_problem(site: Site, action_id: str, args: [ActionArg]) -> Option<str> {
+    for a in args {
+        if a.key == "port" {
+            return port_choice_problem(site, action_id, a.value)
+        }
+    }
+    .None
+}
+
+fn port_choices(site: Site, action_id: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for p in site.ports {
+        if port_choice_problem(site, action_id, p.name).is_none() {
+            names.push(p.name.clone())
+        }
+    }
+    names
+}
+
+fn port_actions(site: Site) -> Vec<ServiceAction> {
+    let primary = ""
+    for p in site.ports {
+        if p.primary {
+            primary = p.name.clone()
+        }
+    }
+    let first = if port_choice_problem(site, "open-port", primary).is_none() { primary.clone() } else { "" }
+    [
+        ServiceAction {
+            id: "open-port"
+            label: "Open a port"
+            group: "Ports"
+            description: "Opens one of the site's ports in the browser."
+            needs_running: true
+            params: [choice_param("port", "Port", port_choices(site, "open-port"), first)]
+        }
+        ServiceAction {
+            id: "publish-port"
+            label: "Publish a port"
+            group: "Ports"
+            description: "Gives a port of the ${app_service(site)} container a port on this Mac. A running site's container is replaced, which restarts the app."
+            params: [
+                ActionParam { key: "name", label: "Name", kind: "text" }
+                ActionParam { key: "container_port", label: "Port in the container", kind: "text" }
+            ]
+        }
+        ServiceAction {
+            id: "unpublish-port"
+            label: "Unpublish a port"
+            group: "Ports"
+            description: "Closes a port on this Mac. A running site's container is replaced, which restarts the app."
+            params: [choice_param("port", "Port", port_choices(site, "unpublish-port"), "")]
+        }
+        ServiceAction {
+            id: "set-primary-port"
+            label: "Set the primary port"
+            group: "Ports"
+            description: "Chooses the port that counts as the site's address. The app keeps listening where it does now."
+            params: [choice_param("port", "Port", port_choices(site, "set-primary-port"), primary)]
+        }
+    ]
+}
+
+/// The site with one more published port, or why it cannot have it. `listening` holds the
+/// ports that other programs use.
+fn with_port(site: Site, name: str, container_port: str, used: [u64], listening: [u64]) -> Result<Site, str> {
+    let inside = number_or_zero(container_port.trim())
+    if inside == 0 || inside > PORT_MAX {
+        return .Err("The port in the container must be a number from 1 to ${PORT_MAX}")
+    }
+    let label = name.trim().clone()
+    for p in site.ports {
+        if p.name == label {
+            return .Err("${site.name} already has a port called '${label}'")
+        }
+        if p.name != "mail" && port_inside(site, p) == inside {
+            return .Err("Port ${inside} is already published as '${p.name}' on port ${p.host_port}")
+        }
+    }
+    let taken = site_host_ports(site)
+    for p in used {
+        taken.push(p)
+    }
+    for p in listening {
+        taken.push(p)
+    }
+    let out = site.clone()
+    out.ports.push(SitePort { name: label, host_port: allocate_next_port(taken.view_of(), PORT_MIN), container_port: inside, protocol: "http", primary: false, path: "/" })
+    .Ok(move out)
+}
+
+/// The site with `name` as its primary port. What the app is told to listen on stays the same,
+/// and so does every published port.
+fn with_primary(site: Site, name: str) -> Site {
+    let out = site.clone()
+    out.app_port = listen_port(site)
+    for i in 0..out.ports.len() {
+        out.ports[i].container_port = port_inside(site, site.ports[i])
+        out.ports[i].primary = out.ports[i].name == name
+        if out.ports[i].primary {
+            out.port = out.ports[i].host_port
+        }
+    }
+    out
+}
+
+/// Shell script that replaces the app container so that it has the ports in the compose file.
+/// With `added`, it then waits for that port to answer: up to 2 minutes, as a dev server first
+/// installs its packages, but not much longer than the site's primary port takes.
+fn apply_ports_script(root_dir: str, site: Site, added: Option<SitePort>, done: str) -> str {
+    let app = app_service(site)
+    let out = site_script_head(root_dir, site)
+    out.push("compose up -d --no-deps ${app} || give_up \"Could not change the ports of $$name\"\n")
+    if site.stack == "wordpress" && app != "web" {
+        // Nginx looked up the address of the old container when it started
+        out.push("compose restart web || give_up \"Could not restart the web server of $$name\"\n")
+    }
+    let .Some(port) = added else {
+        out.push("say ${shell_quote(done)}\n")
+        return out
+    }
+    out.push("answers() { [ \"$$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \"http://127.0.0.1:$$1/\")\" != 000 ]; }\n")
+    out.push("n=0\nuntil answers ${port.host_port}; do\n")
+    out.push("  n=$$((n+1))\n  if [ $$n -lt 55 ] && answers ${site.port}; then n=55; fi\n")
+    out.push("  if [ $$n -ge 60 ]; then\n    say ${shell_quote("${done}, but nothing answers there yet. The server has to listen on 0.0.0.0, not localhost, and one that was started by hand has to be started again.")}\n    exit 0\n  fi\n  sleep 2\ndone\n")
+    out.push("say ${shell_quote(done)}\n")
+    out
+}
+
+/// Runs one of port_actions, or returns .None for another action.
+fn run_port_action(root_dir: str, mut site: Site, action: ServiceAction, args: [ActionArg]) -> Option<ActionOutcome> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let id = action.id.clone()
+    let name = action_value(action, args, "port")
+    if id == "open-port" {
+        for p in site.ports {
+            if p.name == name {
+                if p.primary {
+                    return .Some(open_outcome(root_dir, site, if p.path.starts_with("/") { p.path.clone() } else { "/${p.path}" }, ""))
+                }
+                let url = port_url(site, p, "localhost")
+                return .Some(ActionOutcome { ok: true, message: "${site.name} ${name}: ${url}", open_url: .Some(url) })
+            }
+        }
+        return .None
+    }
+    let changed = site.clone()
+    let added: Option<SitePort> = .None
+    let done = ""
+    if id == "publish-port" {
+        let used = used_host_ports(load_or_init_sites(root_dir).view_of())
+        match with_port(site, action_value(action, args, "name"), action_value(action, args, "container_port"), used.view_of(), listening_ports().view_of()) {
+            .Err(problem) => return .Some(refused(problem))
+            .Ok(bigger) => {
+                changed = bigger.clone()
+            }
+        }
+        let port = changed.ports[changed.ports.len() - 1].clone()
+        done = "Published port ${port.container_port} of ${site.name} as '${port.name}' on ${port_url(changed, port, "localhost")}"
+        added = .Some(port)
+    } else if id == "unpublish-port" {
+        let kept: Vec<SitePort> = []
+        for p in site.ports {
+            if p.name != name {
+                kept.push(p.clone())
+            }
+        }
+        changed.ports = move kept
+        done = "Closed port '${name}' of ${site.name}"
+    } else if id == "set-primary-port" {
+        for p in site.ports {
+            if p.primary && p.name == name {
+                return .Some(ActionOutcome { ok: true, message: "'${name}' is already the primary port of ${site.name}" })
+            }
+        }
+        changed = with_primary(site, name)
+        done = "'${name}' is now the primary port of ${site.name}: ${site_url(changed, load_settings(root_dir).router_mode)}"
+    } else {
+        return .None
+    }
+    let written = scaffold_site_on_disk(root_dir, changed)
+    if !written.ok || written.created_files.is_empty() {
+        return .Some(refused(written.message))
+    }
+    let out = if id == "set-primary-port" {
+        // Docker publishes the same ports as before
+        ActionOutcome { ok: true, message: done }
+    } else if is_container_running(site.container_id) {
+        job_outcome(root_dir, changed, id, apply_ports_script(root_dir, changed, added, done), "Changing the ports of ${site.name}...")
+    } else {
+        ActionOutcome { ok: true, message: "${done}. It takes effect when the site starts" }
+    }
+    // The compose file has the change now, even if the job could not start
+    out.site_changed = true
+    site = changed.clone()
+    .Some(out)
+}

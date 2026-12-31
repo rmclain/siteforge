@@ -1,0 +1,344 @@
+namespace siteforge
+
+fn node_site(stack: str, template: str, db: str) -> Site needs { std.sys.Random } {
+    made_site(NewSiteRequest { name: "My App", stack: stack.clone(), template: template.clone(), db_engine: db.clone() }, [])
+}
+
+/// Its files written, and a docker binary that SiteForge can find.
+fn node_site_on_disk(root: str, stack: str) -> Site needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/usr/local/bin")?
+    std.sys.write_text("/usr/local/bin/docker", "")?
+    let site = node_site(stack, "", "none")
+    assert scaffold_site_on_disk(root, site).ok
+    site
+}
+
+fn fastapi_blueprint() -> Blueprint {
+    Blueprint {
+        id: "bp-fast"
+        name: "FastAPI"
+        category: "Custom"
+        stack: "custom"
+        description: "FastAPI"
+        image: "python:3.13-slim"
+        scaffold: ["pip install fastapi uvicorn"]
+        dev_command: "uvicorn main:app --host 0.0.0.0 --port {port}"
+        ports: [PortSpec { name: "web", container_port: 8000 }]
+        admin_path: "/docs"
+    }
+}
+
+test "detect_package_manager reads the lockfile" {
+    provide { std.sys.MemFs } {
+        for (file, pm) in [("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lockb", "bun"), ("bun.lock", "bun"), ("package-lock.json", "npm"), ("README.md", "npm")] {
+            let dir = "/mem/pm-${file}"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text("${dir}/${file}", "")?
+            assert detect_package_manager(dir) == pm
+        }
+        assert detect_package_manager("/mem/none") == "npm"
+    }
+}
+
+test "Node, custom, Ghost and static sites each have their own actions" {
+    provide { std.sys.Random.Fixed } {
+        let node_only = ["set-node-version", "install", "pm", "build", "preview-production", "add-service"]
+        let vite = action_ids(site_actions(node_site("vite", "", "none")).view_of())
+        for id in node_only {
+            assert vite.contains(id)
+        }
+        for id in ["artisan", "wp-admin", "run", "set-image", "open-admin", "prisma-push", "app-setup"] {
+            assert !vite.contains(id)
+        }
+        let brochure = action_ids(site_actions(static_site()).view_of())
+        for id in node_only {
+            assert !brochure.contains(id)
+        }
+        // Nothing to build
+        assert !action_ids(site_actions(node_site("express", "", "none")).view_of()).contains("build")
+
+        let ghost = action_ids(site_actions(node_site("ghost", "", "")).view_of())
+        assert ghost.contains("open-admin")
+        for id in node_only {
+            assert !ghost.contains(id)
+        }
+        let custom = action_ids(site_actions(made_site(NewSiteRequest { name: "Fast", blueprint_id: "bp-fast" }, [fastapi_blueprint()])).view_of())
+        for id in ["run", "set-image", "add-service", "open-admin"] {
+            assert custom.contains(id)
+        }
+        for id in ["pm", "install", "build", "set-node-version"] {
+            assert !custom.contains(id)
+        }
+    }
+}
+
+test "add-service is destructive only when the site has a database" {
+    provide { std.sys.Random.Fixed } {
+        let plain = wp_action(node_site("vite", "", "none"), "add-service")
+        assert !plain.destructive
+        assert plain.params[0].choices == ["redis", "postgres", "mysql", "mongodb"]
+        let with_db = wp_action(node_site("vite", "", "postgres"), "add-service")
+        assert with_db.destructive
+        assert !with_db.params[0].choices.contains("postgres")
+    }
+}
+
+test "the start of a Vite site creates its project first" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let site = node_site("vite", "vue-ts", "none")
+        assert node_scaffold_command(site).contains("--template vue-ts")
+        std.sys.Fs.make_dir_all("/usr/local/bin")?
+        std.sys.write_text("/usr/local/bin/docker", "")?
+        let (ok, script) = prepare_lifecycle("/mem/node-start", site, "start")
+        assert ok
+        assert script.contains("--template vue-ts")
+        assert script.find("docker run --rm")? < script.find("compose up -d")?
+        assert script.contains("app/package.json ]; then")
+        let (_stop_ok, stop) = prepare_lifecycle("/mem/node-start", site, "stop")
+        assert !stop.contains("docker run")
+    }
+}
+
+test "a custom site keeps what its scaffold installed in an image of its own" {
+    provide { std.sys.Random.Fixed } {
+        let site = made_site(NewSiteRequest { name: "Fast", blueprint_id: "bp-fast" }, [fastapi_blueprint()])
+        assert custom_image(site) == "siteforge/site-fast:python-3.13-slim"
+        let yaml = generate_compose_yaml(site)
+        assert yaml.contains("image: \"siteforge/site-fast:python-3.13-slim\"")
+        assert yaml.contains("pull_policy: never")
+        let lines = scaffold_lines("/ws", site)
+        assert lines.contains("pip install fastapi uvicorn")
+        assert lines.contains("docker commit siteforge-setup-fast siteforge/site-fast:python-3.13-slim")
+        assert delete_script("/ws", site, true).contains("docker image ls -q siteforge/site-fast")
+        site.scaffold = []
+        assert custom_image(site) == "python:3.13-slim"
+        assert scaffold_lines("/ws", site).is_empty()
+    }
+}
+
+test "Express and Fastify starters are written only while there is no package.json" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/node-starter"
+        let site = node_site_on_disk(root, "express")?
+        let app = "${root}/my-app/app"
+        assert std.sys.Fs.read_text("${app}/package.json")?.contains("\"express\"")
+        let server = std.sys.Fs.read_text("${app}/server.js")?
+        assert server.contains("process.env.PORT")
+        assert server.contains("/health")
+        assert server.contains("port $${port}`")
+        std.sys.Fs.remove("${app}/server.js")?
+        assert scaffold_site_on_disk(root, site).ok
+        assert !path_exists("${app}/server.js")
+
+        let files = node_starter_files(node_site("express", "fastify", "none"))
+        assert files[0].body.contains("from 'fastify'")
+        assert files[1].body.contains("\"fastify\"")
+        assert node_starter_files(node_site("vite", "", "none")).is_empty()
+    }
+}
+
+test "set-node-version and add-service refuse what the stack does not list, else rebuild" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/node-settings"
+        let site = node_site_on_disk(root, "vite")?
+        let bad = run_site_action(root, mut site, "set-node-version", [ActionArg { key: "version", value: "18" }])
+        assert !bad.ok
+        assert bad.message.contains("22, 20")
+        assert site.runtime_version == "22"
+
+        let out = run_site_action(root, mut site, "set-node-version", [ActionArg { key: "version", value: "20" }])
+        assert out.site_changed
+        assert site.runtime_version == "20"
+        let compose = "${root}/my-app/docker-compose.yml"
+        assert std.sys.Fs.read_text(compose)?.contains("node_modules_20:/app/node_modules")
+        std.sys.write_text(job_file(root, outcome_job(out).id, "exit"), "0")?
+
+        let redis = run_site_action(root, mut site, "add-service", [ActionArg { key: "service", value: "redis" }])
+        assert redis.site_changed
+        std.sys.write_text(job_file(root, outcome_job(redis).id, "exit"), "0")?
+        assert !run_site_action(root, mut site, "add-service", [ActionArg { key: "service", value: "redis" }]).ok
+        assert run_site_action(root, mut site, "add-service", [ActionArg { key: "service", value: "mysql" }]).ok
+        assert site.db_engine == "mysql"
+        assert site.db_version == "8.4"
+        let yaml = std.sys.Fs.read_text(compose)?
+        assert yaml.contains("REDIS_URL")
+        assert yaml.contains("DATABASE_URL: \"mysql://")
+    }
+}
+
+test "package commands run with the lockfile's package manager, and only with a package.json" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/node-pm"
+        let site = node_site_on_disk(root, "vite")?
+        let args = [ActionArg { key: "args", value: "add zod" }]
+        let early = run_site_action(root, mut site, "pm", args)
+        assert !early.ok
+        assert early.message.contains("package.json")
+        std.sys.write_text("${root}/my-app/app/package.json", "{}")?
+        std.sys.write_text("${root}/my-app/app/pnpm-lock.yaml", "")?
+        let out = run_site_action(root, mut site, "pm", args)
+        assert out.ok
+        assert std.sys.Fs.read_text(job_file(root, outcome_job(out).id, "sh"))?.contains("&& pnpm add zod")
+
+        assert pm_command("pnpm", " npm run lint ", "") == "true && npm run lint"
+        assert pm_command("npm", "npx eslint .", "") == "npx eslint ."
+        assert with_package_manager("bun", "npm run build", "").ends_with("&& bun run build")
+
+        assert !action_ids(site_actions_with_files(root, site).view_of()).contains("prisma-push")
+        std.sys.Fs.make_dir_all("${root}/my-app/app/prisma")?
+        std.sys.write_text("${root}/my-app/app/prisma/schema.prisma", "")?
+        assert action_ids(site_actions_with_files(root, site).view_of()).contains("prisma-push")
+    }
+}
+
+test "a custom site gets the package actions with a package.json, and refuses a bad image" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/custom-actions"
+        let site = made_site(NewSiteRequest { name: "Fast", blueprint_id: "bp-fast" }, [fastapi_blueprint()])
+        std.sys.Fs.make_dir_all("/usr/local/bin")?
+        std.sys.write_text("/usr/local/bin/docker", "")?
+        assert scaffold_site_on_disk(root, site).ok
+        std.sys.write_text("${root}/fast/app/package.json", "{}")?
+        let ids = action_ids(site_actions_with_files(root, site).view_of())
+        assert ids.contains("pm")
+        assert ids.contains("install")
+        for image in ["--privileged", "a b", "x;y"] {
+            assert !run_site_action(root, mut site, "set-image", [ActionArg { key: "image", value: image.clone() }]).ok
+        }
+        assert run_site_action(root, mut site, "set-image", [ActionArg { key: "image", value: "python:3.12-slim" }]).site_changed
+        assert std.sys.Fs.read_text("${root}/fast/docker-compose.yml")?.contains("siteforge/site-fast:python-3.12-slim")
+    }
+}
+
+test "run: steps make a setup job; without steps the first start completes the site" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/node-setup"
+        let site = node_site_on_disk(root, "vite")?
+        assert !needs_install(site)
+        let started = Job { id: "1", site_id: site.id.clone(), kind: "start", status: "ok", message: "", log_tail: "", started_unix: 0, finished_unix: 0 }
+        let plain = site.clone()
+        assert settle_site_job(root, mut plain, started).is_none()
+        assert plain.installed
+
+        site.post_install = ["run:npm i -D tailwindcss @tailwindcss/vite", "other"]
+        assert needs_install(site)
+        let _ = settle_site_job(root, mut site, started)
+        assert !site.installed
+        let job = outcome_job(begin_install(root, site))
+        assert job.kind == "app-setup"
+        let script = std.sys.Fs.read_text(job_file(root, job.id, "sh"))?
+        assert script.contains("app 'npm i -D tailwindcss @tailwindcss/vite'")
+        assert script.contains("no such step")
+        job.status = "ok"
+        let _ = settle_site_job(root, mut site, job)
+        assert site.installed
+    }
+}
+
+test "an old Next.js site keeps its server.mjs, and one without it moves to the catalog's commands" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/old-next"
+        let site = migrate_site(default_sites()[3])
+        let gone = site.clone()
+        use_catalog_next(root, mut gone)
+        assert gone.dev_command.contains("next dev")
+        assert gone.same_port
+        assert scaffold_lines(root, gone).contains("create-next-app@15")
+        std.sys.Fs.make_dir_all("${root}/next-docs/app")?
+        std.sys.write_text("${root}/next-docs/app/server.mjs", "")?
+        let kept = site.clone()
+        use_catalog_next(root, mut kept)
+        assert kept == site
+        assert scaffold_lines(root, kept).is_empty()
+    }
+}
+
+/// The site of a clone whose project is in `subdir`, with these files in the clone.
+fn subfolder_site(root: str, subdir: str, files: [(str, str)]) -> Site needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let site = node_site_on_disk(root, "vite")?
+    site.repo = .Some(SiteRepo { full_name: "acme/shop", branch: "main", folder: "app", subdir: subdir.clone(), kind: "vite", slug: "shop" })
+    for (path, body) in files {
+        assert write_file("${root}/my-app/app/${path}", body)
+    }
+    site
+}
+
+/// The script of the job that the action starts. No container runs in a test, so this skips the
+/// check for one in run_site_action.
+fn action_script(root: str, mut site: Site, id: str, args: [ActionArg]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    for action in site_actions_with_files(root, site) {
+        if action.id == id {
+            let out = run_node_action(root, mut site, action, args) ?? refused("none")
+            assert out.ok
+            let job = outcome_job(out).id
+            std.sys.write_text(job_file(root, job, "exit"), "0")?
+            return std.sys.Fs.read_text(job_file(root, job, "sh"))?
+        }
+    }
+    ""
+}
+
+test "a project in a plain subfolder installs, builds and pushes its schema there" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/node-subfolder"
+        let site = subfolder_site(root, "web", [("web/package.json", "{}"), ("web/pnpm-lock.yaml", ""), ("package-lock.json", ""), ("prisma/schema.prisma", "")])?
+        // The schema in the root belongs to something else
+        assert !action_ids(site_actions_with_files(root, site).view_of()).contains("prisma-push")
+        assert write_file("${root}/my-app/app/web/prisma/schema.prisma", "")
+        let push_shown = false
+        for a in site_actions_with_files(root, site) {
+            push_shown = push_shown || a.id == "prisma-push" && a.description.contains(" web/prisma/schema.prisma")
+        }
+        assert push_shown
+
+        // The store of pnpm goes in the folder's own node_modules, so cd comes first
+        let install = action_script(root, mut site, "install", [])?
+        assert install.contains("cd web && export") && install.contains("&& pnpm install")
+        let build = action_script(root, mut site, "build", [])?
+        assert build.contains("cd web && export") && build.contains("&& pnpm run build")
+        assert action_script(root, mut site, "pm", [ActionArg { key: "args", value: "npx eslint ." }])?.contains("app 'cd web && npx eslint .'")
+        let push = action_script(root, mut site, "prisma-push", [])?
+        assert push.contains("app 'cd web && ") && push.contains("prisma db push")
+    }
+}
+
+test "a workspace installs from the root and runs the rest in the project's folder" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/node-workspace"
+        let site = subfolder_site(root, "apps/web", [("package.json", "{}"), ("pnpm-workspace.yaml", "packages:\n  - apps/*\n"), ("pnpm-lock.yaml", ""), ("apps/web/package.json", "{}"), ("apps/web/prisma/schema.prisma", "")])?
+        let install = action_script(root, mut site, "install", [])?
+        assert install.contains("&& pnpm install") && !install.contains("cd apps/web")
+        // The store stays the one of the root, so cd comes last
+        let build = action_script(root, mut site, "build", [])?
+        assert build.contains("sh -c 'export") && build.contains("&& cd apps/web && pnpm run build")
+        assert action_script(root, mut site, "pm", [ActionArg { key: "args", value: "add zod" }])?.contains("&& cd apps/web && pnpm add zod")
+        assert action_script(root, mut site, "prisma-push", [])?.contains("app 'cd apps/web && ")
+    }
+}
+
+test "without a package.json in the project's folder the package actions use the root" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/node-root-package"
+        let site = subfolder_site(root, "backend", [("package.json", "{}"), ("yarn.lock", ""), ("backend/main.py", "")])?
+        let install = action_script(root, mut site, "install", [])?
+        assert install.contains("&& yarn install") && !install.contains("cd backend")
+    }
+}
+
+test "the start of a project in a plain subfolder installs with the lockfile of that folder" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/node-start-subfolder"
+        assert write_file("${root}/web/package.json", "{\"scripts\": {\"dev\": \"node server.js\"}}")
+        let site = imported_site(root, NewSiteRequest { name: "Shop" })
+        let install = node_install_command(site)
+        // The container looks for the lockfile after the cd, and the subshell keeps the cd from
+        // the dev command. The setup of pnpm comes after the cd too, as it uses the working folder
+        assert install.starts_with("(cd web && if [ -f package-lock.json ]; then npm install; elif [ -f pnpm-lock.yaml ]; then export ")
+        assert install.contains(" corepack enable pnpm && pnpm install; elif [ -f yarn.lock ]")
+        // Without a lockfile
+        assert install.ends_with("; else npm install; fi)")
+        // An install command of the person's own stays
+        site.install_command = "(cd web && npm ci)"
+        assert node_install_command(site) == "(cd web && npm ci)"
+    }
+}

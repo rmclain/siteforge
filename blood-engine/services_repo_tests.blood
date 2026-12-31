@@ -1,0 +1,171 @@
+namespace siteforge
+
+/// A WordPress site of a cloned wp-content repository with one plugin, saved in the registry.
+fn content_site(root: str) -> Site needs { std.sys.Fs, std.sys.Random } {
+    let none: Vec<Site> = []
+    write_all_files("${root}-clone", [("plugins/one/one.php", PLUGIN_FILE), (".git/HEAD", "ref: refs/heads/main\n")])
+    match import_cloned_folder(root, none.view_of(), "${root}-clone", "acme/shop", []) {
+        .Ok(site) => site.clone()
+        .Err(problem) => {
+            assert problem == ""
+            default_sites()[0].clone()
+        }
+    }
+}
+
+fn site_repo(site: Site) -> SiteRepo {
+    if site.repo is .Some(repo) {
+        return repo.clone()
+    }
+    SiteRepo { full_name: "", branch: "", folder: "", subdir: "", kind: "", slug: "" }
+}
+
+test "only a site with a repository has the GitHub actions" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let site = content_site("/mem/repo-actions")
+        let ids = action_ids(site_actions(site).view_of())
+        for id in ["open-github", "repo-status", "repo-pull", "repo-branch"] {
+            assert ids.contains(id)
+        }
+        site.repo = .None
+        let without = action_ids(site_actions(site).view_of())
+        for id in ["open-github", "repo-status", "repo-pull", "repo-branch"] {
+            assert !without.contains(id)
+        }
+        assert blocks_site("repo-pull") && blocks_site("repo-branch") && !blocks_site("repo-status")
+    }
+}
+
+test "no script stashes, resets, merges or forces, and none runs a hook of the clone" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/repo-scripts"
+        let site = content_site(root)
+        let repo = site_repo(site)
+        let pull = pull_script(root, site, repo, true)
+        assert pull.contains(" pull --ff-only ")
+        for script in [pull.clone(), branch_script(root, site, repo, "dev", true), repo_status_script(root, site, repo, true)] {
+            for word in [" reset", " stash", " --force", " -f origin", " merge ", " --discard", " checkout"] {
+                assert !script.contains(word)
+            }
+            assert script.contains("-c core.hooksPath=/dev/null")
+            // Every use of git but the look at its settings goes through repo_git
+            assert script.split("git -C \"$$clone\"").len() == 3
+        }
+        // The refusal comes before git changes anything
+        assert pull.find("has changed files")? < pull.find(" pull --ff-only ")?
+        assert !pull_script(root, site, repo, false).contains("gh auth git-credential")
+    }
+}
+
+test "a name that is no branch is refused" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/repo-names"
+        let site = content_site(root)
+        for name in ["-x", "a..b", "a b", "a/", "/a", "a//b", ".a", "a/.b", "a.lock", "a.", "a~1", "a^", "a:b", "@{u}", "@", "HEAD", "a\\b", "a\tb"] {
+            let out = run_site_action(root, mut site, "repo-branch", [ActionArg { key: "branch", value: name.clone() }])
+            assert !out.ok
+            assert out.message.contains("cannot be the name of a branch")
+        }
+        assert list_jobs(root).is_empty()
+        let out = run_site_action(root, mut site, "repo-branch", [ActionArg { key: "branch", value: " feature/it's-1 " }])
+        assert out.ok
+        assert outcome_job(out).kind == "repo-branch"
+        assert (read_file(job_file(root, outcome_job(out).id, "sh")) ?? "").contains("branch=${shell_quote("feature/it's-1")}\n")
+        // The next one waits for it
+        assert !run_site_action(root, mut site, "repo-pull", []).ok
+    }
+}
+
+test "open-github opens the branch that is checked out" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/repo-open"
+        let site = content_site(root)
+        assert write_file("${root}/${site.id}/repo/.git/HEAD", "ref: refs/heads/fix/a#1\n")
+        assert run_site_action(root, mut site, "open-github", []).open_url == .Some("https://github.com/acme/shop/tree/fix/a%231")
+        assert write_file("${root}/${site.id}/repo/.git/HEAD", "0123456789\n")
+        assert run_site_action(root, mut site, "open-github", []).open_url == .Some("https://github.com/acme/shop")
+    }
+}
+
+test "a pull saves the branch and a new plugin's mount, and the site is due for its setup" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/repo-settle"
+        let site = content_site(root)
+        site.installed = true
+        assert save_site(root, site)
+        assert site_repo(site).mounts.len() == 1
+        let begun = run_site_action(root, mut site, "repo-pull", [])
+        let job = outcome_job(begun)
+        write_all_files("${root}/${site.id}/repo", [("plugins/two/two.php", PLUGIN_FILE), (".git/HEAD", "ref: refs/heads/dev\n")])
+        std.sys.write_text(job_file(root, job.id, "log"), "Pulled 1 commit into dev\n")?
+        std.sys.write_text(job_file(root, job.id, "exit"), "0")?
+        let polls: u64 = 3
+        let ended = finish_and_save(root, mut site, begun, mut polls)
+        assert ended.ok && ended.message == "Pulled 1 commit into dev"
+        let saved = load_or_init_sites(root)[0].clone()
+        assert site_repo(saved).branch == "dev"
+        assert site_repo(saved).mounts.len() == 2
+        // It is stopped, so its next start does the setup
+        assert list_jobs(root).len() == 1
+        assert saved.installed && needs_install(saved)
+        assert action_ids(site_actions(saved).view_of()).contains("wp-install")
+
+        job.kind = "wp-install"
+        job.status = "ok"
+        assert settle_site_job(root, mut saved, job).is_none()
+        assert !needs_install(saved)
+    }
+}
+
+test "a pull without news and a failed one leave nothing to set up" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/repo-nothing"
+        let site = content_site(root)
+        site.installed = true
+        let job = Job { id: "1", site_id: site.id.clone(), kind: "repo-pull", status: "ok", message: "${NOTHING_NEW}up to date", log_tail: "", started_unix: 0, finished_unix: 0 }
+        let before = site.clone()
+        assert settle_site_job(root, mut site, job).is_none()
+        assert site == before
+        job.status = "failed"
+        job.message = "GitHub could not be reached"
+        assert settle_site_job(root, mut site, job).is_none()
+        assert site == before
+        // A branch without the site's project says so
+        let repo = site_repo(site)
+        repo.subdir = "gone"
+        site.repo = .Some(repo)
+        job.status = "ok"
+        job.message = "Switched to old"
+        assert (settle_site_job(root, mut site, job) ?? "").contains("is not in this branch")
+    }
+}
+
+test "new code gets its Composer packages although there is a vendor folder" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/repo-composer"
+        let site = content_site(root)
+        write_all_files("${root}/${site.id}/repo/plugins/one", [("composer.json", "{}"), ("vendor/autoload.php", "")])
+        let mount = site_repo(site).mounts[0].clone()
+        assert !repo_build_lines(root, site, mount).contains("composer:2")
+        let repo = site_repo(site)
+        repo.setup_due = true
+        site.repo = .Some(repo)
+        let lines = repo_build_lines(root, site, mount)
+        assert lines.contains("composer:2") && lines.contains("verb=update") && lines.contains("composer '\"$$verb\"' --no-interaction") && lines.contains("ls-files -- vendor")
+        assert !lines.contains("rm -rf vendor")
+    }
+}
+
+test "new code of a PHP app chooses its packages anew when the lockfile is not in the repository" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/repo-php"
+        let site = made_site(NewSiteRequest { name: "Shop", stack: "laravel" }, [])
+        let repo = SiteRepo { full_name: "acme/shop", branch: "main", folder: "app", subdir: "", kind: "laravel", slug: "shop" }
+        assert !repo_php_lines(root, site, repo, "Laravel").contains("$$verb")
+        repo.setup_due = true
+        site.repo = .Some(repo.clone())
+        assert repo_php_lines(root, site, repo, "Laravel").contains("app 'composer '\"$$verb\"'' ||")
+        assert write_file("${root}/${site.id}/app/package.json", "{}")
+        assert repo_php_lines(root, site, repo, "Laravel").contains(" && composer '\"$$verb\"'' ||")
+    }
+}

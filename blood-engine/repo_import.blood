@@ -1,0 +1,297 @@
+namespace siteforge
+
+/// A repository cloned into <root>/.siteforge/imports/<id>/repo that is no site yet.
+pub struct RepoImport {
+    pub id: str
+    /// owner/repo
+    pub full_name: str
+    pub branch: str
+    /// What a site can be made of, the likeliest first. Empty when nothing was recognised.
+    pub projects: Vec<RepoProject>
+}
+
+/// What <id>/import.json holds.
+@derive(std.Json)
+struct ImportRecord {
+    full_name: str
+    /// "" for the default branch
+    branch: str
+}
+
+const IMPORT_MAX_AGE_SECS: u64 = 86400
+
+fn imports_dir(root_dir: str) -> str {
+    std.path.join(root_dir, ".siteforge/imports")
+}
+
+fn import_dir(root_dir: str, id: str) -> str {
+    std.path.join(imports_dir(root_dir), id)
+}
+
+fn import_checkout(root_dir: str, id: str) -> str {
+    std.path.join(import_dir(root_dir, id), "repo")
+}
+
+/// When the import with this id began (ids are <unix seconds>-<repository>), or .None when it is
+/// no import id. Ids become folders that are removed, so nothing else may pass.
+fn import_started(id: str) -> Option<u64> {
+    for i in 0..id.len() {
+        if !is_alnum(id.byte(i)) && id.byte(i) != 45u8 {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_u64(id.split("-")[0])?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// Removes an import with its clone. A clone that became a site has moved, and stays.
+pub fn drop_repo_import(root_dir: str, id: str) needs { std.sys.Fs } {
+    if import_started(id).is_none() {
+        return
+    }
+    // First, because a clone that still runs stops without it, and can keep the folder from going
+    let _ = try {
+        std.sys.Fs.remove(std.path.join(import_dir(root_dir, id), "import.json"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = try {
+        std.sys.Fs.remove_tree(import_dir(root_dir, id))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn drop_old_imports(root_dir: str, now: u64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(imports_dir(root_dir)) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if import_started(entry.name) is .Some(started) && started + IMPORT_MAX_AGE_SECS < now {
+            drop_repo_import(root_dir, entry.name)
+        }
+    }
+}
+
+/// Makes the folder of a new import, and returns its id.
+fn claim_import(root_dir: str, repo_name: str, record: ImportRecord, now: u64) -> Option<str> needs { std.sys.Fs } {
+    let base = "${now}-${slugify_site_id(repo_name, "repo")}"
+    let id = base.clone()
+    let n: u64 = 2
+    let made = try {
+        std.sys.Fs.make_dir_all(imports_dir(root_dir))?
+        // Making the folder is what claims the id: another SiteForge process can clone the same
+        // repository in the same second
+        while true {
+            match try std.sys.Fs.create_dir_mode(import_dir(root_dir, id), 448u32) {
+                .Ok(_) => break
+                .Err(err) => {
+                    if !(err.kind is .Exists) {
+                        fail err
+                    }
+                }
+            }
+            id = "${base}-${n}"
+            n += 1
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if made && write_file(std.path.join(import_dir(root_dir, id), "import.json"), std.json.encode(record)) { .Some(id) } else { .None }
+}
+
+/// The first lines of a script that uses git with GitHub: they define the functions of
+/// script_basics and set `signed_in` when the GitHub CLI has a login.
+fn git_script_head(has_gh: bool) -> str {
+    // Messages that are compared below must be in English, and nothing may wait for an answer
+    let out = "exec 2>&1 </dev/null\nunset GH_DEBUG DEBUG GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_TRACE GIT_TRACE_CURL GIT_CURL_VERBOSE\n"
+    out.push("export LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= SSH_ASKPASS= GIT_LFS_SKIP_SMUDGE=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes' GH_PROMPT_DISABLED=1\n")
+    out.push(script_basics())
+    // Without the command line tools, /usr/bin/git opens a window that offers to install them
+    out.push("case \"$$(command -v git)\" in ''|/usr/bin/git) xcode-select -p >/dev/null 2>&1 || give_up 'Git is not installed. Run xcode-select --install in Terminal, then try again';; esac\n")
+    out.push("signed_in=\n")
+    if has_gh {
+        out.push("gh auth status --active --hostname github.com >/dev/null 2>&1 && signed_in=yes\n")
+    }
+    out
+}
+
+/// Shell lines for a function that runs git with its arguments: they put the login of the GitHub
+/// CLI before those. No token is in here: git asks gh for it when GitHub wants one.
+fn github_git_args(has_gh: bool) -> str {
+    // For this command only, the empty helper switches off the ones in the person's settings.
+    // Submodules often have an ssh address, which needs a key
+    let out = "  set -- -c url.https://github.com/.insteadOf=git@github.com: -c url.https://github.com/.insteadOf=ssh://git@github.com/ \"$$@\"\n"
+    if has_gh {
+        out.push("  [ -z \"$$signed_in\" ] || set -- -c 'credential.helper=!gh auth git-credential' \"$$@\"\n")
+    }
+    out.push("  set -- -c credential.helper= \"$$@\"\n")
+    out
+}
+
+/// Shell functions that read what git wrote to the file $output. github_failure gives up with the
+/// reason when GitHub refused $repo or could not be reached, and else returns.
+fn git_failure_functions() -> str {
+    let out = "said() { grep -qiE \"$$1\" \"$$output\"; }\n"
+    out.push("why() { grep -E '^(fatal|error|remote):' \"$$output\" | tail -n 1; }\n")
+    out.push("github_failure() {\n")
+    out.push("  if said 'smudge filter lfs failed'; then give_up \"Git LFS could not download the large files of $$repo. The job log says why\"; fi\n")
+    out.push("  if said 'saml|single sign-on'; then give_up \"The organisation of $$repo uses single sign-on (SSO). Allow the GitHub CLI for it at https://github.com/settings/applications, or run gh auth refresh, then try again\"; fi\n")
+    out.push("  if said 'repository .*not found|could not read username|authentication failed|returned error: 40[134]'; then\n")
+    out.push("    [ -n \"$$signed_in\" ] || give_up \"GitHub shows no public repository $$repo. Check the name, or connect GitHub first if it is private\"\n")
+    out.push("    give_up \"Your GitHub login cannot read $$repo, or it does not exist. Check the name or ask its owner for access. If its organisation uses single sign-on (SSO), allow the GitHub CLI for it at https://github.com/settings/applications\"\n  fi\n")
+    out.push("  if said 'could not resolve|failed to connect|could.?n.t connect|timed out|connection (reset|refused)|network is|early eof|returned error: 5'; then give_up \"GitHub could not be reached. Check the internet connection, then try again\"; fi\n")
+    out.push("  return 0\n}\n")
+    out
+}
+
+/// The script that clones `full_name` into `work`/repo. The clone only gets that name once it is
+/// complete.
+fn clone_script(work: str, full_name: str, branch: str, has_gh: bool) -> str {
+    let out = git_script_head(has_gh)
+    out.push("work=${shell_quote(work)}\nrepo=${shell_quote(full_name)}\nbranch=${shell_quote(branch)}\noutput=\"$$work/output\"\n")
+    out.push("remote_git() {\n${github_git_args(has_gh)}")
+    // Git redraws its progress with carriage returns, and the job log is read by line
+    // Dropping the import takes import.json away, and then git must not go on downloading
+    out.push("  { git \"$$@\" & pid=$$!\n    (while kill -0 $$pid; do [ -f \"$$work/import.json\" ] || kill $$pid; sleep 1; done) >/dev/null 2>&1 &\n")
+    out.push("    wait $$pid; echo $$? >\"$$work/code\"; } 2>&1 | tr -u '\\r' '\\n' | tee \"$$output\"\n")
+    out.push("  code=1\n  read -r code <\"$$work/code\"\n  return \"$$code\"\n}\n")
+    out.push(git_failure_functions())
+    out.push("failed() {\n  rm -rf \"$$work/clone\"\n  [ -f \"$$work/import.json\" ] || give_up \"Stopped cloning $$repo\"\n")
+    out.push("  if said 'remote branch .* not found'; then give_up \"$$repo has no branch '$$branch'. Choose another one, or leave it out to get the default branch\"; fi\n")
+    out.push("  github_failure\n  give_up \"Could not clone $$repo: $$(why)\"\n}\n")
+
+    out.push("say \"Cloning $$repo\"\n")
+    let wanted = if branch.is_empty() { "" } else { " \"--branch=$$branch\"" }
+    out.push("remote_git clone --progress${wanted} -- \"https://github.com/$$repo.git\" \"$$work/clone\" || failed\n")
+    out.push("git -C \"$$work/clone\" rev-parse -q --verify HEAD >/dev/null || { rm -rf \"$$work/clone\"; give_up \"$$repo is empty. Push a first commit to it, then import it again\"; }\n")
+    // A submodule is often optional or somebody else's, so it does not spoil the import
+    out.push("note=\nif [ -f \"$$work/clone/.gitmodules\" ]; then\n  remote_git -C \"$$work/clone\" submodule update --init --recursive --progress || note=\". Not all its submodules could be cloned: $$(why)\"\nfi\n")
+    out.push("mv \"$$work/clone\" \"$$work/repo\" || give_up \"Could not save the clone of $$repo\"\n")
+    out.push("say \"Cloned $$repo$$note\"\n")
+    out
+}
+
+/// The job that clones or cloned this import, as it is now.
+pub fn repo_import_job(root_dir: str, id: str) -> Option<Job> needs { std.sys.Fs, std.sys.Process } {
+    if import_started(id).is_none() {
+        return .None
+    }
+    let job_id = read_file(std.path.join(import_dir(root_dir, id), "job")) ?? ""
+    for known in job_ids(root_dir) {
+        if known == job_id && read_job(root_dir, known) is .Some(job) {
+            return .Some(poll_job(root_dir, job))
+        }
+    }
+    .None
+}
+
+/// Starts the job that clones a GitHub repository (owner/repo) with its full history. Returns the
+/// id for read_repo_import, which finds the clone once the job has ended ok; "" when no job began.
+/// An empty branch is the default one. Public repositories need no login.
+pub fn begin_repo_clone(root_dir: str, full_name: str, branch: str) -> (str, ActionOutcome) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let name = match parse_repo_ref(full_name) {
+        .Ok(parsed) => parsed.clone()
+        .Err(problem) => return ("", refused(problem))
+    }
+    let now = (std.time.wall_ns() / 1000000000i64).to_u64()
+    drop_old_imports(root_dir, now)
+    let wanted = branch.trim().clone()
+    let .Some(id) = claim_import(root_dir, name.split("/")[1], ImportRecord { full_name: name.clone(), branch: wanted.clone() }, now) else {
+        return ("", refused("Could not make a folder for the clone in ${imports_dir(root_dir)}"))
+    }
+    let job = start_job(root_dir, GITHUB_JOB_ID, "github-clone", clone_script(import_dir(root_dir, id), name, wanted, resolve_gh_bin().is_some()))
+    if job.status == "failed" {
+        drop_repo_import(root_dir, id)
+        return ("", refused(job.message))
+    }
+    // Without it the import still works, but another call cannot wait for its clone
+    let _ = write_file(std.path.join(import_dir(root_dir, id), "job"), job.id)
+    (id, ActionOutcome { ok: true, message: "Cloning ${name}...", job: .Some(move job) })
+}
+
+/// A finished clone and the projects found in it; .None while it is not finished or when it is gone.
+pub fn read_repo_import(root_dir: str, id: str) -> Option<RepoImport> needs { std.sys.Fs } {
+    let checkout = import_checkout(root_dir, id)
+    if import_started(id).is_none() || !path_exists(checkout) {
+        return .None
+    }
+    let record = try {
+        std.json.decode<ImportRecord>(read_file(std.path.join(import_dir(root_dir, id), "import.json")) ?? "")?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Ok(full_name) = parse_repo_ref(record.full_name) else {
+        return .None
+    }
+    .Some(RepoImport {
+        id: id.clone()
+        full_name: full_name.clone()
+        branch: if record.branch.is_empty() { checked_out_branch(checkout) } else { record.branch.clone() }
+        projects: detect_repo_projects(checkout, full_name.split("/")[1])
+    })
+}
+
+/// The project for a repository in which nothing was recognised: `bp` says how to run it.
+pub fn manual_repo_project(bp: Blueprint) -> RepoProject {
+    RepoProject {
+        kind: "custom"
+        label: bp.name.clone()
+        subdir: ""
+        slug: ""
+        app_version: ""
+        parent_theme: ""
+        required_plugins: []
+        reasons: ["The blueprint ${bp.id} was chosen for it"]
+        warnings: []
+        blueprint: bp.clone()
+    }
+}
+
+/// Makes a site of one project of an import: the clone moves into the site's folder, and the site
+/// is saved, but not started. After an .Err the clone is back in the import, so that it can be
+/// tried again. An empty req.name is the repository's name.
+pub fn create_repo_site(root_dir: str, sites: [Site], import: RepoImport, project: RepoProject, req: NewSiteRequest) -> Result<Site, str> needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if import_started(import.id).is_none() {
+        return .Err("There is no import '${import.id}'")
+    }
+    if project.kind == "custom" && repo_folder(project.blueprint.stack) != "app" {
+        return .Err("The blueprint ${project.blueprint.id} would not show the files of ${import.full_name}. Choose one that runs the project itself")
+    }
+    let wanted = req.clone()
+    if wanted.name.trim().is_empty() {
+        wanted.name = import.full_name.split("/")[1].clone()
+    }
+    let (made, errors) = build_repo_site(sites, wanted, project, import.full_name, import.branch, root_dir, listening_ports().view_of())
+    let .Some(site) = made else {
+        return .Err(std.text.join(errors, "; "))
+    }
+    let added = add_repo_site(root_dir, site, import_checkout(root_dir, import.id))
+    if added.is_ok() {
+        drop_repo_import(root_dir, import.id)
+    }
+    added
+}
+
+/// What was found in a repository and why, for the terminal.
+fn import_summary(import: RepoImport) -> str {
+    let on = if import.branch.is_empty() { "" } else { " (branch ${import.branch})" }
+    if import.projects.is_empty() {
+        return "SiteForge does not recognise a project in ${import.full_name}${on}"
+    }
+    let out = "Found in ${import.full_name}${on}:"
+    for i in 0..import.projects.len() {
+        let p = import.projects[i].clone()
+        let place = if p.subdir.is_empty() { "" } else { " in ${p.subdir}/" }
+        out.push("\n  ${i + 1}. ${p.label}${place}: ${std.text.join(p.reasons, "; ")}")
+        for w in p.warnings {
+            out.push("\n     Note: ${w}")
+        }
+    }
+    out
+}

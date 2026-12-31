@@ -1,0 +1,323 @@
+namespace siteforge
+
+/// Every colour, distance, corner and text size of the window. Views take them from here only.
+pub struct Theme {
+    pub dark: bool
+    /// The same choice for the controls of ui.kit.
+    pub kit: ui.tokens.Theme
+
+    /// Behind everything. Content lies on solid surfaces; only the sidebar and overlays are glass.
+    pub background: ui.Color
+    pub surface: ui.Color
+    pub code: ui.Color
+    pub field: ui.Color
+    /// The tint of the glass in the sidebar.
+    pub sidebar: ui.Color
+    /// The tint of the glass of an overlay, and what it lays over the rest of the window.
+    pub overlay: ui.Color
+    pub scrim: ui.Color
+    pub hover: ui.Color
+    pub selected: ui.Color
+    pub line: ui.Color
+
+    pub text: ui.Color
+    pub text_muted: ui.Color
+    pub text_code: ui.Color
+    pub accent: ui.Color
+    pub accent_hover: ui.Color
+    pub on_accent: ui.Color
+    /// Accent, warning and error as text or as a dot.
+    pub good: ui.Color
+    pub busy: ui.Color
+    pub bad: ui.Color
+    pub idle: ui.Color
+    pub danger: ui.Color
+    pub danger_hover: ui.Color
+    pub on_danger: ui.Color
+
+    pub space_xs: f32 = 4.0
+    pub space_s: f32 = 8.0
+    pub space_m: f32 = 12.0
+    pub space_l: f32 = 16.0
+    pub space_xl: f32 = 24.0
+
+    pub radius_s: f32 = 6.0
+    pub radius_m: f32 = 8.0
+    pub radius_l: f32 = 12.0
+
+    pub size_title: f32 = 22.0
+    pub size_heading: f32 = 15.0
+    pub size_body: f32 = 13.0
+    pub size_small: f32 = 12.0
+    pub size_tiny: f32 = 11.0
+}
+
+pub fn theme_for(dark: bool) -> Theme {
+    if dark {
+        Theme {
+            dark: true
+            kit: .Dark
+            background: ui.Color.srgb(22, 24, 28, 1.0)
+            surface: ui.Color.srgb(32, 35, 41, 1.0)
+            code: ui.Color.srgb(15, 17, 20, 1.0)
+            field: ui.Color.srgb(15, 17, 20, 1.0)
+            sidebar: ui.Color.srgb(30, 33, 39, 0.72)
+            overlay: ui.Color.srgb(36, 40, 47, 0.985)
+            scrim: ui.Color.srgb(0, 0, 0, 0.5)
+            hover: ui.Color.srgb(255, 255, 255, 0.07)
+            selected: ui.Color.srgb(41, 66, 52, 1.0)
+            line: ui.Color.srgb(255, 255, 255, 0.1)
+            text: ui.Color.srgb(242, 245, 249, 1.0)
+            text_muted: ui.Color.srgb(160, 171, 184, 1.0)
+            text_code: ui.Color.srgb(196, 222, 206, 1.0)
+            accent: ui.Color.srgb(81, 187, 123, 1.0)
+            accent_hover: ui.Color.srgb(104, 204, 144, 1.0)
+            on_accent: ui.Color.srgb(10, 18, 14, 1.0)
+            good: ui.Color.srgb(98, 204, 140, 1.0)
+            busy: ui.Color.srgb(245, 179, 66, 1.0)
+            bad: ui.Color.srgb(255, 128, 122, 1.0)
+            idle: ui.Color.srgb(120, 131, 145, 1.0)
+            danger: ui.Color.srgb(196, 52, 52, 1.0)
+            danger_hover: ui.Color.srgb(176, 40, 40, 1.0)
+            on_danger: ui.Color.srgb(255, 255, 255, 1.0)
+        }
+    } else {
+        Theme {
+            dark: false
+            kit: .Light
+            background: ui.Color.srgb(247, 248, 250, 1.0)
+            surface: ui.Color.srgb(255, 255, 255, 1.0)
+            code: ui.Color.srgb(238, 241, 245, 1.0)
+            field: ui.Color.srgb(255, 255, 255, 1.0)
+            sidebar: ui.Color.srgb(233, 237, 242, 0.72)
+            overlay: ui.Color.srgb(250, 251, 252, 0.985)
+            scrim: ui.Color.srgb(15, 23, 42, 0.28)
+            hover: ui.Color.srgb(15, 23, 42, 0.06)
+            selected: ui.Color.srgb(208, 228, 215, 1.0)
+            line: ui.Color.srgb(15, 23, 42, 0.13)
+            text: ui.Color.srgb(15, 23, 42, 1.0)
+            text_muted: ui.Color.srgb(71, 85, 105, 1.0)
+            text_code: ui.Color.srgb(30, 41, 59, 1.0)
+            accent: ui.Color.srgb(21, 128, 61, 1.0)
+            accent_hover: ui.Color.srgb(17, 108, 51, 1.0)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            good: ui.Color.srgb(21, 115, 56, 1.0)
+            busy: ui.Color.srgb(217, 119, 6, 1.0)
+            bad: ui.Color.srgb(185, 28, 28, 1.0)
+            idle: ui.Color.srgb(130, 142, 158, 1.0)
+            danger: ui.Color.srgb(200, 38, 38, 1.0)
+            danger_hover: ui.Color.srgb(170, 28, 28, 1.0)
+            on_danger: ui.Color.srgb(255, 255, 255, 1.0)
+        }
+    }
+}
+
+/// The theme as styles for one frame. Make them once per draw: a StyleId does not outlive its frame.
+pub struct Styles {
+    pub card: ui.StyleId
+    pub code_box: ui.StyleId
+    pub field: ui.StyleId
+    /// A field that shows its hint: pkg/ui paints a hint like typed text.
+    pub field_empty: ui.StyleId
+    pub line: ui.StyleId
+    pub row: ui.StyleId
+    pub row_selected: ui.StyleId
+    pub title: ui.StyleId
+    pub heading: ui.StyleId
+    pub label: ui.StyleId
+    pub body: ui.StyleId
+    pub body_bold: ui.StyleId
+    pub muted: ui.StyleId
+    pub code: ui.StyleId
+    pub good: ui.StyleId
+    pub bad: ui.StyleId
+    pub primary: ui.StyleId
+    pub danger: ui.StyleId
+    pub subtle: ui.StyleId
+    /// The box and the text of a button that cannot be used now.
+    pub disabled: ui.StyleId
+    pub disabled_text: ui.StyleId
+    /// Something the person still has to do, inside a card.
+    pub notice: ui.StyleId
+    /// The box around an address that opens on a click, and around one that does not.
+    pub link: ui.StyleId
+    pub no_link: ui.StyleId
+    pub terminal: ui.StyleId
+}
+
+pub fn styles_for(mut v: ui.View<AppMsg>, t: Theme) -> Styles {
+    let button_pad = ui.Insets.xy(t.space_m, 7.0)
+    let button_font = ui.Font { size_pt: t.size_small, face: ui.FACE_SEMIBOLD, align: .Center }
+    let row_pad = ui.Insets.xy(t.space_s, t.space_s)
+    Styles {
+        card: v.style(ui.Style { bg: .Some(t.surface), radius: t.radius_l, border: .Some(t.line), border_w: 1.0, pad: ui.Insets.all(t.space_l) })
+        code_box: v.style(ui.Style { bg: .Some(t.code), radius: t.radius_m, pad: ui.Insets.all(t.space_m) })
+        field: v.style(ui.Style { bg: .Some(t.field), color: .Some(t.text), border: .Some(t.line), border_w: 1.0, radius: t.radius_m, pad: ui.Insets.xy(10.0, 6.0), font: ui.Font { size_pt: t.size_body } })
+        field_empty: v.style(ui.Style { bg: .Some(t.field), color: .Some(t.idle), caret_ink: .Some(t.text), border: .Some(t.line), border_w: 1.0, radius: t.radius_m, pad: ui.Insets.xy(10.0, 6.0), font: ui.Font { size_pt: t.size_body } })
+        line: v.style(ui.Style { bg: .Some(t.line) })
+        row: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hover), radius: t.radius_m, pad: row_pad })
+        row_selected: v.style(ui.Style { bg: .Some(t.selected), radius: t.radius_m, pad: row_pad })
+        title: v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: t.size_title, face: ui.FACE_BOLD } })
+        heading: v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: t.size_heading, face: ui.FACE_SEMIBOLD } })
+        label: v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font { size_pt: t.size_tiny, face: ui.FACE_SEMIBOLD } })
+        body: v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: t.size_body } })
+        body_bold: v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: t.size_body, face: ui.FACE_SEMIBOLD } })
+        muted: v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font { size_pt: t.size_small } })
+        code: v.style(ui.Style { color: .Some(t.text_code), font: ui.Font { size_pt: t.size_tiny, face: ui.FACE_MONO } })
+        good: v.style(ui.Style { color: .Some(t.good), font: ui.Font { size_pt: t.size_small, face: ui.FACE_SEMIBOLD } })
+        bad: v.style(ui.Style { color: .Some(t.bad), font: ui.Font { size_pt: t.size_small, face: ui.FACE_SEMIBOLD } })
+        primary: v.style(ui.Style { bg: .Some(t.accent), hover_bg: .Some(t.accent_hover), color: .Some(t.on_accent), radius: t.radius_m, pad: button_pad, font: button_font })
+        danger: v.style(ui.Style { bg: .Some(t.danger), hover_bg: .Some(t.danger_hover), color: .Some(t.on_danger), radius: t.radius_m, pad: button_pad, font: button_font })
+        subtle: v.style(ui.Style { bg: .Some(t.surface), hover_bg: .Some(t.hover), color: .Some(t.text), border: .Some(t.line), border_w: 1.0, radius: t.radius_m, pad: button_pad, font: button_font })
+        disabled: v.style(ui.Style { bg: .Some(t.code), radius: t.radius_m, pad: button_pad })
+        disabled_text: v.style(ui.Style { color: .Some(t.idle), font: button_font })
+        notice: v.style(ui.Style { bg: .Some(t.selected), radius: t.radius_m, pad: ui.Insets.xy(t.space_m, t.space_s) })
+        link: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hover), radius: t.radius_s, pad: ui.Insets.xy(t.space_xs, 2.0) })
+        terminal: v.style(ui.Style { bg: .Some(t.code), radius: t.radius_m, border: .Some(t.line), border_w: 1.0, clip_children: true })
+        no_link: v.style(ui.Style { pad: ui.Insets.xy(t.space_xs, 2.0) })
+    }
+}
+
+/// A switch with its label. The one of ui.kit is red when it is on, which reads as a problem here.
+pub fn draw_switch(mut v: ui.View<AppMsg>, key: str, label: str, on: bool, move msg: AppMsg, t: Theme, st: Styles) {
+    let track = v.style(ui.Style { bg: .Some(if on { t.accent } else { t.idle }), radius: 10.0, pad: ui.Insets.all(2.0) })
+    let thumb = v.style(ui.Style { bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)), radius: 8.0 })
+    v.row(key, ui.Box { w: .Hug, gap: t.space_s, align: .Center, style: st.row }) { mut v =>
+        v.row("track", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, justify: if on { .End } else { .Start }, align: .Center, style: track }) { mut v =>
+            v.rect("thumb", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: thumb })
+        }
+        v.text("label", label, st.body)
+    }
+    v.on_click(move msg)
+    v.describe_switch(on)
+}
+
+/// Text from a site, a blueprint or a program, without the characters that could disguise it:
+/// control characters and the marks that turn the direction of writing. Line breaks stay.
+pub fn visible_text(text: str) -> str {
+    let out = std.text.Builder.new()
+    for c in std.text.chars(text) {
+        let control = (c < 32 && c != 10) || (c >= 127 && c < 160)
+        let turns = c == 1564 || c == 8206 || c == 8207 || (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297)
+        if c == 9 {
+            out.push_str("    ")
+        } else if !control && !turns {
+            out.push_char(c)
+        }
+    }
+    move out.finish()
+}
+
+/// v.text for text that SiteForge did not write itself. pkg/ui has text_untrusted only for terminals.
+pub fn text_untrusted(mut v: ui.View<AppMsg>, key: str, text: str, style: ui.StyleId) {
+    v.text(key, visible_text(text), style)
+}
+
+/// text_untrusted on one line, cut off with "..." where it would be wider than `width`.
+pub fn line_untrusted(mut v: ui.View<AppMsg>, key: str, text: str, width: f32, style: ui.StyleId) {
+    let line = visible_text(text).replace("\n", " ")
+    let font = v.lookup_style(style).font
+    if v.measure_text(line, font) <= width {
+        v.text(key, line, style)
+        return
+    }
+    // The longest beginning that fits
+    let fits: u64 = 0
+    let too_long = line.len()
+    while fits + 1 < too_long {
+        let middle = (fits + too_long) / 2
+        let start = std.text.get_view(line, 0, std.text.floor_char_boundary(line, middle)) ?? ""
+        if v.measure_text("${start}...", font) <= width {
+            fits = middle
+        } else {
+            too_long = middle
+        }
+    }
+    let start = std.text.get_view(line, 0, std.text.floor_char_boundary(line, fits)) ?? ""
+    v.text(key, "${start}...", style)
+}
+
+/// The text on a stack's badge.
+fn stack_short_label(stack: str) -> str {
+    if stack == "wordpress" {
+        "WP"
+    } else if stack == "laravel" {
+        "Laravel"
+    } else if stack == "symfony" {
+        "Symfony"
+    } else if stack == "nextjs" {
+        "Next.js"
+    } else if stack == "ghost" {
+        "Ghost"
+    } else if stack_spec(stack) is .Some(spec) {
+        spec.label.clone()
+    } else {
+        stack.clone()
+    }
+}
+
+/// The background of a stack's badge.
+fn stack_tint(stack: str, dark_mode: bool) -> ui.Color {
+    if dark_mode {
+        if stack == "wordpress" {
+            ui.Color.srgb(56, 152, 236, 0.09)
+        } else if stack == "laravel" {
+            ui.Color.srgb(240, 82, 82, 0.09)
+        } else if stack == "symfony" {
+            ui.Color.srgb(168, 128, 255, 0.09)
+        } else if stack == "nextjs" {
+            ui.Color.srgb(220, 228, 238, 0.08)
+        } else if stack == "ghost" {
+            ui.Color.srgb(56, 200, 196, 0.09)
+        } else {
+            ui.Color.srgb(245, 179, 66, 0.09)
+        }
+    } else {
+        if stack == "wordpress" {
+            ui.Color.srgb(219, 234, 254, 1.0)
+        } else if stack == "laravel" {
+            ui.Color.srgb(254, 226, 226, 1.0)
+        } else if stack == "symfony" {
+            ui.Color.srgb(237, 233, 254, 1.0)
+        } else if stack == "nextjs" {
+            ui.Color.srgb(226, 232, 240, 1.0)
+        } else if stack == "ghost" {
+            ui.Color.srgb(204, 251, 241, 1.0)
+        } else {
+            ui.Color.srgb(254, 243, 199, 1.0)
+        }
+    }
+}
+
+/// The text of a stack's badge.
+fn stack_fg(stack: str, dark_mode: bool) -> ui.Color {
+    if dark_mode {
+        if stack == "wordpress" {
+            ui.Color.srgb(122, 194, 255, 1.0)
+        } else if stack == "laravel" {
+            ui.Color.srgb(255, 134, 134, 1.0)
+        } else if stack == "symfony" {
+            ui.Color.srgb(198, 170, 255, 1.0)
+        } else if stack == "nextjs" {
+            ui.Color.srgb(224, 232, 240, 1.0)
+        } else if stack == "ghost" {
+            ui.Color.srgb(112, 232, 228, 1.0)
+        } else {
+            ui.Color.srgb(252, 204, 114, 1.0)
+        }
+    } else {
+        if stack == "wordpress" {
+            ui.Color.srgb(29, 78, 216, 1.0)
+        } else if stack == "laravel" {
+            ui.Color.srgb(185, 28, 28, 1.0)
+        } else if stack == "symfony" {
+            ui.Color.srgb(109, 40, 217, 1.0)
+        } else if stack == "nextjs" {
+            ui.Color.srgb(15, 23, 42, 1.0)
+        } else if stack == "ghost" {
+            ui.Color.srgb(15, 118, 110, 1.0)
+        } else {
+            ui.Color.srgb(180, 83, 9, 1.0)
+        }
+    }
+}

@@ -1,9 +1,47 @@
 namespace siteforge
 
-@derive(std.Json)
+/// The newest MCP version the server speaks; a client with an older one gets that.
+const MCP_VERSION: str = "2025-06-18"
+
+/// How long a tool waits for a job before it answers that the job still runs: 10 minutes.
+const MCP_WAIT_POLLS: u64 = 1200
+
+/// The most repositories list_github_repos returns; its query finds the others.
+const REPOS_LISTED: u64 = 100
+
+const LOG_LINES_DEFAULT: u64 = 200
+const LOG_LINES_MAX: u64 = 2000
+
+const PARSE_ERROR: i64 = -32700
+const INVALID_REQUEST: i64 = -32600
+const METHOD_NOT_FOUND: i64 = -32601
+const INVALID_PARAMS: i64 = -32602
+const RESOURCE_NOT_FOUND: i64 = -32002
+
+const GUIDE_URI: str = "siteforge://guide/file-placement"
+const HOSTS_URI: str = "siteforge://dns/hosts-block"
+
+const MCP_INSTRUCTIONS: str = "SiteForge runs local development sites in Docker on this Mac. To make a site: list_blueprints or list_stacks, create_site, start_site, then open_site_port. For a framework that has no blueprint: get_blueprint_schema, create_blueprint, then create_site with its id. To make a site of a GitHub repository: inspect_github_repo (list_github_repos finds the person's own), then create_site_from_github with its import_id, then start_site. list_site_actions shows what else can be done with a site (admin login, versions, database export, commands), and run_site_action does it. get_site says where the code goes. When a tool answers that a job is still running, call wait_for_job. Look at site_logs when a site does not answer."
+
+/// One argument of a tool. `kind` is string | boolean | integer | strings | object. `schema`
+/// replaces the schema made from the other fields.
+pub struct McpParam {
+    pub name: str
+    pub kind: str = "string"
+    pub description: str
+    pub required: bool = false
+    pub choices: Vec<str> = []
+    pub schema: str = ""
+}
+
+/// A tool of the MCP server. tools/list, the check of a call's arguments and the app's MCP Hub
+/// all come from these.
 pub struct McpToolDef {
     pub name: str
     pub description: str
+    pub params: Vec<McpParam> = []
+    pub read_only: bool = false
+    pub destructive: bool = false
 }
 
 @derive(std.Json)
@@ -15,501 +53,1228 @@ pub struct McpTextContent {
 @derive(std.Json)
 pub struct McpCallResult {
     pub content: Vec<McpTextContent>
+    @std.Json(rename: "isError")
     pub is_error: bool
 }
 
-pub fn mcp_tool_catalog() -> Vec<McpToolDef> {
-    let tools: Vec<McpToolDef> = []
-    tools.push(McpToolDef {
-        name: "list_sites"
-        description: "List all managed sites with domains, ports, status, and root paths"
-    })
-    tools.push(McpToolDef {
-        name: "create_and_install_site"
-        description: "Create a new site (params: name, domain, stack or blueprint_id), scaffold files on disk, and return exact file-placement layout"
-    })
-    tools.push(McpToolDef {
-        name: "get_site_layout"
-        description: "Return exact directory paths and file-placement rules for a site_id (themes, plugins, controllers, views, public_dir)"
-    })
-    tools.push(McpToolDef {
-        name: "start_site"
-        description: "Start a containerized site by site_id and persist running status"
-    })
-    tools.push(McpToolDef {
-        name: "stop_site"
-        description: "Stop a containerized site by site_id and persist stopped status"
-    })
-    tools.push(McpToolDef {
-        name: "delete_site"
-        description: "Stop and remove containers/volumes, delete local files, and remove a site by site_id"
-    })
-    tools.push(McpToolDef {
-        name: "validate_local_dns"
-        description: "Check /etc/hosts for all managed .local domains and generate sync-local-dns.sh"
-    })
-    tools.push(McpToolDef {
-        name: "batch_health_check"
-        description: "Run parallel health checks across all managed sites"
-    })
-    tools.push(McpToolDef {
-        name: "batch_provision"
-        description: "Provision container compose manifests in parallel across all sites"
-    })
-    tools.push(McpToolDef {
-        name: "run_automation"
-        description: "Execute parallel automation pipeline (compose, SSL, DB, MCP) for a site_id"
-    })
-    tools.push(McpToolDef {
-        name: "generate_compose"
-        description: "Generate docker-compose.yml for a site_id"
-    })
-    tools.push(McpToolDef {
-        name: "list_blueprints"
-        description: "List all 12 curated container stack blueprints with versions and hooks"
-    })
-    tools.push(McpToolDef {
-        name: "mcp_status"
-        description: "Return SiteForge MCP server status, workspace root, and parallel worker count"
-    })
-    tools
+/// JSON text that is written as it is.
+@derive(std.Json)
+@std.Json(transparent)
+struct RawJson {
+    @std.Json(raw)
+    text: str
 }
 
-fn tools_list_json_with_schemas() -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str("{\"tools\":[")
-    b.push_str("{\"name\":\"list_sites\",\"description\":\"List all managed sites with domains, ports, status, and root paths\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-    b.push_str("{\"name\":\"create_and_install_site\",\"description\":\"Create and scaffold a new containerized site on disk, returning exact file placement directories\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"},\"stack\":{\"type\":\"string\",\"enum\":[\"wordpress\",\"laravel\",\"symfony\",\"nextjs\",\"ghost\",\"static\"]},\"blueprint_id\":{\"type\":\"string\"}},\"required\":[\"name\"]}},")
-    b.push_str("{\"name\":\"get_site_layout\",\"description\":\"Return exact directories and file-placement instructions for a site_id\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"site_id\":{\"type\":\"string\"}},\"required\":[\"site_id\"]}},")
-    b.push_str("{\"name\":\"start_site\",\"description\":\"Start a site by site_id\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"site_id\":{\"type\":\"string\"}},\"required\":[\"site_id\"]}},")
-    b.push_str("{\"name\":\"stop_site\",\"description\":\"Stop a site by site_id\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"site_id\":{\"type\":\"string\"}},\"required\":[\"site_id\"]}},")
-    b.push_str("{\"name\":\"delete_site\",\"description\":\"Delete a site, its containers/volumes, and local files by site_id\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"site_id\":{\"type\":\"string\"}},\"required\":[\"site_id\"]}},")
-    b.push_str("{\"name\":\"validate_local_dns\",\"description\":\"Validate /etc/hosts entries for all sites and generate sync-local-dns.sh\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-    b.push_str("{\"name\":\"batch_health_check\",\"description\":\"Run parallel health checks across all sites\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-    b.push_str("{\"name\":\"batch_provision\",\"description\":\"Provision container compose manifests in parallel\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-    b.push_str("{\"name\":\"run_automation\",\"description\":\"Run parallel automation pipeline for a site_id\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"site_id\":{\"type\":\"string\"}}}},")
-    b.push_str("{\"name\":\"generate_compose\",\"description\":\"Generate docker-compose.yml for a site_id\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"site_id\":{\"type\":\"string\"}}}},")
-    b.push_str("{\"name\":\"list_blueprints\",\"description\":\"List all 12 curated blueprints\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-    b.push_str("{\"name\":\"mcp_status\",\"description\":\"Return SiteForge MCP server metadata and workspace root\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}")
-    b.push_str("]}")
-    b.to_str() catch { std.Malformed { .. } => "{\"tools\":[]}" }
+/// `id` is empty for a notification.
+@derive(std.Json)
+struct RpcRequest {
+    jsonrpc: str = ""
+    @std.Json(raw)
+    id: str = ""
+    method: str = ""
+    @std.Json(raw)
+    params: str = ""
+}
+
+@derive(std.Json)
+struct RpcResult {
+    jsonrpc: str
+    @std.Json(raw)
+    id: str
+    @std.Json(raw)
+    result: str
+}
+
+@derive(std.Json)
+struct RpcErrorBody {
+    code: i64
+    message: str
+}
+
+@derive(std.Json)
+struct RpcError {
+    jsonrpc: str
+    @std.Json(raw)
+    id: str
+    error: RpcErrorBody
+}
+
+@derive(std.Json)
+struct ToolCallParams {
+    name: str
+    @std.Json(raw)
+    arguments: str = "{}"
+}
+
+@derive(std.Json)
+struct InitializeParams {
+    @std.Json(rename: "protocolVersion")
+    protocol_version: str = ""
+}
+
+@derive(std.Json)
+struct ReadResourceParams {
+    uri: str
+}
+
+@derive(std.Json)
+struct ServerInfo {
+    name: str
+    version: str
+}
+
+@derive(std.Json)
+struct InitializeResult {
+    @std.Json(rename: "protocolVersion")
+    protocol_version: str
+    capabilities: RawJson
+    @std.Json(rename: "serverInfo")
+    server_info: ServerInfo
+    instructions: str
+}
+
+@derive(std.Json)
+struct McpResource {
+    uri: str
+    name: str
+    @std.Json(rename: "mimeType")
+    mime_type: str
+}
+
+@derive(std.Json)
+struct ResourceList {
+    resources: Vec<McpResource>
+}
+
+@derive(std.Json)
+struct ResourceText {
+    uri: str
+    @std.Json(rename: "mimeType")
+    mime_type: str
+    text: str
+}
+
+@derive(std.Json)
+struct ResourceContents {
+    contents: Vec<ResourceText>
+}
+
+@derive(std.Json)
+struct SchemaItems {
+    r#type: str
+}
+
+@derive(std.Json)
+struct ParamSchema {
+    r#type: str
+    description: str
+    @std.Json(omit_empty)
+    r#enum: Vec<str> = []
+    @std.Json(omit_empty)
+    items: Option<SchemaItems> = .None
+}
+
+@derive(std.Json)
+struct InputSchema {
+    r#type: str
+    properties: Map<str, RawJson>
+    required: Vec<str>
+    @std.Json(rename: "additionalProperties")
+    additional: bool
+}
+
+@derive(std.Json, Copy)
+struct ToolAnnotations {
+    @std.Json(rename: "readOnlyHint")
+    read_only: bool
+    @std.Json(rename: "destructiveHint")
+    destructive: bool
+}
+
+@derive(std.Json)
+struct ToolEntry {
+    name: str
+    description: str
+    @std.Json(rename: "inputSchema")
+    input_schema: RawJson
+    annotations: ToolAnnotations
+}
+
+@derive(std.Json)
+struct ToolList {
+    tools: Vec<ToolEntry>
+}
+
+/// A site in list_sites: no passwords.
+@derive(std.Json)
+struct SiteSummary {
+    id: str
+    name: str
+    url: str
+    stack: str
+    blueprint_id: str
+    app_version: str
+    runtime_version: str
+    db_engine: str
+    /// running | stopped
+    status: str
+    /// What the primary port answers; 0 for nothing.
+    http_status: u64
+    folder: str
+}
+
+@derive(std.Json)
+struct SiteList {
+    docker_running: bool
+    sites: Vec<SiteSummary>
+}
+
+/// Empty where the site has no such login. The database host is for code inside the containers.
+@derive(std.Json)
+struct SiteCredentials {
+    admin_url: str
+    admin_user: str
+    admin_password: str
+    admin_email: str
+    db_host: str
+    db_port: u64
+    db_name: str
+    db_user: str
+    db_password: str
+}
+
+@derive(std.Json)
+struct SiteDetails {
+    url: str
+    site: Site
+    layout: SiteLayout
+    credentials: SiteCredentials
+}
+
+@derive(std.Json)
+struct CreatedSite {
+    site_id: str
+    url: str
+    ports: Vec<SitePort>
+    created_files: Vec<str>
+    layout: SiteLayout
+    message: str
+}
+
+/// A repository in list_github_repos.
+@derive(std.Json)
+struct RepoSummary {
+    full_name: str
+    description: str
+    language: str
+    private: bool
+    pushed_at: str
+}
+
+@derive(std.Json)
+struct RepoList {
+    /// How many repositories match, also those left out of `repos`.
+    total: u64
+    repos: Vec<RepoSummary>
+    message: str
+}
+
+/// What a site can be made of, in inspect_github_repo.
+@derive(std.Json)
+struct ProjectSummary {
+    /// The `project` argument of create_site_from_github.
+    index: u64
+    kind: str
+    label: str
+    subdir: str
+    reasons: Vec<str>
+    warnings: Vec<str>
+    blueprint: Blueprint
+}
+
+@derive(std.Json)
+struct InspectedRepo {
+    import_id: str
+    full_name: str
+    branch: str
+    projects: Vec<ProjectSummary>
+    message: str
+}
+
+@derive(std.Json)
+struct OpenedPort {
+    url: str
+    http_status: u64
+    message: str
+}
+
+@derive(std.Json)
+struct BlueprintList {
+    blueprints: Vec<Blueprint>
+    /// Files in the blueprints folder that cannot be used, and why.
+    skipped: Vec<str>
+}
+
+@derive(std.Json)
+struct BlueprintHelp {
+    @std.Json(raw)
+    schema: str
+    guide: str
+}
+
+fn site_id_param() -> McpParam {
+    McpParam { name: "site_id", description: "The site's id, from list_sites", required: true }
+}
+
+pub fn mcp_tool_catalog() -> Vec<McpToolDef> {
+    let stacks: Vec<str> = []
+    let databases: Vec<str> = []
+    for spec in stack_specs() {
+        if !needs_blueprint(spec) {
+            stacks.push(spec.id.clone())
+        }
+        for db in spec.db_engines {
+            if !databases.contains(db) {
+                databases.push(db.clone())
+            }
+        }
+    }
+    [
+        McpToolDef { name: "list_sites", description: "Lists the sites with their address, stack, folder and live status.", read_only: true }
+        McpToolDef { name: "get_site", description: "Everything about one site: settings, ports, where its code goes, and its admin and database logins.", params: [site_id_param()], read_only: true }
+        McpToolDef {
+            name: "create_site"
+            description: "Creates a site from a blueprint or a bare stack, and writes its files. It does not start it: call start_site next. Empty arguments get the blueprint's values, then the stack's defaults."
+            params: [
+                McpParam { name: "name", description: "What to call the site; its id and folder come from it", required: true }
+                McpParam { name: "blueprint_id", description: "A blueprint from list_blueprints" }
+                McpParam { name: "stack", description: "A bare stack, instead of a blueprint; wordpress when both are left out", choices: move stacks }
+                McpParam { name: "domain", description: "The site's domain, <id>.localhost by default. Domains that do not end in .localhost need an /etc/hosts entry" }
+                McpParam { name: "template", description: "The starter of the stack's own tool, such as react-ts for vite" }
+                McpParam { name: "app_version", description: "A version from list_stacks" }
+                McpParam { name: "runtime_version", description: "The PHP or Node version, from list_stacks" }
+                McpParam { name: "web_server", description: "A web server from list_stacks" }
+                McpParam { name: "db_engine", description: "The database, as far as the stack supports it", choices: databases.clone() }
+                McpParam { name: "extra_services", kind: "strings", description: "Extra services from list_stacks, such as redis" }
+                McpParam { name: "ssl", kind: "boolean", description: "Whether the site uses HTTPS on its domain; true by default" }
+            ]
+        }
+        McpToolDef {
+            name: "list_github_repos"
+            description: "Lists the GitHub repositories the person can use, the last pushed first, at most ${REPOS_LISTED}. Needs their GitHub login; inspect_github_repo does without one for a public repository."
+            params: [McpParam { name: "query", description: "Only repositories with this text in their name, description or language" }]
+            read_only: true
+        }
+        McpToolDef {
+            name: "inspect_github_repo"
+            description: "Clones a GitHub repository and says which projects are in it, why, and the blueprint a site of each would use. It makes no site: call create_site_from_github with the import_id of the answer. A clone that became no site is removed after a day."
+            params: [
+                McpParam { name: "repo", description: "owner/repo, or its address on github.com. Either this or import_id is required" }
+                McpParam { name: "branch", description: "The branch or tag to clone; the default branch when left out" }
+                McpParam { name: "import_id", description: "Instead of repo: the import_id of an earlier answer, to go on waiting for its clone or to see its projects again" }
+            ]
+        }
+        McpToolDef {
+            name: "create_site_from_github"
+            description: "Creates a site from a repository that inspect_github_repo cloned; the clone becomes the site's code. It does not start it: call start_site next. Empty arguments get the values of the project's blueprint."
+            params: [
+                McpParam { name: "import_id", description: "The import_id from inspect_github_repo", required: true }
+                McpParam { name: "project", kind: "integer", description: "The index of the project in that answer; 0, the likeliest one, by default" }
+                McpParam { name: "blueprint_id", description: "Instead of project, for a repository in which nothing was recognised: the blueprint from list_blueprints that says how to run it" }
+                McpParam { name: "name", description: "What to call the site; the repository's name by default" }
+                McpParam { name: "domain", description: "The site's domain, <id>.localhost by default. Domains that do not end in .localhost need an /etc/hosts entry" }
+                McpParam { name: "runtime_version", description: "The PHP or Node version, from list_stacks" }
+                McpParam { name: "web_server", description: "A web server from list_stacks" }
+                McpParam { name: "db_engine", description: "The database, as far as the stack supports it", choices: databases.clone() }
+                McpParam { name: "extra_services", kind: "strings", description: "Extra services from list_stacks, such as redis" }
+                McpParam { name: "ssl", kind: "boolean", description: "Whether the site uses HTTPS on its domain; true by default" }
+            ]
+        }
+        McpToolDef { name: "start_site", description: "Starts a site and waits until it is up. The first start also downloads images and installs the app, which can take minutes.", params: [site_id_param()] }
+        McpToolDef { name: "stop_site", description: "Stops a site's containers and waits. Its files and database stay.", params: [site_id_param()] }
+        McpToolDef {
+            name: "delete_site"
+            description: "Deletes a site for good: its containers, its database and all its files."
+            params: [site_id_param(), McpParam { name: "confirm", kind: "boolean", description: "Must be true. Ask the person first: this cannot be undone", required: true }]
+            destructive: true
+        }
+        McpToolDef { name: "list_site_ports", description: "The site's ports with their address and whether something answers, and ports that the app listens on but that are not published (run the publish-port action for those).", params: [site_id_param()], read_only: true }
+        McpToolDef {
+            name: "open_site_port"
+            description: "Opens a port of a running site in this Mac's browser, once it answers."
+            params: [site_id_param(), McpParam { name: "port", description: "The port's name from list_site_ports; the primary port by default" }]
+        }
+        McpToolDef { name: "list_site_actions", description: "What can be done with this site, with the arguments of each action: depends on its stack and settings.", params: [site_id_param()], read_only: true }
+        McpToolDef {
+            name: "run_site_action"
+            description: "Runs an action from list_site_actions, waits up to 10 minutes for it, and returns its result with the end of its log."
+            params: [
+                site_id_param()
+                McpParam { name: "action_id", description: "The action's id, from list_site_actions", required: true }
+                McpParam { name: "args", kind: "object", description: "The action's arguments, by the key of each param" }
+                McpParam { name: "confirm", kind: "boolean", description: "Must be true for an action that list_site_actions marks as destructive. Ask the person first" }
+            ]
+            destructive: true
+        }
+        McpToolDef {
+            name: "wait_for_job"
+            description: "Goes on waiting, up to 10 minutes, for a job that another tool said is still running."
+            params: [site_id_param(), McpParam { name: "job_id", description: "The id of the job in that answer", required: true }]
+        }
+        McpToolDef {
+            name: "site_logs"
+            description: "The last log lines of each of the site's containers."
+            params: [site_id_param(), McpParam { name: "lines", kind: "integer", description: "Lines per container, ${LOG_LINES_DEFAULT} by default, at most ${LOG_LINES_MAX}" }]
+            read_only: true
+        }
+        McpToolDef { name: "list_stacks", description: "The stacks SiteForge knows, with the versions, databases and services each one can have.", read_only: true }
+        McpToolDef { name: "list_blueprints", description: "The blueprints that create_site can use: presets on a stack, built in or custom.", read_only: true }
+        McpToolDef { name: "get_blueprint_schema", description: "How to write a blueprint for create_blueprint: its JSON schema, what each field means, and two examples. Read this first.", read_only: true }
+        McpToolDef {
+            name: "create_blueprint"
+            description: "Saves a custom blueprint, so that sites can be made with a framework SiteForge does not know. With stack custom it runs any Docker image."
+            params: [
+                McpParam { name: "blueprint", kind: "object", description: "", required: true, schema: blueprint_schema() }
+                McpParam { name: "replace", kind: "boolean", description: "Whether to overwrite a custom blueprint with the same id" }
+            ]
+        }
+        McpToolDef {
+            name: "delete_blueprint"
+            description: "Deletes a custom blueprint. Sites made from it keep working."
+            params: [McpParam { name: "blueprint_id", description: "The id of a custom blueprint", required: true }]
+            destructive: true
+        }
+        McpToolDef { name: "validate_local_dns", description: "Checks that this Mac knows the sites' domains, and writes a script that adds the missing ones to /etc/hosts. Domains ending in .localhost need no entry." }
+    ]
+}
+
+fn mcp_tool(name: str) -> Option<McpToolDef> {
+    for tool in mcp_tool_catalog() {
+        if tool.name == name {
+            return .Some(tool.clone())
+        }
+    }
+    .None
+}
+
+fn blueprint_schema() -> str {
+    std.JsonSchema.json_schema<Blueprint>().encode()
+}
+
+fn param_schema(param: McpParam) -> str {
+    if !param.schema.is_empty() {
+        return param.schema.clone()
+    }
+    let is_list = param.kind == "strings"
+    std.json.encode(ParamSchema {
+        r#type: if is_list { "array" } else { param.kind.clone() }
+        description: param.description.clone()
+        r#enum: param.choices.clone()
+        items: if is_list { .Some(SchemaItems { r#type: "string" }) } else { .None }
+    })
+}
+
+/// The JSON schema of a tool's arguments.
+pub fn tool_input_schema(tool: McpToolDef) -> str {
+    let properties = Map.new<str, RawJson>()
+    let required: Vec<str> = []
+    for p in tool.params {
+        let _ = properties.insert(p.name.clone(), RawJson { text: param_schema(p) })
+        if p.required {
+            required.push(p.name.clone())
+        }
+    }
+    std.json.encode(InputSchema { r#type: "object", properties: move properties, required: move required, additional: false })
+}
+
+fn tools_list_json() -> str {
+    let tools: Vec<ToolEntry> = []
+    for tool in mcp_tool_catalog() {
+        tools.push(ToolEntry {
+            name: tool.name.clone()
+            description: tool.description.clone()
+            input_schema: RawJson { text: tool_input_schema(tool) }
+            annotations: ToolAnnotations { read_only: tool.read_only, destructive: tool.destructive }
+        })
+    }
+    std.json.encode(ToolList { tools: move tools })
+}
+
+fn has_kind(value: std.json.Value, kind: str) -> bool {
+    if kind == "strings" {
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(item) {
+                if !item.is_str() {
+                    return false
+                }
+            }
+        }
+        return value.is_array()
+    }
+    if kind == "boolean" {
+        value.is_bool()
+    } else if kind == "integer" {
+        value.as_u64().is_some()
+    } else if kind == "object" {
+        value.is_object()
+    } else {
+        value.is_str()
+    }
+}
+
+fn kind_text(kind: str) -> str {
+    if kind == "strings" {
+        "a list of strings"
+    } else if kind == "integer" {
+        "a whole number"
+    } else if kind == "object" {
+        "an object"
+    } else {
+        "a ${kind}"
+    }
+}
+
+/// What is wrong with the arguments of a call, compared with the tool's params.
+fn tool_args_problem(tool: McpToolDef, args: std.json.Value) -> Option<str> {
+    let known: Vec<str> = []
+    for p in tool.params {
+        known.push(p.name.clone())
+        let .Some(value) = args.get_view(p.name) else {
+            if p.required {
+                return .Some("${p.name} is required: ${p.description}")
+            }
+            continue
+        }
+        if !has_kind(value, p.kind) {
+            return .Some("${p.name} must be ${kind_text(p.kind)}")
+        }
+        let text = value.as_str() ?? ""
+        if p.required && p.kind == "string" && text.trim().is_empty() {
+            return .Some("${p.name} is required")
+        }
+        if !p.choices.is_empty() && !text.is_empty() && !p.choices.contains(text) {
+            return .Some("${p.name} must be one of: ${std.text.join(p.choices, ", ")}")
+        }
+    }
+    unknown_key(args, known, tool.name)
+}
+
+/// Says which key of `object` is not in `known`, so that a misspelt one is not just ignored.
+fn unknown_key(object: std.json.Value, known: Vec<str>, owner: str) -> Option<str> {
+    if object is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            if !known.contains(key) {
+                return .Some(if known.len() == 0 { "${owner} takes no arguments" } else { "${owner} has no '${key}'. It takes: ${std.text.join(known, ", ")}" })
+            }
+        }
+    }
+    .None
+}
+
+fn str_arg(args: std.json.Value, name: str) -> str {
+    if args.get_view(name) is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+fn bool_arg(args: std.json.Value, name: str) -> bool {
+    if args.get_view(name) is .Some(value) { value.as_bool() ?? false } else { false }
+}
+
+/// The site a tool may use, or why it may not.
+fn mcp_site(root_dir: str, site_id: str) -> Result<Site, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(site) = find_site(load_or_init_sites(root_dir).view_of(), site_id) else {
+        return .Err("Unknown site_id: ${site_id}")
+    }
+    if !site.mcp_enabled {
+        return .Err("MCP access to ${site.name} is turned off in SiteForge")
+    }
+    .Ok(site.clone())
+}
+
+/// Asks Docker and each site's primary port how they are. .None when Docker does not say.
+fn live_health(sites: [Site]) -> Option<(bool, Vec<SiteHealth>)> needs { std.sys.Process } {
+    let (_ok, output) = run_docker_sh(status_script(sites), 20000000000u64)
+    site_checks(output, sites)
+}
+
+/// The answer of list_sites. Sites without an entry in `health` keep their saved status.
+pub fn sites_json(root_dir: str, sites: [Site], docker_running: bool, health: [SiteHealth]) -> str needs { std.sys.Fs } {
+    let mode = load_settings(root_dir).router_mode
+    let list: Vec<SiteSummary> = []
+    for site in sites {
+        if !site.mcp_enabled {
+            continue
+        }
+        let status = site.status.clone()
+        let http: u64 = 0
+        for h in health {
+            if h.site_id == site.id {
+                status = if h.container_ok { "running" } else { "stopped" }
+                http = h.http_status
+            }
+        }
+        list.push(SiteSummary {
+            id: site.id.clone()
+            name: site.name.clone()
+            url: site_url(site, mode)
+            stack: site.stack.clone()
+            blueprint_id: site.blueprint_id.clone()
+            app_version: site.app_version.clone()
+            runtime_version: site.runtime_version.clone()
+            db_engine: site.db_engine.clone()
+            status: status
+            http_status: http
+            folder: compute_site_layout(root_dir, site).site_root
+        })
+    }
+    std.json.encode(SiteList { docker_running: docker_running, sites: move list })
+}
+
+/// The answer of get_site, with passwords.
+pub fn site_details_json(root_dir: str, site: Site) -> str needs { std.sys.Fs } {
+    let url = site_url(site, load_settings(root_dir).router_mode)
+    let has_admin = if stack_spec(site.stack) is .Some(spec) { spec.has_admin } else { false }
+    let has_db = has_database(site)
+    let credentials = SiteCredentials {
+        admin_url: if site.admin_path.is_empty() { "" } else { "${url}${site.admin_path}" }
+        admin_user: if has_admin { site.admin_user.clone() } else { "" }
+        admin_password: if has_admin { site.admin_password.clone() } else { "" }
+        admin_email: if has_admin { site.admin_email.clone() } else { "" }
+        db_host: if has_db { "db" } else { "" }
+        db_port: if has_db { db_port(site) } else { 0 }
+        db_name: if has_db { db_name(site) } else { "" }
+        db_user: if has_db { db_user(site) } else { "" }
+        db_password: if has_db { site.db_password.clone() } else { "" }
+    }
+    std.json.encode(SiteDetails { url: url, site: site.clone(), layout: compute_site_layout(root_dir, site), credentials: credentials })
+}
+
+pub fn stacks_json() -> str {
+    std.json.encode(stack_specs())
+}
+
+pub fn blueprints_json(root_dir: str) -> str needs { std.sys.Fs } {
+    let (blueprints, skipped) = all_blueprints(root_dir)
+    std.json.encode(BlueprintList { blueprints: blueprints, skipped: skipped })
+}
+
+pub fn blueprint_help_json() -> str {
+    std.json.encode(BlueprintHelp { schema: blueprint_schema(), guide: BLUEPRINTS_README.clone() })
+}
+
+pub fn site_actions_json(root_dir: str, site: Site) -> str needs { std.sys.Fs } {
+    std.json.encode(site_actions_with_files(root_dir, site))
+}
+
+pub fn dns_json(root_dir: str, sites: [Site]) -> str needs { std.sys.Fs } {
+    std.json.encode(validate_system_dns(root_dir, sites))
+}
+
+fn create_site(root_dir: str, args: std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let decoded: Result<NewSiteRequest, std.json.Bad> = try std.json.decode<NewSiteRequest>(args.encode())
+    let req = match decoded {
+        .Ok(r) => r.clone()
+        .Err(bad) => return .Err(bad.format())
+    }
+    if req.stack.is_empty() && req.blueprint_id.is_empty() {
+        req.stack = "wordpress"
+    }
+    let sites = load_or_init_sites(root_dir)
+    let (made, errors) = build_new_site(sites.view_of(), req, all_blueprints(root_dir).0.view_of(), root_dir, listening_ports().view_of())
+    let .Some(site) = made else {
+        return .Err(std.text.join(errors, "; "))
+    }
+    let written = scaffold_site_on_disk(root_dir, site)
+    if !written.ok {
+        return .Err(written.message.clone())
+    }
+    if !add_site(root_dir, site) {
+        return .Err("Could not save ${registry_file_path(root_dir)}, so SiteForge does not know the new site")
+    }
+    .Ok(created_site_json(root_dir, site, written.created_files))
+}
+
+fn created_site_json(root_dir: str, site: Site, created_files: Vec<str>) -> str needs { std.sys.Fs } {
+    std.json.encode(CreatedSite {
+        site_id: site.id.clone()
+        url: site_url(site, load_settings(root_dir).router_mode)
+        ports: site.ports.clone()
+        created_files: created_files.clone()
+        layout: compute_site_layout(root_dir, site)
+        message: "Created ${site.name}. Call start_site to start it"
+    })
+}
+
+/// Why the repositories could not be listed, with the way out when the login is missing.
+fn github_problem(message: str) -> str {
+    let lower = std.text.lower(message)
+    if lower.contains("not connected") || lower.contains("401") || lower.contains("not installed") {
+        // Logging in needs the person, so no tool starts it
+        return "${message}. The person can run `siteforge github connect` in a terminal, or press Connect GitHub under New Site, From GitHub in the SiteForge app"
+    }
+    message.clone()
+}
+
+/// The answer of list_github_repos.
+fn github_repos_json(repos: Vec<GithubRepo>, query: str) -> str {
+    let page = GithubPage { repos: repos.clone(), query: query.clone() }
+    let found = shown_repos(page)
+    let list: Vec<RepoSummary> = []
+    for i in found {
+        if list.len() == REPOS_LISTED {
+            break
+        }
+        let repo = repos[i].clone()
+        list.push(RepoSummary {
+            full_name: repo.full_name.clone()
+            description: repo.description.clone()
+            language: repo.language.clone()
+            private: repo.private
+            pushed_at: repo.pushed_at.clone()
+        })
+    }
+    let message = if found.len() > REPOS_LISTED { "Only the first ${REPOS_LISTED} of ${found.len()} are here. Use query to find the others" } else { "" }
+    std.json.encode(RepoList { total: found.len(), repos: move list, message: message })
+}
+
+fn list_github_repos(root_dir: str, query: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let begun = begin_github_repos(root_dir)
+    let .Some(first) = begun.job else {
+        return .Err(github_problem(begun.message))
+    }
+    let polls = MCP_WAIT_POLLS
+    let job = wait_for_job(root_dir, first, mut polls)
+    if !has_ended(job) {
+        return .Err("GitHub is still sending the list of repositories. Try again later")
+    }
+    let output = job_output(root_dir, job.id)
+    // The list can name private repositories
+    remove_job_files(root_dir, job.id)
+    if job.status != "ok" {
+        return .Err(github_problem(job.message))
+    }
+    .Ok(github_repos_json(github_repos_from_output(output), query))
+}
+
+/// The answer of inspect_github_repo. `note` is what the clone said last.
+fn inspected_repo_json(import: RepoImport, note: str) -> str {
+    let projects: Vec<ProjectSummary> = []
+    for i in 0..import.projects.len() {
+        let p = import.projects[i].clone()
+        projects.push(ProjectSummary {
+            index: i
+            kind: p.kind.clone()
+            label: p.label.clone()
+            subdir: p.subdir.clone()
+            reasons: p.reasons.clone()
+            warnings: p.warnings.clone()
+            blueprint: p.blueprint.clone()
+        })
+    }
+    let next = if projects.is_empty() {
+        "SiteForge does not recognise a project in ${import.full_name}. Call create_site_from_github with this import_id and the blueprint_id that says how to run it: one from list_blueprints, or a new one (get_blueprint_schema, create_blueprint)"
+    } else {
+        "Call create_site_from_github with this import_id, and with project for another one than the first"
+    }
+    std.json.encode(InspectedRepo {
+        import_id: import.id.clone()
+        full_name: import.full_name.clone()
+        branch: import.branch.clone()
+        projects: move projects
+        message: if note.is_empty() { next } else { "${note}. ${next}" }
+    })
+}
+
+fn no_import(id: str) -> str {
+    "There is no import '${id}'. It may have become a site already, or be older than a day. Call inspect_github_repo with repo"
+}
+
+fn inspect_github_repo(root_dir: str, repo: str, branch: str, import_id: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if repo.is_empty() == import_id.is_empty() {
+        return .Err(if repo.is_empty() { "repo or import_id is required: owner/repo, or the import_id of an earlier answer" } else { "Give repo or import_id, not both" })
+    }
+    if repo.is_empty() && !branch.is_empty() {
+        return .Err("branch goes with repo: the import has its branch already")
+    }
+    let id = import_id.clone()
+    if id.is_empty() {
+        let (made, begun) = begin_repo_clone(root_dir, repo, branch)
+        if made.is_empty() {
+            return .Err(begun.message.clone())
+        }
+        id = made.clone()
+    } else if read_repo_import(root_dir, id) is .Some(import) {
+        return .Ok(inspected_repo_json(import, ""))
+    }
+    let .Some(first) = repo_import_job(root_dir, id) else {
+        return .Err(no_import(id))
+    }
+    let polls = MCP_WAIT_POLLS
+    let job = wait_for_job(root_dir, first, mut polls)
+    if !has_ended(job) {
+        return .Ok("The clone is still running. Call inspect_github_repo with import_id ${id} and without repo to go on waiting")
+    }
+    if job.status != "ok" {
+        drop_repo_import(root_dir, id)
+        return .Err(job.message.clone())
+    }
+    let .Some(import) = read_repo_import(root_dir, id) else {
+        return .Err(no_import(id))
+    }
+    .Ok(inspected_repo_json(import, job.message))
+}
+
+/// The project that create_site_from_github makes the site of.
+fn chosen_project(root_dir: str, import: RepoImport, index: u64, blueprint_id: str) -> Result<RepoProject, str> needs { std.sys.Fs } {
+    if !blueprint_id.is_empty() {
+        for bp in all_blueprints(root_dir).0 {
+            if bp.id == blueprint_id {
+                return .Ok(manual_repo_project(bp))
+            }
+        }
+        return .Err("There is no blueprint '${blueprint_id}'. Call list_blueprints")
+    }
+    if import.projects.is_empty() {
+        return .Err("SiteForge does not recognise a project in ${import.full_name}. Say how to run it with blueprint_id: one from list_blueprints, or a new one (get_blueprint_schema, create_blueprint)")
+    }
+    if index >= import.projects.len() {
+        let valid: Vec<str> = []
+        for i in 0..import.projects.len() {
+            valid.push("${i} (${import.projects[i].label})")
+        }
+        return .Err("${import.full_name} has no project ${index}. It has: ${std.text.join(valid, ", ")}")
+    }
+    .Ok(import.projects[index].clone())
+}
+
+fn create_site_from_github(root_dir: str, args: std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let id = str_arg(args, "import_id")
+    let .Some(import) = read_repo_import(root_dir, id) else {
+        if repo_import_job(root_dir, id) is .Some(job) {
+            if !has_ended(job) {
+                return .Err("The clone is still running. Call inspect_github_repo with import_id ${id} first")
+            }
+        }
+        return .Err(no_import(id))
+    }
+    let index = if args.get_view("project") is .Some(value) { value.as_u64() ?? 0 } else { 0 }
+    let project = match chosen_project(root_dir, import, index, str_arg(args, "blueprint_id")) {
+        .Ok(found) => found.clone()
+        .Err(problem) => return .Err(problem.clone())
+    }
+    let services: Vec<str> = []
+    if args.get_view("extra_services") is .Some(given) {
+        for i in 0..given.len() {
+            if given.at_view(i) is .Some(service) {
+                services.push(service.as_str() ?? "")
+            }
+        }
+    }
+    let req = NewSiteRequest {
+        name: str_arg(args, "name")
+        domain: str_arg(args, "domain")
+        runtime_version: str_arg(args, "runtime_version")
+        web_server: str_arg(args, "web_server")
+        db_engine: str_arg(args, "db_engine")
+        extra_services: move services
+        ssl: args.get_view("ssl").is_none() || bool_arg(args, "ssl")
+    }
+    match create_repo_site(root_dir, load_or_init_sites(root_dir).view_of(), import, project, req) {
+        .Ok(site) => {
+            let layout = compute_site_layout(root_dir, site)
+            .Ok(created_site_json(root_dir, site, [layout.config_file.clone(), layout.metadata_file.clone()]))
+        }
+        .Err(problem) => .Err(problem.clone())
+    }
+}
+
+fn delete_site(root_dir: str, site: Site, confirmed: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !confirmed {
+        return .Err("This deletes ${site.name} with its database and files for good. Ask the person, then call delete_site with confirm: true")
+    }
+    let deleted = site.clone()
+    let polls = MCP_WAIT_POLLS
+    outcome_answer(delete_and_wait(root_dir, mut deleted, mut polls))
+}
+
+/// An action's outcome as a tool's answer.
+fn outcome_answer(ended: ActionOutcome) -> Result<str, str> {
+    let out = ActionOutcome { ok: ended.ok, message: ended.message.clone(), job: ended.job.clone(), open_url: ended.open_url.clone(), reveal_path: ended.reveal_path.clone(), site_changed: ended.site_changed }
+    if out.job is .Some(job) {
+        if !has_ended(job) {
+            out.message = "${out.message}. Call wait_for_job with job_id ${job.id}"
+        }
+    }
+    let text = std.json.encode(out)
+    if out.ok { .Ok(text) } else { .Err(text) }
+}
+
+fn run_mcp_action(root_dir: str, site: Site, action_id: str, args: [ActionArg]) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let changed = site.clone()
+    let polls = MCP_WAIT_POLLS
+    outcome_answer(run_action_and_wait(root_dir, mut changed, action_id, args, mut polls))
+}
+
+fn run_action_tool(root_dir: str, site: Site, args: std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let action_id = str_arg(args, "action_id")
+    for action in site_actions(site) {
+        if action.id == action_id && action.destructive && !bool_arg(args, "confirm") {
+            return .Err("'${action.label}' can destroy data: ${action.description} Ask the person, then call it with confirm: true")
+        }
+    }
+    let given: Vec<ActionArg> = []
+    if args.get_view("args") is .Some(object) {
+        if object is .Object { keys, values } {
+            for i in 0..keys.len() {
+                given.push(ActionArg { key: keys[i].clone(), value: values[i].as_str() ?? values[i].encode() })
+            }
+        }
+    }
+    run_mcp_action(root_dir, site, action_id, given.view_of())
+}
+
+fn wait_for_job_tool(root_dir: str, site: Site, job_id: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let jobs = list_jobs(root_dir)
+    let found: Option<Job> = .None
+    for job in jobs {
+        if job.site_id == site.id && job.id == job_id {
+            found = .Some(job.clone())
+        }
+    }
+    let .Some(job) = found else {
+        return .Err("${site.name} has no job ${job_id}")
+    }
+    for other in jobs {
+        // Settling a start that has ended would begin the installation a second time
+        if other.site_id == site.id && !has_ended(other) && has_ended(job) {
+            return .Err("That job has ended (${job.message}), and the ${other.kind} job of ${site.name} runs now. Wait for ${other.id}")
+        }
+    }
+    let changed = site.clone()
+    let polls = MCP_WAIT_POLLS
+    outcome_answer(finish_and_save(root_dir, mut changed, ActionOutcome { ok: true, message: "", job: .Some(job) }, mut polls))
+}
+
+fn read_site_logs(root_dir: str, site: Site, wanted: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let (ready, script) = prepare_logs(root_dir, site, std.num.clamp(wanted, 1u64, LOG_LINES_MAX))
+    if !ready {
+        return .Err(script)
+    }
+    let (ok, output) = run_docker_sh(script, 25000000000u64)
+    if !ok {
+        return .Err("Could not read the logs (is Docker Desktop running?). ${tail_lines(output, 5)}")
+    }
+    .Ok(if output.trim().is_empty() { "No logs. The site's containers have not been started." } else { output })
+}
+
+fn open_in_browser(url: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args.push(url.clone())
+    cmd.timeout_ns = 10000000000u64
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+fn open_port(root_dir: str, site: Site, port: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let args: Vec<ActionArg> = []
+    if !port.is_empty() {
+        args.push(ActionArg { key: "port", value: port.clone() })
+    }
+    let changed = site.clone()
+    let begun = run_site_action(root_dir, mut changed, "open-port", args.view_of())
+    let .Some(url) = begun.open_url else {
+        return .Err(begun.message.clone())
+    }
+    let code: u64 = 0
+    for p in site.ports {
+        if p.name == port || (port.is_empty() && p.primary) {
+            let (_ready, answer) = probe_http_ready(p.host_port, if p.path.starts_with("/") { p.path.clone() } else { "/${p.path}" })
+            code = answer
+        }
+    }
+    if code == 0 {
+        return .Err("Nothing answers on ${url} yet, so it was not opened. Look at site_logs, or try again when the app has started")
+    }
+    if !open_in_browser(url) {
+        return .Err("macOS could not open ${url} in the browser")
+    }
+    .Ok(std.json.encode(OpenedPort { url: url.clone(), http_status: code, message: "Opened ${url} in the browser" }))
+}
+
+fn create_blueprint(root_dir: str, given: std.json.Value, replace: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let known: Vec<str> = []
+    if std.JsonSchema.json_schema<Blueprint>().get_view("properties") is .Some(properties) {
+        if properties is .Object { keys, .. } {
+            for i in 0..keys.len() {
+                known.push(keys[i].clone())
+            }
+        }
+    }
+    if unknown_key(given, known, "A blueprint") is .Some(problem) {
+        return .Err(problem)
+    }
+    let decoded: Result<Blueprint, std.json.Bad> = try std.json.decode<Blueprint>(given.encode())
+    match decoded {
+        .Err(bad) => .Err("The blueprint cannot be read: ${bad.format()}")
+        .Ok(bp) => {
+            let (saved, errors) = save_blueprint(root_dir, bp, replace)
+            if saved {
+                .Ok("Saved the blueprint '${bp.name}'. Call create_site with blueprint_id ${bp.id}")
+            } else {
+                .Err(std.text.join(errors, "; "))
+            }
+        }
+    }
+}
+
+/// Runs a tool whose arguments have been checked. Every call reads the registry again, because
+/// the app and the CLI change it too. Returns the text of the answer, as .Err when it failed.
+fn run_mcp_tool(root_dir: str, name: str, args: std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if name == "list_sites" {
+        let sites = load_or_init_sites(root_dir)
+        let (up, health) = live_health(sites.view_of()) ?? (false, [])
+        return .Ok(sites_json(root_dir, sites.view_of(), up, health.view_of()))
+    }
+    if name == "create_site" {
+        return create_site(root_dir, args)
+    }
+    if name == "list_github_repos" {
+        return list_github_repos(root_dir, str_arg(args, "query"))
+    }
+    if name == "inspect_github_repo" {
+        return inspect_github_repo(root_dir, str_arg(args, "repo").trim().clone(), str_arg(args, "branch").trim().clone(), str_arg(args, "import_id").trim().clone())
+    }
+    if name == "create_site_from_github" {
+        return create_site_from_github(root_dir, args)
+    }
+    if name == "list_stacks" {
+        return .Ok(stacks_json())
+    }
+    if name == "list_blueprints" {
+        return .Ok(blueprints_json(root_dir))
+    }
+    if name == "get_blueprint_schema" {
+        return .Ok(blueprint_help_json())
+    }
+    if name == "create_blueprint" {
+        let .Some(given) = args.get_view("blueprint") else {
+            return .Err("blueprint is required")
+        }
+        return create_blueprint(root_dir, given, bool_arg(args, "replace"))
+    }
+    if name == "delete_blueprint" {
+        let id = str_arg(args, "blueprint_id")
+        return if delete_blueprint(root_dir, id) { .Ok("Deleted the blueprint '${id}'") } else { .Err("There is no custom blueprint '${id}' to delete") }
+    }
+    if name == "validate_local_dns" {
+        return .Ok(dns_json(root_dir, load_or_init_sites(root_dir).view_of()))
+    }
+
+    let site = match mcp_site(root_dir, str_arg(args, "site_id")) {
+        .Err(problem) => return .Err(problem)
+        .Ok(found) => found.clone()
+    }
+    if name == "get_site" {
+        if live_health([site.clone()]) is .Some((_up, health)) {
+            for h in health {
+                site.status = if h.container_ok { "running" } else { "stopped" }
+            }
+        }
+        .Ok(site_details_json(root_dir, site))
+    } else if name == "start_site" {
+        run_mcp_action(root_dir, site, "start", [])
+    } else if name == "stop_site" {
+        run_mcp_action(root_dir, site, "stop", [])
+    } else if name == "delete_site" {
+        delete_site(root_dir, site, bool_arg(args, "confirm"))
+    } else if name == "list_site_ports" {
+        .Ok(std.json.encode(discover_site_ports(root_dir, site)))
+    } else if name == "open_site_port" {
+        open_port(root_dir, site, str_arg(args, "port"))
+    } else if name == "list_site_actions" {
+        .Ok(site_actions_json(root_dir, site))
+    } else if name == "run_site_action" {
+        run_action_tool(root_dir, site, args)
+    } else if name == "wait_for_job" {
+        wait_for_job_tool(root_dir, site, str_arg(args, "job_id"))
+    } else if name == "site_logs" {
+        let lines = if args.get_view("lines") is .Some(value) { value.as_u64() ?? LOG_LINES_DEFAULT } else { LOG_LINES_DEFAULT }
+        read_site_logs(root_dir, site, lines)
+    } else {
+        .Err("Unknown tool: ${name}")
+    }
+}
+
+fn call_mcp_tool(root_dir: str, tool: McpToolDef, args: std.json.Value) -> McpCallResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let answer: Result<str, str> = if tool_args_problem(tool, args) is .Some(problem) { .Err(problem) } else { run_mcp_tool(root_dir, tool.name, args) }
+    match answer {
+        .Ok(text) => McpCallResult { content: [McpTextContent { r#type: "text", text: text.clone() }], is_error: false }
+        .Err(text) => McpCallResult { content: [McpTextContent { r#type: "text", text: text.clone() }], is_error: true }
+    }
 }
 
 pub fn file_placement_guide_text(root_dir: str) -> str {
     let b = std.bytes.Bytes.new()
-    b.push_str("SiteForge File Placement Guide (Workspace: ")
-    b.push_str(root_dir)
-    b.push_str(")\n")
-    b.push_str("- WordPress: <root>/<id>/app/public (core), app/public/wp-content/themes/<slug>, app/public/wp-content/plugins/<slug>, docker-compose.yml\n")
-    b.push_str("- Laravel: <root>/<id>/app/public (index.php), app/app/Http/Controllers, app/routes/web.php, app/resources/views, app/.env, docker-compose.yml\n")
-    b.push_str("- Symfony: <root>/<id>/app/public, app/src/Controller, app/templates, app/.env, docker-compose.yml\n")
-    b.push_str("- Next.js: <root>/<id>/app/src/app, app/src/components, app/public, app/package.json, docker-compose.yml\n")
-    b.push_str("- Ghost: <root>/<id>/content/themes/<theme>, content/data, docker-compose.yml\n")
-    b.push_str("- Static: <root>/<id>/public/index.html, public/assets, docker-compose.yml\n")
-    b.push_str("Call create_and_install_site to scaffold any stack automatically, or get_site_layout for exact paths.")
-    b.to_str() catch { std.Malformed { .. } => "SiteForge File Placement Guide" }
+    b.push_str("SiteForge file placement guide (sites are in ${root_dir}/<site id>)\n")
+    b.push_str("- WordPress: app/public (core), app/public/wp-content/themes/<slug>, app/public/wp-content/plugins/<slug>\n")
+    b.push_str("- Laravel: app/app/Http/Controllers, app/routes/web.php, app/resources/views, app/.env\n")
+    b.push_str("- Symfony: app/src/Controller, app/templates, app/.env\n")
+    b.push_str("- Next.js: app/src/app, app/src/components, app/public, app/package.json\n")
+    b.push_str("- Vite, Express and custom sites: app, which is the project folder\n")
+    b.push_str("- Ghost: content/themes/<theme>\n")
+    b.push_str("- Static: public/index.html, public/assets\n")
+    b.push_str("- Sites made from a GitHub repository, whatever their stack: the code is the clone, in app or, for WordPress and static sites, in repo. Edit, commit and push there; for WordPress, app/public is not part of the repository\n")
+    b.push_str("SiteForge writes docker-compose.yml and .siteforge again at each start. Call get_site for the exact paths of a site.")
+    b.to_str() catch { std.Malformed { .. } => "SiteForge file placement guide" }
 }
 
-fn json_rpc_ok(id_json: str, result_json: str) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    out.push_str(id_json)
-    out.push_str(",\"result\":")
-    out.push_str(result_json)
-    out.push_str("}")
-    out.to_str() catch { std.Malformed { .. } => "{}" }
+fn rpc_ok(id: str, result: str) -> str {
+    std.json.encode(RpcResult { jsonrpc: "2.0", id: id.clone(), result: result.clone() })
 }
 
-fn json_rpc_err(id_json: str, code: i64, message: str) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    out.push_str(id_json)
-    out.push_str(",\"error\":{\"code\":")
-    out.push_i64(code)
-    out.push_str(",\"message\":")
-    out.push_str(std.json.encode(message))
-    out.push_str("}}")
-    out.to_str() catch { std.Malformed { .. } => "{}" }
+fn rpc_error(id: str, code: i64, message: str) -> str {
+    std.json.encode(RpcError { jsonrpc: "2.0", id: id.clone(), error: RpcErrorBody { code: code, message: message.clone() } })
 }
 
-fn wrap_tool_text(text: str, is_error: bool) -> str {
-    let content: Vec<McpTextContent> = []
-    content.push(McpTextContent {
-        r#type: "text"
-        text: text.clone()
+fn initialize_json(params: str) -> str {
+    let older: Vec<str> = ["2025-03-26", "2024-11-05", "2024-10-07"]
+    let wanted = try {
+        std.json.decode<InitializeParams>(params)?.protocol_version
+    } catch {
+        std.json.Bad { .. } => MCP_VERSION.clone()
+    }
+    std.json.encode(InitializeResult {
+        protocol_version: if older.contains(wanted) { wanted } else { MCP_VERSION.clone() }
+        capabilities: RawJson { text: "{\"tools\":{},\"resources\":{}}" }
+        server_info: ServerInfo { name: "siteforge-mcp", version: "0.3.0" }
+        instructions: MCP_INSTRUCTIONS.clone()
     })
-    let res = McpCallResult {
-        content: move content
-        is_error: is_error
+}
+
+fn read_resource(root_dir: str, id: str, params: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let uri = try {
+        std.json.decode<ReadResourceParams>(params)?.uri
+    } catch {
+        std.json.Bad { .. } => return rpc_error(id, INVALID_PARAMS, "resources/read needs a uri")
     }
-    std.json.encode(res)
-}
-
-fn extract_str_field(raw: str, key: str) -> Option<str> {
-    let needle = "\"${key}\":\""
-    let start = raw.find(needle) catch { NotFound { .. } => return .None }
-    let after = start + needle.len()
-    let end = raw.find_from("\"", after) catch { NotFound { .. } => return .None }
-    .Some(raw[after..end].clone())
-}
-
-fn extract_arg_str(raw: str, key: str) -> Option<str> {
-    let args_pos = raw.find("\"arguments\":") catch { NotFound { .. } => return extract_str_field(raw, key) }
-    let slice = raw[args_pos..raw.len()]
-    extract_str_field(slice, key)
-}
-
-fn extract_id_token(raw: str) -> str {
-    let needle = "\"id\":"
-    let start = raw.find(needle) catch { NotFound { .. } => return "null" }
-    let mut_idx = start + needle.len()
-    let rest = raw[mut_idx..raw.len()].trim()
-    if rest.starts_with("\"") {
-        let end = rest.find_from("\"", 1) catch { NotFound { .. } => return "null" }
-        return rest[0..(end + 1)].clone()
+    let text = if uri == GUIDE_URI {
+        file_placement_guide_text(root_dir)
+    } else if uri == HOSTS_URI {
+        build_hosts_block(load_or_init_sites(root_dir).view_of())
+    } else {
+        return rpc_error(id, RESOURCE_NOT_FOUND, "Unknown resource: ${uri}")
     }
-    let comma = rest.find(",") catch { NotFound { .. } => rest.len() }
-    let brace = rest.find("}") catch { NotFound { .. } => rest.len() }
-    let cut = std.num.min(comma, brace)
-    rest[0..cut].trim()
+    rpc_ok(id, std.json.encode(ResourceContents { contents: [ResourceText { uri: uri, mime_type: "text/plain", text: text }] }))
 }
 
-fn slugify_site_id(name: str, fallback: str) -> str {
-    let trimmed = name.trim()
-    if trimmed.is_empty() {
-        return fallback.clone()
+fn call_tool_request(root_dir: str, id: str, params: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let decoded: Result<ToolCallParams, std.json.Bad> = try std.json.decode<ToolCallParams>(params)
+    let call = match decoded {
+        .Ok(c) => c
+        .Err(bad) => return rpc_error(id, INVALID_PARAMS, "tools/call: ${bad.format()}")
     }
-    let out = std.bytes.Bytes.new()
-    for i in 0..trimmed.len() {
-        let b = trimmed.byte(i)
-        if b >= 65u8 && b <= 90u8 {
-            out.push_byte(b + 32u8)
-        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
-            out.push_byte(b)
-        } else {
-            out.push_byte(45u8)
-        }
+    let args = try {
+        std.json.Value.parse(if call.arguments == "null" { "{}" } else { call.arguments })?
+    } catch {
+        std.json.Bad { .. } => return rpc_error(id, INVALID_PARAMS, "arguments is not valid JSON")
     }
-    let res = out.to_str() catch { std.Malformed { .. } => fallback.clone() }
-    if res.is_empty() { fallback.clone() } else { res }
+    if !args.is_object() {
+        return rpc_error(id, INVALID_PARAMS, "arguments must be an object")
+    }
+    let .Some(tool) = mcp_tool(call.name) else {
+        return rpc_error(id, INVALID_PARAMS, "Unknown tool: ${call.name}")
+    }
+    rpc_ok(id, std.json.encode(call_mcp_tool(root_dir, tool, args)))
 }
 
-/// Processes a single MCP JSON-RPC 2.0 request line with full stateful disk scaffolding and DNS validation.
-pub fn handle_mcp_request_stateful(
-    line: str,
-    root_dir: str,
-    mut sites: Vec<Site>,
-    blueprints: [Blueprint],
-) -> Option<str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } {
-    let trimmed = line.trim()
-    if trimmed.is_empty() {
+fn is_whole_number(text: str) -> bool {
+    try {
+        let _ = std.num.parse_i64(text)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+        std.Overflow { .. } => false
+    }
+}
+
+/// Answers one line of the MCP stdio transport: a JSON-RPC 2.0 request, or a notification,
+/// which gets no answer.
+pub fn handle_mcp_line(root_dir: str, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let text = std.text.from_utf8_slice(line) catch { std.Malformed { .. } => return .Some(rpc_error("null", PARSE_ERROR, "The request is not UTF-8")) }
+    if text.trim().is_empty() {
         return .None
     }
-
-    let id_tok = extract_id_token(trimmed)
-    let method = extract_str_field(trimmed, "method") ?? ""
-
-    if method == "notifications/initialized" {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    if parsed is .Err(bad) {
+        return .Some(rpc_error("null", PARSE_ERROR, "Parse error: ${bad.format()}"))
+    }
+    let req = try {
+        std.json.decode<RpcRequest>(text)?
+    } catch {
+        std.json.Bad { .. } => return .Some(rpc_error("null", INVALID_REQUEST, "Not a JSON-RPC request"))
+    }
+    let id_ok = req.id.is_empty() || req.id.starts_with("\"") || is_whole_number(req.id)
+    if req.jsonrpc != "2.0" || req.method.is_empty() || !id_ok {
+        return .Some(rpc_error(if id_ok && !req.id.is_empty() { req.id.clone() } else { "null" }, INVALID_REQUEST, "Not a JSON-RPC 2.0 request"))
+    }
+    if req.id.is_empty() {
         return .None
     }
-
-    if method == "ping" {
-        return .Some(json_rpc_ok(id_tok, "{}"))
-    }
-
-    if method == "initialize" {
-        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"siteforge-mcp\",\"version\":\"0.2.0\"}}"
-        return .Some(json_rpc_ok(id_tok, res))
-    }
-
-    if method == "tools/list" {
-        return .Some(json_rpc_ok(id_tok, tools_list_json_with_schemas()))
-    }
-
-    if method == "resources/list" {
-        let res = "{\"resources\":[{\"uri\":\"siteforge://guide/file-placement\",\"name\":\"SiteForge File Placement Guide\",\"mimeType\":\"text/plain\"},{\"uri\":\"siteforge://dns/hosts-block\",\"name\":\"Local DNS /etc/hosts Block\",\"mimeType\":\"text/plain\"}]}"
-        return .Some(json_rpc_ok(id_tok, res))
-    }
-
-    if method == "resources/read" {
-        let uri = extract_str_field(trimmed, "uri") ?? ""
-        if uri == "siteforge://guide/file-placement" {
-            let txt = std.json.encode(file_placement_guide_text(root_dir))
-            return .Some(json_rpc_ok(id_tok, "{\"contents\":[{\"uri\":\"siteforge://guide/file-placement\",\"mimeType\":\"text/plain\",\"text\":${txt}}]}"))
-        }
-        if uri == "siteforge://dns/hosts-block" {
-            let txt = std.json.encode(build_hosts_block(sites.view_of()))
-            return .Some(json_rpc_ok(id_tok, "{\"contents\":[{\"uri\":\"siteforge://dns/hosts-block\",\"mimeType\":\"text/plain\",\"text\":${txt}}]}"))
-        }
-        return .Some(json_rpc_err(id_tok, -32602, "Unknown resource URI: ${uri}"))
-    }
-
-    if method == "tools/call" {
-        let tool_name = extract_str_field(trimmed, "name") ?? ""
-        let site_id = extract_arg_str(trimmed, "site_id") ?? "wp-editorial"
-
-        if tool_name == "list_sites" {
-            return .Some(json_rpc_ok(id_tok, wrap_tool_text(std.json.encode(sites), false)))
-        }
-
-        if tool_name == "list_blueprints" {
-            let owned: Vec<Blueprint> = []
-            for b in blueprints {
-                owned.push(b.clone())
-            }
-            return .Some(json_rpc_ok(id_tok, wrap_tool_text(std.json.encode(owned), false)))
-        }
-
-        if tool_name == "create_and_install_site" {
-            let req_name = extract_arg_str(trimmed, "name") ?? "New Site"
-            let req_bp = extract_arg_str(trimmed, "blueprint_id") ?? ""
-            let req_stack = extract_arg_str(trimmed, "stack") ?? "wordpress"
-            let req_app_ver = extract_arg_str(trimmed, "app_version") ?? "6.7"
-
-            let stack = req_stack.clone()
-            let web_srv = if stack == "wordpress" { "Nginx 1.26.1" } else { "Caddy 2.9" }
-            let rt_ver = if stack == "wordpress" {
-                "PHP 8.2.29"
-            } else if stack == "laravel" || stack == "symfony" {
-                "PHP 8.4.2"
-            } else if stack == "nextjs" || stack == "ghost" {
-                "Node 22.12"
-            } else {
-                "Static"
-            }
-            let db_eng = if stack == "wordpress" || stack == "ghost" {
-                "MySQL"
-            } else if stack == "static" {
-                "None"
-            } else {
-                "PostgreSQL"
-            }
-            let db_ver = if db_eng == "MySQL" {
-                "8.4.0"
-            } else if db_eng == "PostgreSQL" {
-                "16.6"
-            } else {
-                "-"
-            }
-
-            // Override from blueprint_id if provided
-            if !req_bp.is_empty() {
-                for bp in blueprints {
-                    if bp.id == req_bp {
-                        stack = bp.stack.clone()
-                        web_srv = bp.web_server.clone()
-                        rt_ver = bp.runtime_version.clone()
-                        db_eng = bp.db_engine.clone()
-                        db_ver = bp.db_version.clone()
-                        break
-                    }
-                }
-            }
-
-            let used: Vec<u64> = []
-            for existing in sites {
-                used.push(existing.port)
-                used.push(existing.mailpit_port)
-            }
-            let port = allocate_next_port(used.view_of(), PORT_MIN)
-            used.push(port)
-            let mailpit_port = allocate_next_port(used.view_of(), PORT_MIN)
-            let n = sites.len() + 1
-            let id = slugify_site_id(req_name, "${stack}-site-${n}")
-            let domain = extract_arg_str(trimmed, "domain") ?? "${id}.local"
-            let site_path = std.path.join(root_dir, id)
-
-            let new_site = Site {
-                id: id.clone()
-                name: req_name.clone()
-                domain: domain.clone()
-                stack: stack
-                app_version: req_app_ver
-                status: "stopped"
-                web_server: web_srv
-                runtime_version: rt_ver
-                db_engine: db_eng
-                db_version: db_ver
-                port: port
-                mailpit_port: mailpit_port
-                ssl_enabled: true
-                xdebug_enabled: false
-                mcp_enabled: true
-                auto_start: true
-                container_id: "sf-${id}"
-                path: site_path
-                memory_mb: 1024
-                cpu_cores: 2
-            }
-
-            let scaffold = scaffold_site_on_disk(root_dir, new_site)
-            sites.push(move new_site)
-            let _ = save_site_registry(root_dir, sites.view_of())
-            return .Some(json_rpc_ok(id_tok, wrap_tool_text(std.json.encode(scaffold), !scaffold.ok)))
-        }
-
-        if tool_name == "get_site_layout" {
-            let .Some(site) = find_site(sites.view_of(), site_id) else {
-                return .Some(json_rpc_ok(id_tok, wrap_tool_text("Unknown site_id: ${site_id}", true)))
-            }
-            let layout = compute_site_layout(root_dir, site)
-            return .Some(json_rpc_ok(id_tok, wrap_tool_text(std.json.encode(layout), false)))
-        }
-
-        if tool_name == "start_site" || tool_name == "stop_site" {
-            let target_status = if tool_name == "start_site" { "running" } else { "stopped" }
-            let found = for i in 0..sites.len() {
-                if sites[i].id == site_id {
-                    sites[i].status = target_status.clone()
-                    break true
-                }
-            } else {
-                false
-            }
-            if !found {
-                return .Some(json_rpc_ok(id_tok, wrap_tool_text("Unknown site_id: ${site_id}", true)))
-            }
-            let _ = save_site_registry(root_dir, sites.view_of())
-            return .Some(json_rpc_ok(id_tok, wrap_tool_text("{\"site_id\":\"${site_id}\",\"status\":\"${target_status}\"}", false)))
-        }
-
-        if tool_name == "delete_site" {
-            let found_idx: Option<u64> = for i in 0..sites.len() {
-                if sites[i].id == site_id {
-                    break .Some(i)
-                }
-            } else {
-                .None
-            }
-            let .Some(idx) = found_idx else {
-                return .Some(json_rpc_ok(id_tok, wrap_tool_text("Unknown site_id: ${site_id}", true)))
-            }
-            let victim = sites[idx].clone()
-            let (_ok, msg) = delete_site_on_disk(root_dir, victim)
-            let kept: Vec<Site> = []
-            for i in 0..sites.len() {
-                if i != idx {
-                    kept.push(sites[i].clone())
-                }
-            }
-            sites = move kept
-            let _ = save_site_registry(root_dir, sites.view_of())
-            return .Some(json_rpc_ok(id_tok, wrap_tool_text("{\"deleted\":\"${site_id}\",\"message\":${std.json.encode(msg)}}", false)))
-        }
-
-        if tool_name == "validate_local_dns" {
-            let report = validate_system_dns(root_dir, sites.view_of())
-            return .Some(json_rpc_ok(id_tok, wrap_tool_text(std.json.encode(report), false)))
-        }
-
-        if tool_name == "batch_health_check" {
-            let results = health_check_all(sites.view_of())
-            return .Some(json_rpc_ok(id_tok, wrap_tool_text(std.json.encode(results), false)))
-        }
-
-        if tool_name == "batch_provision" {
-            let results = batch_provision(sites.view_of())
-            return .Some(json_rpc_ok(id_tok, wrap_tool_text(std.json.encode(results), false)))
-        }
-
-        if tool_name == "run_automation" {
-            let .Some(site) = find_site(sites.view_of(), site_id) else {
-                return .Some(json_rpc_ok(id_tok, wrap_tool_text("Unknown site_id: ${site_id}", true)))
-            }
-            let report = run_parallel_automation(site)
-            return .Some(json_rpc_ok(id_tok, wrap_tool_text(std.json.encode(report), false)))
-        }
-
-        if tool_name == "generate_compose" {
-            let .Some(site) = find_site(sites.view_of(), site_id) else {
-                return .Some(json_rpc_ok(id_tok, wrap_tool_text("Unknown site_id: ${site_id}", true)))
-            }
-            let yaml = generate_compose_yaml(site)
-            return .Some(json_rpc_ok(id_tok, wrap_tool_text(yaml, false)))
-        }
-
-        if tool_name == "mcp_status" {
-            let w = std.tasks.Tasks.width()
-            let summary = "{\"server\":\"siteforge-mcp\",\"version\":\"0.2.0\",\"workspace_root\":${std.json.encode(root_dir)},\"worker_width\":${w},\"sites_count\":${sites.len()},\"blueprints_count\":${blueprints.len()}}"
-            return .Some(json_rpc_ok(id_tok, wrap_tool_text(summary, false)))
-        }
-
-        return .Some(json_rpc_err(id_tok, -32601, "Unknown MCP tool: ${tool_name}"))
-    }
-
-    .Some(json_rpc_err(id_tok, -32601, "Method not found: ${method}"))
+    let id = req.id.clone()
+    .Some(if req.method == "initialize" {
+        rpc_ok(id, initialize_json(req.params))
+    } else if req.method == "ping" {
+        rpc_ok(id, "{}")
+    } else if req.method == "tools/list" {
+        rpc_ok(id, tools_list_json())
+    } else if req.method == "tools/call" {
+        call_tool_request(root_dir, id, req.params)
+    } else if req.method == "resources/list" {
+        rpc_ok(id, std.json.encode(ResourceList {
+            resources: [
+                McpResource { uri: GUIDE_URI.clone(), name: "SiteForge file placement guide", mime_type: "text/plain" }
+                McpResource { uri: HOSTS_URI.clone(), name: "The sites' /etc/hosts entries", mime_type: "text/plain" }
+            ]
+        }))
+    } else if req.method == "resources/read" {
+        read_resource(root_dir, id, req.params)
+    } else {
+        rpc_error(id, METHOD_NOT_FOUND, "Method not found: ${req.method}")
+    })
 }
 
-test "mcp agent full lifecycle: initialize, resources, create_and_install_site, layout, dns, start/stop, delete" {
-    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test } {
-        let root = "/mem/mcp-agent-test"
-        let sites = load_or_init_sites(root)
-        let bps = default_blueprints()
+fn answer_line(root_dir: str, line: [u8]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    if handle_mcp_line(root_dir, line) is .Some(response) {
+        std.sys.Stdio.write_out("${response}\n")?
+    }
+}
 
-        // 1. Initialize & list tools + resources
-        let .Some(init_res) = handle_mcp_request_stateful("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", root, mut sites, bps.view_of()) else {
-            assert false
+/// The MCP server on stdin and stdout: answers each line as soon as it is there, one after the
+/// other, until the client closes stdin.
+pub fn run_mcp_stdio_loop(root_dir: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let before = pending.len()
+        if std.sys.Stdio.read_in(mut pending)? == 0 {
+            answer_line(root_dir, pending.view_of())?
             return
         }
-        assert init_res.contains("siteforge-mcp")
-        assert init_res.contains("2024-11-05")
-
-        let .Some(tools_res) = handle_mcp_request_stateful("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", root, mut sites, bps.view_of()) else {
-            assert false
-            return
+        let start: u64 = 0
+        for i in before..pending.len() {
+            if pending.view_of()[i] == '\n' {
+                answer_line(root_dir, pending.view_of()[start..i])?
+                start = i + 1
+            }
         }
-        assert tools_res.contains("create_and_install_site")
-        assert tools_res.contains("get_site_layout")
-        assert tools_res.contains("validate_local_dns")
-
-        let .Some(guide_res) = handle_mcp_request_stateful("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"siteforge://guide/file-placement\"}}", root, mut sites, bps.view_of()) else {
-            assert false
-            return
+        if start > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(pending.view_of()[start..pending.len()])
+            pending = move rest
         }
-        assert guide_res.contains("wp-content/themes")
-        assert guide_res.contains("Http/Controllers")
-
-        // 2. Agent creates & installs a Laravel site on disk via MCP
-        let create_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"create_and_install_site\",\"arguments\":{\"name\":\"MCP Shop\",\"domain\":\"mcpshop.local\",\"blueprint_id\":\"bp-laravel-saas\"}}}"
-        let .Some(create_res) = handle_mcp_request_stateful(create_req, root, mut sites, bps.view_of()) else {
-            assert false
-            return
-        }
-        assert create_res.contains("mcpshop.local")
-        assert create_res.contains("Http/Controllers")
-        assert sites.len() == 5
-        assert path_exists("/mem/mcp-agent-test/mcp-shop/docker-compose.yml")
-        assert path_exists("/mem/mcp-agent-test/mcp-shop/siteforge.json")
-
-        // 3. Agent queries exact file layout for the new site
-        let layout_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"get_site_layout\",\"arguments\":{\"site_id\":\"mcp-shop\"}}}"
-        let .Some(layout_res) = handle_mcp_request_stateful(layout_req, root, mut sites, bps.view_of()) else {
-            assert false
-            return
-        }
-        assert layout_res.contains("/mem/mcp-agent-test/mcp-shop/app/public")
-
-        // 4. Agent stops and restarts the site
-        let .Some(stop_res) = handle_mcp_request_stateful("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"stop_site\",\"arguments\":{\"site_id\":\"mcp-shop\"}}}", root, mut sites, bps.view_of()) else {
-            assert false
-            return
-        }
-        assert stop_res.contains("stopped")
-
-        // 5. Agent validates local DNS and receives sync script path
-        let .Some(dns_res) = handle_mcp_request_stateful("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"validate_local_dns\"}}", root, mut sites, bps.view_of()) else {
-            assert false
-            return
-        }
-        assert dns_res.contains("mcpshop.local")
-        assert dns_res.contains("sync-local-dns.sh")
-
-        // 6. Agent deletes the created site cleanly
-        let .Some(del_res) = handle_mcp_request_stateful("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_site\",\"arguments\":{\"site_id\":\"mcp-shop\"}}}", root, mut sites, bps.view_of()) else {
-            assert false
-            return
-        }
-        assert del_res.contains("mcp-shop")
-        assert sites.len() == 4
     }
 }

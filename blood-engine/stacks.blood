@@ -1,0 +1,939 @@
+namespace siteforge
+
+/// One key/value pair: a site's environment variable, or an argument of a service action.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct ActionArg {
+    pub key: str
+    pub value: str
+}
+
+/// A port a stack or blueprint listens on. For the primary port of a same_port site,
+/// `container_port` is only the framework's usual port: the dev server binds to the
+/// allocated host port instead, inside the container too.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct PortSpec {
+    pub name: str
+    pub container_port: u64
+    pub protocol: str = "http"
+    pub primary: bool = false
+    pub path: str = "/"
+}
+
+/// A PortSpec with the host port SiteForge allocated for one site.
+@derive(std.Json, Eq)
+pub struct SitePort {
+    pub name: str
+    pub host_port: u64
+    pub container_port: u64
+    pub protocol: str
+    pub primary: bool
+    pub path: str
+}
+
+/// An app version whose Docker image was never published for this runtime version.
+@derive(std.Json)
+pub struct VersionPair {
+    pub app_version: str
+    pub runtime: str
+}
+
+/// What SiteForge can create. An empty list of versions, servers or services means the
+/// stack has no such choice. `scaffold` runs once in a one-off runtime container in /app;
+/// {name} {template} {port} {app_version} are filled in when a command runs.
+@derive(std.Json)
+pub struct StackSpec {
+    pub id: str
+    pub label: str
+    pub family: str
+    pub category: str
+    pub app_versions: Vec<str> = []
+    pub runtime_label: str = ""
+    pub runtime_versions: Vec<str> = []
+    pub missing_pairs: Vec<VersionPair> = []
+    pub web_servers: Vec<str> = []
+    pub db_engines: Vec<str> = []
+    pub extra_services: Vec<str> = []
+    /// The templates to choose from. A blueprint or request may name others.
+    pub templates: Vec<str> = []
+    pub default_app_version: str = ""
+    pub default_runtime: str = ""
+    pub default_web_server: str = ""
+    pub default_db_engine: str = "none"
+    pub default_template: str = ""
+    pub container_port: u64
+    pub same_port: bool = false
+    pub scaffold: Vec<str> = []
+    pub install_command: str = ""
+    pub dev_command: str = ""
+    pub build_command: str = ""
+    /// Serves the build in place of the dev server; empty when the stack has nothing to build.
+    pub preview_command: str = ""
+    pub admin_path: str = ""
+    pub has_admin: bool = false
+    pub ports: Vec<PortSpec>
+}
+
+/// A preset on a stack. Non-empty fields override the StackSpec; ids and bare versions only.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Blueprint {
+    pub id: str
+    pub name: str
+    pub category: str = "Custom"
+    pub stack: str
+    pub description: str = ""
+    pub template: str = ""
+    pub app_version: str = ""
+    pub runtime_version: str = ""
+    pub web_server: str = ""
+    pub db_engine: str = ""
+    pub extra_services: Vec<str> = []
+    pub post_install: Vec<str> = []
+    pub image: str = ""
+    pub scaffold: Vec<str> = []
+    pub install_command: str = ""
+    pub dev_command: str = ""
+    pub ports: Vec<PortSpec> = []
+    pub env: Vec<ActionArg> = []
+    pub mount: str = "/app"
+    pub same_port: bool = true
+    pub admin_path: str = ""
+}
+
+/// What the person or an MCP client asks for. Empty fields fall back to the blueprint,
+/// then to the stack's defaults.
+@derive(std.Json)
+pub struct NewSiteRequest {
+    pub name: str
+    pub domain: str = ""
+    pub stack: str = ""
+    pub template: str = ""
+    pub app_version: str = ""
+    pub runtime_version: str = ""
+    pub web_server: str = ""
+    pub db_engine: str = ""
+    pub extra_services: Vec<str> = []
+    pub blueprint_id: str = ""
+    pub ssl: bool = true
+    pub mcp: bool = true
+}
+
+fn primary_port(name: str, container_port: u64) -> Vec<PortSpec> {
+    let ports: Vec<PortSpec> = []
+    ports.push(PortSpec { name: name.clone(), container_port: container_port, primary: true })
+    ports
+}
+
+/// The single source of truth for the stacks SiteForge can create.
+pub fn stack_specs() -> Vec<StackSpec> {
+    let specs: Vec<StackSpec> = []
+    specs.push(StackSpec {
+        id: "wordpress"
+        label: "WordPress"
+        family: "wordpress"
+        category: "WordPress"
+        app_versions: ["6.7", "6.6", "6.5", "latest"]
+        runtime_label: "PHP"
+        runtime_versions: ["8.4", "8.3", "8.2", "8.1"]
+        // Docker Hub has no wordpress:6.6-php8.4-* or 6.5-php8.4-* tags (checked 2026-12-30)
+        missing_pairs: [VersionPair { app_version: "6.6", runtime: "8.4" }, VersionPair { app_version: "6.5", runtime: "8.4" }]
+        web_servers: ["nginx", "apache"]
+        db_engines: ["mysql", "mariadb"]
+        default_app_version: "6.7"
+        default_runtime: "8.3"
+        default_web_server: "nginx"
+        default_db_engine: "mysql"
+        container_port: 80
+        admin_path: "/wp-admin"
+        has_admin: true
+        ports: primary_port("web", 80)
+    })
+    specs.push(StackSpec {
+        id: "laravel"
+        label: "Laravel"
+        family: "php"
+        category: "PHP & Laravel"
+        // Not 11: Composer refuses it, as all its releases have open security advisories (checked 2026-12-30)
+        app_versions: ["12"]
+        runtime_label: "PHP"
+        runtime_versions: ["8.4", "8.3", "8.2"]
+        web_servers: ["frankenphp"]
+        db_engines: ["mysql", "postgres"]
+        extra_services: ["redis"]
+        default_app_version: "12"
+        default_runtime: "8.4"
+        default_web_server: "frankenphp"
+        default_db_engine: "postgres"
+        container_port: 80
+        scaffold: ["composer create-project laravel/laravel:^{app_version} ."]
+        install_command: "composer install"
+        ports: primary_port("web", 80)
+    })
+    specs.push(StackSpec {
+        id: "symfony"
+        label: "Symfony"
+        family: "php"
+        category: "PHP & Laravel"
+        app_versions: ["7"]
+        runtime_label: "PHP"
+        runtime_versions: ["8.4", "8.3", "8.2"]
+        web_servers: ["frankenphp"]
+        db_engines: ["mysql", "postgres"]
+        extra_services: ["redis"]
+        default_app_version: "7"
+        default_runtime: "8.4"
+        default_web_server: "frankenphp"
+        default_db_engine: "postgres"
+        container_port: 80
+        scaffold: ["composer create-project symfony/skeleton:^{app_version} .", "composer config --json extra.symfony.docker false", "composer require webapp"]
+        install_command: "composer install"
+        ports: primary_port("web", 80)
+    })
+    // The ghost image brings its own Node, so there is no runtime to choose.
+    specs.push(StackSpec {
+        id: "ghost"
+        label: "Ghost"
+        family: "node"
+        category: "Node & Web"
+        app_versions: ["5"]
+        db_engines: ["mysql"]
+        default_app_version: "5"
+        default_db_engine: "mysql"
+        container_port: 2368
+        admin_path: "/ghost/"
+        has_admin: true
+        ports: primary_port("web", 2368)
+    })
+    specs.push(StackSpec {
+        id: "static"
+        label: "Static"
+        family: "static"
+        category: "Node & Web"
+        web_servers: ["caddy"]
+        db_engines: ["none"]
+        default_web_server: "caddy"
+        container_port: 80
+        ports: primary_port("web", 80)
+    })
+    specs.push(StackSpec {
+        id: "nextjs"
+        label: "Next.js"
+        family: "node"
+        category: "Node & Web"
+        app_versions: ["15"]
+        runtime_label: "Node"
+        runtime_versions: ["22", "20"]
+        db_engines: ["postgres", "mysql", "mongodb", "none"]
+        extra_services: ["redis"]
+        default_app_version: "15"
+        default_runtime: "22"
+        default_db_engine: "postgres"
+        container_port: 3000
+        same_port: true
+        scaffold: ["npx --yes create-next-app@{app_version} . --yes --src-dir --skip-install --disable-git"]
+        install_command: "npm install"
+        dev_command: "npx next dev --hostname 0.0.0.0 --port {port}"
+        build_command: "npm run build"
+        preview_command: "npx next start --hostname 0.0.0.0 --port {port}"
+        ports: primary_port("web", 3000)
+    })
+    specs.push(StackSpec {
+        id: "vite"
+        label: "Vite"
+        family: "node"
+        category: "Node & Web"
+        runtime_label: "Node"
+        runtime_versions: ["22", "20"]
+        db_engines: ["postgres", "mysql", "mongodb", "none"]
+        extra_services: ["redis"]
+        default_runtime: "22"
+        templates: ["react-ts", "vue-ts", "svelte-ts", "vanilla-ts"]
+        default_template: "react-ts"
+        container_port: 5173
+        same_port: true
+        scaffold: ["npm create --yes vite@latest . -- --template {template}"]
+        install_command: "npm install"
+        dev_command: "npx vite --host 0.0.0.0 --port {port} --strictPort"
+        build_command: "npm run build"
+        preview_command: "npx vite preview --host 0.0.0.0 --port {port} --strictPort"
+        ports: primary_port("web", 5173)
+    })
+    // No scaffold: node_starter_files makes the project, for the template express or fastify.
+    specs.push(StackSpec {
+        id: "express"
+        label: "Express"
+        family: "node"
+        category: "Node & Web"
+        runtime_label: "Node"
+        runtime_versions: ["22", "20"]
+        db_engines: ["postgres", "mysql", "mongodb", "none"]
+        extra_services: ["redis"]
+        default_runtime: "22"
+        templates: ["express", "fastify"]
+        default_template: "express"
+        container_port: 3000
+        same_port: true
+        install_command: "npm install"
+        dev_command: "PORT={port} npx nodemon --legacy-watch server.js"
+        ports: primary_port("api", 3000)
+    })
+    // Any other Node project. It has no scaffold: a blueprint or a repository brings the files.
+    specs.push(StackSpec {
+        id: "node"
+        label: "Node.js"
+        family: "node"
+        category: "Node & Web"
+        runtime_label: "Node"
+        runtime_versions: ["22", "20"]
+        db_engines: ["postgres", "mysql", "mongodb", "none"]
+        extra_services: ["redis"]
+        default_runtime: "22"
+        container_port: 3000
+        same_port: true
+        install_command: "npm install"
+        dev_command: "PORT={port} npm run dev"
+        build_command: "npm run build"
+        ports: primary_port("web", 3000)
+    })
+    // Image, commands, ports and same_port come from the blueprint; any runtime_version goes.
+    specs.push(StackSpec {
+        id: "custom"
+        label: "Custom"
+        family: "custom"
+        category: "Custom"
+        db_engines: ["postgres", "mysql", "mariadb", "mongodb", "none"]
+        extra_services: ["redis"]
+        container_port: 0
+        ports: []
+    })
+    specs
+}
+
+pub fn stack_spec(id: str) -> Option<StackSpec> {
+    for spec in stack_specs() {
+        if spec.id == id {
+            return .Some(spec.clone())
+        }
+    }
+    .None
+}
+
+/// Whether the bare stack is not enough for a site: custom has no image or command of its own,
+/// and node no project files.
+pub fn needs_blueprint(spec: StackSpec) -> bool {
+    spec.family == "custom" || spec.id == "node"
+}
+
+/// The name people know a web server, database or service id by.
+pub fn component_label(id: str) -> str {
+    if id == "nginx" {
+        "Nginx"
+    } else if id == "apache" {
+        "Apache"
+    } else if id == "frankenphp" {
+        "FrankenPHP"
+    } else if id == "caddy" {
+        "Caddy"
+    } else if id == "mysql" {
+        "MySQL"
+    } else if id == "mariadb" {
+        "MariaDB"
+    } else if id == "postgres" {
+        "PostgreSQL"
+    } else if id == "mongodb" {
+        "MongoDB"
+    } else if id == "redis" {
+        "Redis"
+    } else {
+        id.clone()
+    }
+}
+
+/// The version of the database image SiteForge runs for `engine`; empty for none.
+pub fn db_engine_version(engine: str) -> str {
+    if engine == "mysql" {
+        "8.4"
+    } else if engine == "mariadb" {
+        "10.11"
+    } else if engine == "postgres" {
+        "16"
+    } else if engine == "mongodb" {
+        "7"
+    } else {
+        ""
+    }
+}
+
+/// "MySQL 8.4", or "No database".
+pub fn db_text(engine: str) -> str {
+    if engine.is_empty() || engine == "none" {
+        "No database"
+    } else {
+        "${component_label(engine)} ${db_engine_version(engine)}"
+    }
+}
+
+/// "PHP 8.3" for a wordpress site on 8.3; the stack's own name when it has no runtime version.
+pub fn runtime_text(stack: str, version: str) -> str {
+    let .Some(spec) = stack_spec(stack) else {
+        return if version.is_empty() { stack.clone() } else { version.clone() }
+    }
+    if version.is_empty() {
+        spec.label.clone()
+    } else {
+        "${spec.runtime_label} ${version}".trim()
+    }
+}
+
+fn first_non_empty(a: str, b: str, c: str) -> str {
+    if !a.is_empty() {
+        a.clone()
+    } else if !b.is_empty() {
+        b.clone()
+    } else {
+        c.clone()
+    }
+}
+
+fn has_image(spec: StackSpec, app_version: str, runtime: str) -> bool {
+    for pair in spec.missing_pairs {
+        if pair.app_version == app_version && pair.runtime == runtime {
+            return false
+        }
+    }
+    true
+}
+
+/// The runtime versions that have an image for `app_version`, newest first.
+pub fn runtime_versions_for(spec: StackSpec, app_version: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in spec.runtime_versions {
+        if has_image(spec, app_version, r) {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// "8.3, 8.2 or 8.1"
+fn or_list(items: [str]) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(if i + 1 == items.len() { " or " } else { ", " })
+        }
+        out.push(items[i])
+    }
+    out
+}
+
+/// Why a site cannot run this app version on this runtime version, or .None when it can.
+/// Check it wherever either version changes. It does not check that the stack lists them.
+pub fn version_pair_problem(spec: StackSpec, app_version: str, runtime: str) -> Option<str> {
+    if has_image(spec, app_version, runtime) {
+        return .None
+    }
+    let choices = or_list(runtime_versions_for(spec, app_version).view_of())
+    .Some("${spec.label} ${app_version} has no Docker image for ${spec.runtime_label} ${runtime}. Choose ${spec.runtime_label} ${choices}, or another ${spec.label} version.")
+}
+
+/// The versions and services a blueprint or request picked; empty means not picked.
+struct StackChoices {
+    app_version: str
+    runtime: str
+    web_server: str
+    db_engine: str
+    extra_services: Vec<str>
+}
+
+/// Errors for values `spec` does not list. Empty values are fine: they mean "use the default".
+fn check_choices(spec: StackSpec, wanted: StackChoices) -> Vec<str> {
+    let StackChoices { app_version, runtime, web_server, db_engine, extra_services } = wanted.clone()
+    let errors: Vec<str> = []
+    if !app_version.is_empty() && !spec.app_versions.contains(app_version) {
+        errors.push("Version ${app_version} is not supported for ${spec.label}")
+    }
+    if !runtime.is_empty() && spec.family != "custom" && !spec.runtime_versions.contains(runtime) {
+        let shown = "${spec.runtime_label} ${runtime}".trim()
+        errors.push("${shown} is not supported for ${spec.label}")
+    }
+    if !web_server.is_empty() && !spec.web_servers.contains(web_server) {
+        errors.push("Web server ${component_label(web_server)} is not supported for ${spec.label}")
+    }
+    if !db_engine.is_empty() && !spec.db_engines.contains(db_engine) {
+        errors.push("Database ${component_label(db_engine)} is not supported for ${spec.label}")
+    }
+    for svc in extra_services {
+        if !spec.extra_services.contains(svc) {
+            errors.push("Service ${component_label(svc)} is not supported for ${spec.label}")
+        }
+    }
+    errors
+}
+
+/// Templates end up in shell commands, so only names, paths and URLs without shell characters pass.
+fn template_ok(template: str) -> bool {
+    for i in 0..template.len() {
+        let c = template.byte(i)
+        let alnum = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)
+        // . _ / : @ + are fine anywhere, and - anywhere but first, where it would be a flag
+        let mark = c == 46u8 || c == 95u8 || c == 47u8 || c == 58u8 || c == 64u8 || c == 43u8 || (c == 45u8 && i > 0)
+        if !alnum && !mark {
+            return false
+        }
+    }
+    true
+}
+
+fn check_ports(ports: [PortSpec]) -> Vec<str> {
+    let errors: Vec<str> = []
+    let names: Vec<str> = []
+    let primaries: u64 = 0
+    for p in ports {
+        if p.name.is_empty() {
+            errors.push("every port needs a name")
+        } else if p.name == "mail" {
+            errors.push("port name 'mail' is reserved for Mailpit")
+        } else if names.contains(p.name) {
+            errors.push("port name '${p.name}' is used twice")
+        }
+        names.push(p.name.clone())
+        if p.container_port == 0 || p.container_port > PORT_MAX {
+            errors.push("port '${p.name}' needs a container_port from 1 to ${PORT_MAX}")
+        }
+        if p.primary {
+            primaries += 1
+        }
+    }
+    if primaries > 1 {
+        errors.push("only one port can be primary")
+    }
+    errors
+}
+
+/// Everything wrong with a blueprint; empty when sites can be built from it.
+pub fn validate_blueprint(bp: Blueprint) -> Vec<str> {
+    let .Some(spec) = stack_spec(bp.stack) else {
+        return ["stack '${bp.stack}' is not supported"]
+    }
+    let errors = check_choices(spec, StackChoices { app_version: bp.app_version.clone(), runtime: bp.runtime_version.clone(), web_server: bp.web_server.clone(), db_engine: bp.db_engine.clone(), extra_services: bp.extra_services.clone() })
+    if errors.is_empty() && version_pair_problem(spec, first_non_empty(bp.app_version, "", spec.default_app_version), first_non_empty(bp.runtime_version, "", spec.default_runtime)) is .Some(problem) {
+        errors.push(problem)
+    }
+    for e in check_ports(bp.ports.view_of()) {
+        errors.push(e.clone())
+    }
+    if !template_ok(bp.template) {
+        errors.push("Template '${bp.template}' contains characters that are not allowed")
+    }
+    if !bp.mount.starts_with("/") {
+        errors.push("mount must be an absolute path")
+    }
+    if spec.family == "custom" {
+        if bp.image.trim().is_empty() {
+            errors.push("custom blueprints need an image")
+        } else if !image_name_ok(bp.image) {
+            errors.push("'${bp.image}' is not a Docker image name, such as python:3.13-slim")
+        }
+        if bp.dev_command.trim().is_empty() {
+            errors.push("custom blueprints need a dev_command")
+        }
+        if bp.ports.is_empty() {
+            errors.push("custom blueprints need at least one port")
+        }
+    }
+    errors
+}
+
+/// 16 random characters from [a-z0-9], from the operating system's random source (the one
+/// behind /dev/urandom).
+pub fn random_password() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let out = ""
+    while out.len() < 16 {
+        for b in std.sys.Random.bytes(32)? {
+            // 252 = 7 * 36: skipping the rest keeps every character equally likely
+            if out.len() < 16 && b < 252u8 {
+                let n = b % 36u8
+                out.push_byte(if n < 26u8 { 97u8 + n } else { 22u8 + n })
+            }
+        }
+    }
+    out
+}
+
+/// Every host port the sites hold.
+pub fn used_host_ports(sites: [Site]) -> Vec<u64> {
+    let used: Vec<u64> = []
+    for s in sites {
+        for p in site_host_ports(s) {
+            used.push(p)
+        }
+    }
+    used
+}
+
+/// Builds a site from the blueprint (if any), then the request, then the stack's defaults.
+/// Its ports skip those of the other sites and `listening`, the ports in use on this Mac
+/// (see listening_ports). Returns the site, or every reason it cannot be built.
+pub fn build_new_site(sites: [Site], req: NewSiteRequest, blueprints: [Blueprint], root_dir: str, listening: [u64]) -> (Option<Site>, Vec<str>) needs { std.sys.Random } {
+    let bp = Blueprint { id: "", name: "", category: "", stack: req.stack.clone(), description: "" }
+    let has_bp = !req.blueprint_id.is_empty()
+    if has_bp {
+        let found = for b in blueprints {
+            if b.id == req.blueprint_id {
+                bp = b.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return (.None, ["Unknown blueprint: ${req.blueprint_id}"])
+        }
+        if !req.stack.is_empty() && req.stack != bp.stack {
+            return (.None, ["Blueprint ${bp.id} uses stack ${bp.stack}, not ${req.stack}"])
+        }
+    }
+    if bp.stack.is_empty() {
+        return (.None, ["A stack or blueprint is required"])
+    }
+    if bp.stack == "custom" && !has_bp {
+        return (.None, ["Custom sites need a blueprint with an image, a dev_command and a port"])
+    }
+    let errors = validate_blueprint(bp)
+    let .Some(spec) = stack_spec(bp.stack) else {
+        return (.None, move errors)
+    }
+    if needs_blueprint(spec) && !has_bp {
+        return (.None, ["${spec.label} sites need a blueprint that brings the project's files"])
+    }
+
+    for e in check_choices(spec, StackChoices { app_version: req.app_version.clone(), runtime: req.runtime_version.clone(), web_server: req.web_server.clone(), db_engine: req.db_engine.clone(), extra_services: req.extra_services.clone() }) {
+        errors.push(e.clone())
+    }
+    let app_version = first_non_empty(req.app_version, bp.app_version, spec.default_app_version)
+    let runtime = first_non_empty(req.runtime_version, bp.runtime_version, spec.default_runtime)
+    if version_pair_problem(spec, app_version, runtime) is .Some(problem) {
+        errors.push(problem)
+    }
+    if !template_ok(req.template) {
+        errors.push("Template '${req.template}' contains characters that are not allowed")
+    }
+    let name = req.name.trim()
+    if name.is_empty() {
+        errors.push("Site name is required")
+    }
+    let id = unique_site_id(sites, name)
+    let wanted_domain = req.domain.trim()
+    let domain = if wanted_domain.is_empty() { "${id}.localhost" } else { wanted_domain }
+    if validate_domain(sites, domain, "") is .Some(problem) {
+        errors.push(problem)
+    }
+    if !errors.is_empty() {
+        return (.None, move errors)
+    }
+
+    let (db_password, admin_password) = try {
+        (random_password()?, random_password()?)
+    } catch {
+        std.os.Errno { .. } => return (.None, ["Could not generate passwords: the system's random source failed"])
+    }
+
+    let is_custom = spec.family == "custom"
+    let port_specs = if bp.ports.is_empty() { spec.ports.clone() } else { bp.ports.clone() }
+    let has_primary = false
+    for p in port_specs {
+        if p.primary {
+            has_primary = true
+        }
+    }
+    let used = used_host_ports(sites)
+    for p in listening {
+        used.push(p)
+    }
+    let ports: Vec<SitePort> = []
+    let main_port: u64 = 0
+    for i in 0..port_specs.len() {
+        let p = port_specs[i].clone()
+        let host = allocate_next_port(used.view_of(), PORT_MIN)
+        used.push(host)
+        let primary = p.primary || (!has_primary && i == 0)
+        if primary {
+            main_port = host
+        }
+        ports.push(SitePort {
+            name: p.name.clone()
+            host_port: host
+            container_port: p.container_port
+            protocol: p.protocol.clone()
+            primary: primary
+            path: p.path.clone()
+        })
+    }
+    let mail_port = allocate_next_port(used.view_of(), PORT_MIN)
+    ports.push(mail_site_port(mail_port))
+
+    let db_engine = first_non_empty(req.db_engine, bp.db_engine, spec.default_db_engine)
+    let site = Site {
+        id: id.clone()
+        name: name
+        domain: domain
+        stack: spec.id.clone()
+        app_version: app_version
+        status: "stopped"
+        web_server: first_non_empty(req.web_server, bp.web_server, spec.default_web_server)
+        runtime_version: runtime
+        db_engine: db_engine.clone()
+        db_version: db_engine_version(db_engine)
+        port: main_port
+        mailpit_port: mail_port
+        ssl_enabled: req.ssl
+        xdebug_enabled: false
+        mcp_enabled: req.mcp
+        auto_start: true
+        container_id: "sf-${id}"
+        path: std.path.join(root_dir, id)
+        memory_mb: 1024
+        cpu_cores: 2
+        template: first_non_empty(req.template, bp.template, spec.default_template)
+        image: bp.image.clone()
+        scaffold: if bp.scaffold.is_empty() { spec.scaffold.clone() } else { bp.scaffold.clone() }
+        install_command: first_non_empty(bp.install_command, "", spec.install_command)
+        dev_command: first_non_empty(bp.dev_command, "", spec.dev_command)
+        env: bp.env.clone()
+        mount: bp.mount.clone()
+        same_port: if is_custom { bp.same_port } else { spec.same_port && bp.same_port }
+        admin_path: first_non_empty(bp.admin_path, "", spec.admin_path)
+        extra_services: if req.extra_services.is_empty() { bp.extra_services.clone() } else { req.extra_services.clone() }
+        db_password: db_password
+        admin_password: admin_password
+        blueprint_id: bp.id.clone()
+        post_install: bp.post_install.clone()
+        ports: move ports
+    }
+    (.Some(move site), [])
+}
+
+pub fn default_blueprints() -> Vec<Blueprint> {
+    let bps: Vec<Blueprint> = []
+    bps.push(Blueprint {
+        id: "bp-wp-standard"
+        name: "WordPress Standard"
+        category: "WordPress"
+        stack: "wordpress"
+        description: "Classic local WordPress with Nginx, PHP 8.2, MySQL and Mailpit."
+        runtime_version: "8.2"
+        web_server: "nginx"
+        db_engine: "mysql"
+    })
+    bps.push(Blueprint {
+        id: "bp-wp-woo"
+        name: "WordPress + WooCommerce"
+        category: "WordPress"
+        stack: "wordpress"
+        description: "WordPress storefront preset with the WooCommerce plugin, PHP 8.3 and MySQL."
+        runtime_version: "8.3"
+        web_server: "nginx"
+        db_engine: "mysql"
+        post_install: ["woo-install"]
+    })
+    bps.push(Blueprint {
+        id: "bp-wp-multisite"
+        name: "WordPress Multisite"
+        category: "WordPress"
+        stack: "wordpress"
+        description: "WordPress subdomain network preset with PHP 8.2 and MariaDB."
+        runtime_version: "8.2"
+        web_server: "nginx"
+        db_engine: "mariadb"
+        post_install: ["multisite-init"]
+    })
+    bps.push(Blueprint {
+        id: "bp-wp-headless"
+        name: "Headless WordPress"
+        category: "WordPress"
+        stack: "wordpress"
+        description: "WordPress as a CMS with the WPGraphQL plugin, ready for a separate frontend site."
+        runtime_version: "8.3"
+        web_server: "nginx"
+        db_engine: "mysql"
+        post_install: ["wpgraphql-enable"]
+    })
+    bps.push(Blueprint {
+        id: "bp-laravel-saas"
+        name: "Laravel SaaS Starter"
+        category: "PHP & Laravel"
+        stack: "laravel"
+        description: "Laravel on FrankenPHP with PHP 8.4, PostgreSQL, Redis and Mailpit."
+        runtime_version: "8.4"
+        web_server: "frankenphp"
+        db_engine: "postgres"
+        extra_services: ["redis"]
+    })
+    bps.push(Blueprint {
+        id: "bp-laravel-inertia"
+        name: "Laravel + Inertia + React"
+        category: "PHP & Laravel"
+        stack: "laravel"
+        description: "Laravel with an Inertia and React frontend, MySQL and Redis."
+        runtime_version: "8.4"
+        web_server: "frankenphp"
+        db_engine: "mysql"
+        extra_services: ["redis"]
+        post_install: ["inertia-react"]
+    })
+    bps.push(Blueprint {
+        id: "bp-laravel-filament"
+        name: "Laravel Filament Admin"
+        category: "PHP & Laravel"
+        stack: "laravel"
+        description: "Admin panels and internal dashboards with Filament and PostgreSQL."
+        runtime_version: "8.4"
+        web_server: "frankenphp"
+        db_engine: "postgres"
+        post_install: ["filament-user"]
+        admin_path: "/admin"
+    })
+    bps.push(Blueprint {
+        id: "bp-symfony-api"
+        name: "Symfony 7 + API Platform"
+        category: "PHP & Laravel"
+        stack: "symfony"
+        description: "Symfony API on FrankenPHP with PHP 8.4, PostgreSQL and Mercure."
+        runtime_version: "8.4"
+        web_server: "frankenphp"
+        db_engine: "postgres"
+        post_install: ["mercure-ready", "api-platform"]
+    })
+    bps.push(Blueprint {
+        id: "bp-next-fullstack"
+        name: "Next.js Full-Stack"
+        category: "Node & Web"
+        stack: "nextjs"
+        description: "App Router Next.js on Node 22 with PostgreSQL."
+        runtime_version: "22"
+        db_engine: "postgres"
+    })
+    bps.push(Blueprint {
+        id: "bp-ghost-cms"
+        name: "Ghost Publishing"
+        category: "Node & Web"
+        stack: "ghost"
+        description: "Ghost 5 publishing and newsletters with MySQL and Mailpit."
+        db_engine: "mysql"
+    })
+    bps.push(Blueprint {
+        id: "bp-astro-static"
+        name: "Static Site"
+        category: "Node & Web"
+        stack: "static"
+        description: "Plain or prebuilt static files served by Caddy, with no database."
+        web_server: "caddy"
+        db_engine: "none"
+    })
+    bps.push(Blueprint {
+        id: "bp-vite-react-ts"
+        name: "Vite React TS"
+        category: "Node & Web"
+        stack: "vite"
+        description: "React and TypeScript on the Vite dev server with Node 22."
+        template: "react-ts"
+        runtime_version: "22"
+        db_engine: "none"
+    })
+    bps.push(Blueprint {
+        id: "bp-express-postgres"
+        name: "Express + Postgres"
+        category: "Node & Web"
+        stack: "express"
+        description: "Express API on Node 22 with PostgreSQL, restarted by nodemon on changes."
+        runtime_version: "22"
+        db_engine: "postgres"
+    })
+    bps
+}
+
+test "every built-in blueprint is valid for its stack" {
+    let bps = default_blueprints()
+    assert bps.len() == 13
+    let ids: Vec<str> = []
+    for bp in bps {
+        assert validate_blueprint(bp).len() == 0
+        assert !ids.contains(bp.id)
+        ids.push(bp.id.clone())
+    }
+}
+
+test "stack specs agree with themselves" {
+    for spec in stack_specs() {
+        if spec.same_port {
+            assert spec.dev_command.contains("{port}")
+        }
+        // The defaults must be choices the spec itself offers
+        assert check_choices(spec, StackChoices { app_version: spec.default_app_version.clone(), runtime: spec.default_runtime.clone(), web_server: spec.default_web_server.clone(), db_engine: spec.default_db_engine.clone(), extra_services: [] }).len() == 0
+        assert version_pair_problem(spec, spec.default_app_version, spec.default_runtime).is_none()
+        for pair in spec.missing_pairs {
+            assert spec.app_versions.contains(pair.app_version)
+            assert spec.runtime_versions.contains(pair.runtime)
+            // The form falls back to the default runtime when the chosen one has no image
+            assert version_pair_problem(spec, pair.app_version, spec.default_runtime).is_none()
+        }
+        assert check_ports(spec.ports.view_of()).len() == 0
+        if spec.id != "custom" {
+            assert spec.ports[0].primary
+            assert spec.ports[0].container_port == spec.container_port
+        }
+    }
+    assert stack_spec("rails").is_none()
+}
+
+test "build_new_site applies request over blueprint over stack defaults, and rejects unlisted values" {
+    provide { std.sys.Random.Fixed } {
+        let none: Vec<Site> = []
+        let bps = default_blueprints()
+        let req = NewSiteRequest { name: "Blog", blueprint_id: "bp-wp-standard", db_engine: "mariadb" }
+        let (made, _e) = build_new_site(none.view_of(), req, bps.view_of(), "/ws", [])
+        let .Some(site) = made else {
+            assert false
+            return
+        }
+        assert site.db_engine == "mariadb"
+        assert site.db_version == "10.11"
+        assert site.runtime_version == "8.2"
+        assert site.app_version == "6.7"
+        assert site.admin_path == "/wp-admin"
+        assert !site.same_port
+
+        let (vite, _v) = build_new_site(none.view_of(), NewSiteRequest { name: "App", stack: "vite" }, bps.view_of(), "/ws", [])
+        let .Some(v) = vite else {
+            assert false
+            return
+        }
+        assert v.same_port
+        assert v.template == "react-ts"
+
+        let (old, old_errors) = build_new_site(none.view_of(), NewSiteRequest { name: "Old", stack: "wordpress", runtime_version: "7.4" }, bps.view_of(), "/ws", [])
+        assert old.is_none()
+        assert old_errors == ["PHP 7.4 is not supported for WordPress"]
+
+        let bad = [
+            NewSiteRequest { name: "X" }
+            NewSiteRequest { name: "X", stack: "rails" }
+            NewSiteRequest { name: "X", stack: "custom" }
+            NewSiteRequest { name: "X", stack: "node" }
+            NewSiteRequest { name: " ", stack: "static" }
+            NewSiteRequest { name: "X", stack: "static", db_engine: "mysql" }
+            NewSiteRequest { name: "X", stack: "laravel", web_server: "nginx" }
+            NewSiteRequest { name: "X", stack: "wordpress", app_version: "4.0" }
+            NewSiteRequest { name: "X", stack: "wordpress", extra_services: ["redis"] }
+            NewSiteRequest { name: "X", stack: "vite", template: "a; rm -rf /" }
+            NewSiteRequest { name: "X", stack: "static", domain: "nodot" }
+            NewSiteRequest { name: "X", stack: "static", blueprint_id: "bp-wp-woo" }
+            NewSiteRequest { name: "X", blueprint_id: "bp-missing" }
+        ]
+        for r in bad {
+            let (site_out, why) = build_new_site(none.view_of(), r, bps.view_of(), "/ws", [])
+            assert site_out.is_none()
+            assert why.len() == 1
+        }
+    }
+}

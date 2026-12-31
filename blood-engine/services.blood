@@ -1,0 +1,794 @@
+namespace siteforge
+
+/// One input of an action. `kind` is choice | text | secret.
+@derive(std.Json, Eq)
+pub struct ActionParam {
+    pub key: str
+    pub label: str
+    pub kind: str
+    pub choices: Vec<str> = []
+    pub default_value: str = ""
+}
+
+/// Something a person or an MCP client can do with a site.
+@derive(std.Json, Eq)
+pub struct ServiceAction {
+    pub id: str
+    pub label: str
+    pub group: str
+    pub description: str
+    pub needs_running: bool = false
+    pub destructive: bool = false
+    pub params: Vec<ActionParam> = []
+}
+
+/// What an action did. With a `job`, `ok` only says that the job began, and `open_url` and
+/// `reveal_path` count once it has ended well (see finish_site_action). When `site_changed` is
+/// true, the caller saves the site.
+@derive(std.Json)
+pub struct ActionOutcome {
+    pub ok: bool
+    pub message: str
+    pub job: Option<Job> = .None
+    pub open_url: Option<str> = .None
+    pub reveal_path: Option<str> = .None
+    pub site_changed: bool = false
+}
+
+fn refused(message: str) -> ActionOutcome {
+    ActionOutcome { ok: false, message: message.clone() }
+}
+
+/// Runs `script` as the site's background job for action `kind`.
+fn job_outcome(root_dir: str, site: Site, kind: str, script: str, message: str) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let job = start_job(root_dir, site.id, kind, script)
+    if job.status == "failed" {
+        return refused(job.message)
+    }
+    ActionOutcome { ok: true, message: message.clone(), job: .Some(move job) }
+}
+
+fn choice_param(key: str, label: str, move choices: Vec<str>, value: str) -> ActionParam {
+    ActionParam { key: key.clone(), label: label.clone(), kind: "choice", choices: move choices, default_value: value.clone() }
+}
+
+/// Holds a password for as long as a job needs it, so that it is in no script, log or argument.
+fn secret_file(root_dir: str, site: Site) -> str {
+    std.path.join(compute_site_layout(root_dir, site).site_root, ".siteforge/admin-secret")
+}
+
+fn write_file(path: str, body: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.write_text(path, body)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.NotFound { .. } => false
+    }
+}
+
+fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}
+
+fn remove_file(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Saves `changed` settings in the site and rebuilds it with them. `after` holds shell lines that
+/// run once the site is up.
+fn rebuild_with(root_dir: str, mut site: Site, changed: Site, after: str, message: str) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if plan_for_site(root_dir, site) is .Keep { why } {
+        return refused("${site.name} still runs on its old compose file, which cannot be changed: ${why}")
+    }
+    let (ready, script) = prepare_lifecycle(root_dir, changed, "rebuild")
+    if !ready {
+        return refused(script)
+    }
+    let out = job_outcome(root_dir, changed, "rebuild", "${script}${after}", message)
+    // The site's files have the new setting now, even if the job could not start
+    site = changed.clone()
+    out.site_changed = true
+    out
+}
+
+fn php_version_action(site: Site, spec: StackSpec) -> ServiceAction {
+    ServiceAction {
+        id: "set-php-version"
+        label: "Change PHP version"
+        group: spec.label.clone()
+        description: "Rebuilds the site on another PHP version. A stopped site is started."
+        params: [choice_param("version", "PHP version", runtime_versions_for(spec, site.app_version), site.runtime_version)]
+    }
+}
+
+fn xdebug_action(site: Site, spec: StackSpec) -> ServiceAction {
+    let xdebug = if site.xdebug_enabled { "off" } else { "on" }
+    ServiceAction { id: "toggle-xdebug", label: "Turn Xdebug ${xdebug}", group: spec.label.clone(), description: "Turns Xdebug ${xdebug} and rebuilds the site. A stopped site is started." }
+}
+
+/// Runs php_version_action or xdebug_action, or returns .None for another action.
+fn run_php_setting(root_dir: str, mut site: Site, action: ServiceAction, args: [ActionArg]) -> Option<ActionOutcome> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let changed = site.clone()
+    if action.id == "set-php-version" {
+        changed.runtime_version = action_value(action, args, "version")
+        if changed == site {
+            return .Some(ActionOutcome { ok: true, message: "${site.name} is already set to PHP ${site.runtime_version}" })
+        }
+        let after = if has_php_app(site) { php_packages_check(changed) } else { "" }
+        return .Some(rebuild_with(root_dir, mut site, changed, after, "Changing ${site.name} to PHP ${changed.runtime_version}..."))
+    }
+    if action.id == "toggle-xdebug" {
+        changed.xdebug_enabled = !site.xdebug_enabled
+        return .Some(rebuild_with(root_dir, mut site, changed, "", "Turning Xdebug ${if changed.xdebug_enabled { "on" } else { "off" }} for ${site.name}..."))
+    }
+    .None
+}
+
+fn has_sql_database(site: Site) -> bool {
+    is_mysql_like(site) || site.db_engine == "postgres"
+}
+
+/// Where db-export writes and db-import looks.
+pub fn backups_dir(root_dir: str, site: Site) -> str {
+    std.path.join(compute_site_layout(root_dir, site).site_root, ".siteforge/backups")
+}
+
+fn import_action(choices: [str]) -> ServiceAction {
+    let files: Vec<str> = []
+    for c in choices {
+        files.push(c.clone())
+    }
+    ServiceAction {
+        id: "db-import"
+        label: "Import database"
+        group: "Database"
+        description: "Replaces the whole database with a .sql file from the site's .siteforge/backups folder. The current one is saved there first."
+        needs_running: true
+        destructive: true
+        params: [ActionParam { key: "file", label: "Backup file", kind: "choice", choices: move files }]
+    }
+}
+
+fn shared_actions(site: Site) -> Vec<ServiceAction> {
+    let code = if runs_own_dockerfile(site) { " Changed code shows after this, because it is part of the image." } else { "" }
+    let actions: Vec<ServiceAction> = [
+        ServiceAction { id: "start", label: "Start", group: "Site", description: "Starts the site's containers." }
+        ServiceAction { id: "stop", label: "Stop", group: "Site", description: "Stops and removes the site's containers. Its files and database stay." }
+        ServiceAction { id: "restart", label: "Restart", group: "Site", description: "Stops the containers and starts them again." }
+        ServiceAction { id: "rebuild", label: "Rebuild", group: "Site", description: "Writes the site's Docker files again, builds its image and replaces its containers. Changed settings take effect.${code}" }
+        ServiceAction { id: "open-site", label: "Open site", group: "Site", description: "Opens the site in the browser.", needs_running: true }
+        ServiceAction { id: "open-mail", label: "Open mail", group: "Site", description: "Opens Mailpit, which catches the mail the site sends.", needs_running: true }
+        ServiceAction { id: "reveal-folder", label: "Show folder", group: "Site", description: "Shows the site's folder in Finder." }
+        ServiceAction {
+            id: "shell-command"
+            label: "Run a command"
+            group: "Site"
+            description: "Runs a shell command in the ${app_service(site)} container."
+            needs_running: true
+            params: [ActionParam { key: "command", label: "Command", kind: "text" }]
+        }
+        ServiceAction { id: "logs", label: "Logs", group: "Site", description: "Reads the last 200 lines of each container's logs." }
+    ]
+    // A blueprint cannot hold a repository
+    if site.repo.is_none() {
+        actions.push(save_as_blueprint_action(site))
+    }
+    if has_database(site) {
+        let tool = if site.db_engine == "mongodb" { "Mongo Express" } else { "Adminer" }
+        actions.push(ServiceAction { id: "open-db", label: "Open ${tool}", group: "Database", description: "Starts ${tool} and opens the site's database in the browser.", needs_running: true })
+    }
+    if has_sql_database(site) {
+        actions.push(ServiceAction { id: "db-export", label: "Export database", group: "Database", description: "Saves the database as a .sql file in the site's .siteforge/backups folder.", needs_running: true })
+        actions.push(import_action([]))
+    }
+    actions
+}
+
+/// Every action of the site: the shared ones, then those of its stack. It reads no files, so
+/// that a view can call it; site_actions_with_files also fills in the backups to choose from.
+pub fn site_actions(site: Site) -> Vec<ServiceAction> {
+    // A stack's module adds its <stack>_actions(site) here, and its run_<stack>_action in
+    // run_site_action
+    let actions = shared_actions(site)
+    for a in port_actions(site) {
+        actions.push(a.clone())
+    }
+    for a in router_actions(site) {
+        actions.push(a.clone())
+    }
+    if site.stack == "wordpress" {
+        for a in wordpress_actions(site) {
+            actions.push(a.clone())
+        }
+    } else if is_php_stack(site) {
+        for a in php_actions(site) {
+            actions.push(a.clone())
+        }
+    } else if is_node_or_custom(site) {
+        for a in node_actions(site) {
+            actions.push(a.clone())
+        }
+    }
+    for a in repo_actions(site) {
+        actions.push(a.clone())
+    }
+    actions
+}
+
+/// The .sql files db-import can use, newest first.
+fn backup_files(root_dir: str, site: Site) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let entries = try {
+        std.sys.Fs.list(backups_dir(root_dir, site))?
+    } catch {
+        std.sys.IoError { .. } => return names
+    }
+    for entry in entries {
+        if entry.name.ends_with(".sql") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    let newest_first: Vec<str> = []
+    for i in 0..names.len() {
+        newest_first.push(names[names.len() - 1 - i].clone())
+    }
+    newest_first
+}
+
+/// site_actions, with the choices and actions that depend on the files on disk.
+pub fn site_actions_with_files(root_dir: str, site: Site) -> Vec<ServiceAction> needs { std.sys.Fs } {
+    let actions = site_actions(site)
+    for i in 0..actions.len() {
+        if actions[i].id == "db-import" {
+            actions[i] = import_action(backup_files(root_dir, site).view_of())
+        }
+    }
+    for a in node_file_actions(root_dir, site) {
+        actions.push(a.clone())
+    }
+    actions
+}
+
+/// The value given for `param`, else its default.
+fn param_value(param: ActionParam, args: [ActionArg]) -> str {
+    for a in args {
+        if a.key == param.key {
+            return a.value.clone()
+        }
+    }
+    param.default_value.clone()
+}
+
+/// The value of `key` for an action whose arguments passed args_problem.
+fn action_value(action: ServiceAction, args: [ActionArg], key: str) -> str {
+    for p in action.params {
+        if p.key == key {
+            return param_value(p, args)
+        }
+    }
+    ""
+}
+
+/// Why `args` do not fit the action, or .None when they do.
+fn args_problem(action: ServiceAction, args: [ActionArg]) -> Option<str> {
+    for a in args {
+        let known = false
+        for p in action.params {
+            if p.key == a.key {
+                known = true
+            }
+        }
+        if !known {
+            return .Some("${action.label} has no input called '${a.key}'")
+        }
+    }
+    for p in action.params {
+        let value = param_value(p, args)
+        if value.trim().is_empty() {
+            return .Some("${p.label} is required (${p.key})")
+        }
+        if p.kind == "choice" && !p.choices.contains(value) {
+            return .Some(if p.choices.is_empty() { "${p.label}: there is nothing to choose from yet" } else { "${p.label} must be one of: ${std.text.join(p.choices, ", ")}" })
+        }
+    }
+    .None
+}
+
+/// The compose service that runs the site's own code.
+fn app_service(site: Site) -> str {
+    if site.stack == "static" || (site.stack == "wordpress" && site.web_server == "apache") {
+        "web"
+    } else if site.stack == "wordpress" {
+        "php"
+    } else {
+        "app"
+    }
+}
+
+fn site_script_head(root_dir: str, site: Site) -> str {
+    "${script_head(site, shell_quote(compute_site_layout(root_dir, site).config_file))}need_docker\n"
+}
+
+fn shell_command_script(root_dir: str, site: Site, command: str) -> str {
+    let out = site_script_head(root_dir, site)
+    out.push("compose exec -T ${app_service(site)} sh -lc ${shell_quote(command)}\ncode=$$?\n")
+    out.push("[ $$code -eq 0 ] || { say \"The command failed with exit code $$code\"; exit $$code; }\n")
+    out.push("say 'The command finished'\n")
+    out
+}
+
+/// Shell command that runs `command` in the database container. A MySQL or MariaDB client gets
+/// the password from the container's own environment, so it is in no script on disk.
+fn in_db(site: Site, command: str) -> str {
+    let login = if site.db_engine == "mysql" {
+        "export MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\"; "
+    } else if site.db_engine == "mariadb" {
+        "export MYSQL_PWD=\"$$MARIADB_ROOT_PASSWORD\"; "
+    } else {
+        ""
+    }
+    "compose exec -T db sh -c ${shell_quote("${login}${command}")}"
+}
+
+/// Shell lines that define `dump`, which saves the database to the file $1. The file gets its
+/// name only once it is complete.
+fn dump_function(site: Site) -> str {
+    let command = if site.db_engine == "postgres" {
+        "pg_dump -U ${db_user(site)} --no-owner ${db_name(site)}"
+    } else {
+        let tool = if site.db_engine == "mysql" { "mysqldump" } else { "mariadb-dump" }
+        "${tool} -u${db_user(site)} --single-transaction --routines --triggers --no-tablespaces ${db_name(site)}"
+    }
+    "dump() { ${in_db(site, command)} > \"$$1.part\" && [ -s \"$$1.part\" ] && mv \"$$1.part\" \"$$1\" || { rm -f \"$$1.part\"; return 1; }; }\n"
+}
+
+fn db_export_script(root_dir: str, site: Site, file: str) -> str {
+    let out = site_script_head(root_dir, site)
+    out.push(dump_function(site))
+    out.push("dump ${shell_quote(file)} || give_up \"Could not export the database of $$name\"\n")
+    out.push("say \"Exported the database of $$name to \"${shell_quote(file)}\n")
+    out
+}
+
+/// Starts from an empty database, so that no table from before is left among the imported ones.
+fn db_import_script(root_dir: str, site: Site, file: str, saved: str) -> str {
+    let db = db_name(site)
+    let user = db_user(site)
+    let empty = ""
+    let load = ""
+    if site.db_engine == "postgres" {
+        empty = "dropdb -U ${user} --force --if-exists ${db} && createdb -U ${user} ${db}"
+        load = "psql -U ${user} -d ${db} -q -v ON_ERROR_STOP=1 >/dev/null"
+    } else {
+        let client = if site.db_engine == "mysql" { "mysql" } else { "mariadb" }
+        empty = "${client} -u${user} -e \"DROP DATABASE IF EXISTS ${db}; CREATE DATABASE ${db}\""
+        load = "${client} -u${user} ${db}"
+    }
+    let out = site_script_head(root_dir, site)
+    out.push(dump_function(site))
+    out.push("dump ${shell_quote(saved)} || give_up \"Could not save the current database of $$name first, so nothing was changed\"\n")
+    out.push("before=${shell_quote(saved)}\n")
+    out.push("${in_db(site, empty)} || give_up \"Could not empty the database of $$name. Its content from before is in $$before\"\n")
+    out.push("${in_db(site, load)} < ${shell_quote(file)} || give_up \"The import into $$name failed. The database from before is in $$before\"\n")
+    out.push("say \"Imported \"${shell_quote(std.path.file_name(file) ?? file)}\" into $$name. The database from before is in $$before\"\n")
+    out
+}
+
+/// The database browser's address, with all but the password filled in.
+fn db_tool_url(site: Site) -> str {
+    let base = "http://127.0.0.1:${site.tools_port}/"
+    if site.db_engine == "mongodb" {
+        "${base}db/${db_name(site)}/"
+    } else {
+        let server = if site.db_engine == "postgres" { "pgsql" } else { "server" }
+        "${base}?${server}=db&username=${db_user(site)}&db=${db_name(site)}"
+    }
+}
+
+/// --no-deps: opening the browser must never restart the database.
+fn open_db_script(root_dir: str, site: Site) -> str {
+    let service = db_tool_name(site)
+    let out = site_script_head(root_dir, site)
+    out.push(check_ports_line([site.tools_port], "Open the database again to use another port."))
+    out.push("compose --profile tools up -d --no-deps ${service} || give_up \"Could not start ${service} for $$name\"\n")
+    out.push("n=0\nuntil curl -s -o /dev/null --max-time 5 http://127.0.0.1:${site.tools_port}/; do\n")
+    out.push("  n=$$((n+1)); [ $$n -lt 30 ] || give_up \"${service} started but does not answer on port ${site.tools_port}\"\n  sleep 1\ndone\n")
+    let login = if site.db_engine == "mongodb" { "" } else { " Sign in with the site's database password." }
+    out.push("say \"${service} is ready on http://127.0.0.1:${site.tools_port}.${login}\"\n")
+    out
+}
+
+/// The host port for the database browser: the saved one, unless it has none yet or another
+/// program holds it. `own` says that the browser itself is what listens there.
+fn pick_tools_port(saved: u64, used: [u64], listening: [u64], own: bool) -> u64 {
+    let busy: Vec<u64> = []
+    for p in listening {
+        busy.push(p)
+    }
+    if saved != 0 && (own || !busy.contains(saved)) {
+        return saved
+    }
+    for p in used {
+        busy.push(p)
+    }
+    allocate_next_port(busy.view_of(), PORT_MIN)
+}
+
+fn open_db(root_dir: str, mut site: Site) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let ready = site.clone()
+    let used = used_host_ports(load_or_init_sites(root_dir).view_of())
+    for p in site_host_ports(site) {
+        used.push(p)
+    }
+    let listening = listening_ports()
+    let own = listening.contains(site.tools_port) && service_holds_port(site, db_tool_name(site), site.tools_port)
+    ready.tools_port = pick_tools_port(site.tools_port, used.view_of(), listening.view_of(), own)
+    let written = scaffold_site_on_disk(root_dir, ready)
+    if !written.ok || written.created_files.is_empty() {
+        return refused(written.message)
+    }
+    let out = job_outcome(root_dir, ready, "open-db", open_db_script(root_dir, ready), "Starting ${db_tool_name(ready)}...")
+    if out.ok {
+        out.open_url = .Some(db_tool_url(ready))
+    }
+    // The compose file has the port now, even if the job could not start
+    out.site_changed = ready.tools_port != site.tools_port
+    site.tools_port = ready.tools_port
+    out
+}
+
+fn db_file_action(root_dir: str, site: Site, action: ServiceAction, args: [ActionArg]) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let folder = backups_dir(root_dir, site)
+    let folder_ok = try {
+        std.sys.Fs.make_dir_all(folder)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !folder_ok {
+        return refused("Could not create ${folder}")
+    }
+    let now = std.time.wall_ns() / 1000000000i64
+    if action.id == "db-export" {
+        let file = std.path.join(folder, "${now}.sql")
+        let out = job_outcome(root_dir, site, action.id, db_export_script(root_dir, site, file), "Exporting the database of ${site.name}...")
+        if out.ok {
+            out.reveal_path = .Some(file)
+        }
+        out
+    } else {
+        let file = std.path.join(folder, action_value(action, args, "file"))
+        let saved = std.path.join(folder, "${now}-before-import.sql")
+        job_outcome(root_dir, site, action.id, db_import_script(root_dir, site, file, saved), "Importing into ${site.name}...")
+    }
+}
+
+fn run_shared_action(root_dir: str, mut site: Site, action: ServiceAction, args: [ActionArg]) -> Option<ActionOutcome> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let id = action.id.clone()
+    if is_lifecycle(id) {
+        let (ready, script) = prepare_lifecycle(root_dir, site, id)
+        return .Some(if ready { job_outcome(root_dir, site, id, script, "${action.label} of ${site.name} is running...") } else { refused(script) })
+    }
+    if id == "open-site" {
+        return .Some(open_outcome(root_dir, site, "", ""))
+    }
+    if id == "open-mail" {
+        let url = "http://127.0.0.1:${site.mailpit_port}"
+        return .Some(ActionOutcome { ok: true, message: "${site.name}: ${url}", open_url: .Some(url) })
+    }
+    if id == "reveal-folder" {
+        let folder = compute_site_layout(root_dir, site).site_root
+        return .Some(if path_exists(folder) {
+            ActionOutcome { ok: true, message: folder.clone(), reveal_path: .Some(folder) }
+        } else {
+            refused("${site.name} has no folder yet. Start the site to create it.")
+        })
+    }
+    if id == "save-as-blueprint" {
+        return .Some(save_as_blueprint(root_dir, site, action_value(action, args, "name"), action_value(action, args, "replace") == "yes"))
+    }
+    if id == "shell-command" {
+        let script = shell_command_script(root_dir, site, action_value(action, args, "command"))
+        return .Some(job_outcome(root_dir, site, id, script, "Running the command in ${site.name}..."))
+    }
+    if id == "logs" {
+        let (ready, script) = prepare_logs(root_dir, site, 200)
+        return .Some(if ready { job_outcome(root_dir, site, id, script, "Reading the logs of ${site.name}...") } else { refused(script) })
+    }
+    if id == "open-db" {
+        return .Some(open_db(root_dir, mut site))
+    }
+    if id == "db-export" || id == "db-import" {
+        return .Some(db_file_action(root_dir, site, action, args))
+    }
+    .None
+}
+
+fn is_lifecycle(kind: str) -> bool {
+    kind == "start" || kind == "stop" || kind == "restart" || kind == "rebuild"
+}
+
+/// Node jobs that write what the dev server and other jobs read. Not pm: its command may never end.
+fn is_node_work(kind: str) -> bool {
+    kind == "install" || kind == "build" || kind == "preview-production"
+}
+
+/// Jobs that replace the app container.
+fn is_port_work(kind: str) -> bool {
+    kind == "publish-port" || kind == "unpublish-port"
+}
+
+fn is_install(kind: str) -> bool {
+    kind == "wp-install" || kind == "php-install" || kind == "app-setup"
+}
+
+/// Whether no other job of the site may start while one of this kind runs.
+fn blocks_site(kind: str) -> bool {
+    is_lifecycle(kind) || kind == "delete" || kind == "db-import" || is_install(kind) || is_node_work(kind) || is_port_work(kind) || is_address_work(kind) || is_repo_work(kind)
+}
+
+/// The running job of the site that no other job may cross, if any.
+fn blocking_job(root_dir: str, site_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    for job in list_jobs(root_dir) {
+        if job.site_id == site_id && job.status == "running" && blocks_site(job.kind) {
+            return .Some(job.kind.clone())
+        }
+    }
+    .None
+}
+
+/// Runs an action of the site, or says why it cannot run. Slow work goes to a background job.
+pub fn run_site_action(root_dir: str, mut site: Site, action_id: str, args: [ActionArg]) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let found: Option<ServiceAction> = .None
+    for a in site_actions_with_files(root_dir, site) {
+        if a.id == action_id {
+            found = .Some(a.clone())
+        }
+    }
+    let .Some(action) = found else {
+        return refused("Unknown action: ${action_id}")
+    }
+    if action.needs_running && !is_container_running(site.container_id) {
+        return refused("Start the site first")
+    }
+    if port_args_problem(site, action_id, args) is .Some(problem) {
+        return refused(problem)
+    }
+    if args_problem(action, args) is .Some(problem) {
+        return refused(problem)
+    }
+    let only_looks = action_id == "logs" || action_id == "open-site" || action_id == "open-mail" || action_id == "open-port" || action_id == "open-github" || action_id == "reveal-folder" || action_id == "save-as-blueprint"
+    if !only_looks && blocking_job(root_dir, site.id) is .Some(kind) {
+        return refused("The ${kind} job of ${site.name} is still running. Try again when it has finished.")
+    }
+    if site.stack == "wordpress" && run_wordpress_action(root_dir, mut site, action, args) is .Some(outcome) {
+        return outcome
+    }
+    if is_php_stack(site) && run_php_action(root_dir, mut site, action, args) is .Some(outcome) {
+        return outcome
+    }
+    if is_node_or_custom(site) && run_node_action(root_dir, mut site, action, args) is .Some(outcome) {
+        return outcome
+    }
+    if run_repo_action(root_dir, site, action, args) is .Some(outcome) {
+        return outcome
+    }
+    if run_router_action(root_dir, mut site, action, args) is .Some(outcome) {
+        return outcome
+    }
+    if run_port_action(root_dir, mut site, action, args) is .Some(outcome) {
+        return outcome
+    }
+    run_shared_action(root_dir, mut site, action, args) ?? refused("Unknown action: ${action_id}")
+}
+
+/// How often a wait for jobs may look at them, twice a second, when it has no time limit.
+pub const NO_WAIT_LIMIT: u64 = std.u64.MAX
+
+fn has_ended(job: Job) -> bool {
+    job.status != "running" && job.status != "queued"
+}
+
+/// Waits until a job has ended or `polls_left` is used up, and returns the job as it is then.
+/// Not for the UI thread.
+fn wait_for_job(root_dir: str, first: Job, mut polls_left: u64) -> Job needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let job = poll_job(root_dir, first)
+    while !has_ended(job) && polls_left > 0 {
+        polls_left -= 1
+        std.sys.Clock.sleep(std.time.millis(500))
+        job = poll_job(root_dir, job)
+    }
+    job
+}
+
+/// Waits for the outcome's job, if it has one, and returns how the action ended. After a
+/// start, stop, restart or rebuild it also updates the site's status, and installs the
+/// site's app after the first start. After a pull or a switch to another branch it restarts a
+/// running site and installs what the new code needs. When `polls_left` runs out first, the outcome's job is the
+/// one that still runs; another call with that job goes on from there. Not for the UI thread.
+pub fn finish_site_action(root_dir: str, mut site: Site, begun: ActionOutcome, mut polls_left: u64) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let out = ActionOutcome { ok: begun.ok, message: begun.message.clone(), open_url: begun.open_url.clone(), reveal_path: begun.reveal_path.clone(), site_changed: begun.site_changed }
+    let before = site.clone()
+    let .Some(first) = begun.job else {
+        return out
+    }
+    let job = wait_for_job(root_dir, first, mut polls_left)
+    if !has_ended(job) {
+        out.message = "The ${job.kind} job of ${site.name} is still running"
+        out.open_url = .None
+        out.reveal_path = .None
+        out.job = .Some(move job)
+        return out
+    }
+    out.ok = job.status == "ok"
+    out.message = job.message.clone()
+    if !out.ok {
+        out.open_url = .None
+        out.reveal_path = .None
+    }
+    if job.kind == "logs" {
+        // The log is what the person asked for, so not only its last lines
+        job.log_tail = job_output(root_dir, job.id)
+        if out.ok {
+            out.message = "Read the logs of ${site.name}"
+        }
+    }
+    if !claim_job_end(root_dir, job.id) {
+        // Another process has settled it, or is doing so now
+        out.job = .Some(move job)
+        return out
+    }
+    if is_lifecycle(job.kind) {
+        site.status = if is_container_running(site.container_id) { "running" } else { "stopped" }
+    }
+    if settle_site_job(root_dir, mut site, job) is .Some(message) {
+        out.message = message
+    }
+    if site != before {
+        out.site_changed = true
+    }
+    let next: Option<ActionOutcome> = .None
+    if out.ok && starts_site(job.kind) {
+        next = install_if_needed(root_dir, mut site, mut polls_left)
+    } else if out.ok && is_repo_work(job.kind) {
+        // Now, because another process can see the end of the restart first
+        if site != before && !save_changes(root_dir, before, site) {
+            out.ok = false
+            out.message = "${out.message}${NOT_SAVED}"
+        } else if begin_code_restart(root_dir, site, job) is .Some(restart) {
+            next = .Some(finish_site_action(root_dir, mut site, restart, mut polls_left))
+        }
+    }
+    if next is .Some(install) {
+        out.ok = install.ok
+        out.message = "${out.message}. ${install.message}"
+        out.site_changed = true
+        if install.job is .Some(installing) {
+            if !has_ended(installing) {
+                out.job = .Some(installing.clone())
+                return out
+            }
+        }
+    }
+    out.job = .Some(move job)
+    out
+}
+
+/// Runs an action, saves what it changed in the site, and waits for its job (see
+/// finish_site_action). Not for the UI thread.
+pub fn run_action_and_wait(root_dir: str, mut site: Site, action_id: str, args: [ActionArg], mut polls_left: u64) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let before = site.clone()
+    let begun = run_site_action(root_dir, mut site, action_id, args)
+    // At once: the job already uses the new values
+    let saved = !begun.site_changed || save_changes(root_dir, before, site)
+    let ended = finish_and_save(root_dir, mut site, begun, mut polls_left)
+    if !saved {
+        ended.ok = false
+        ended.message = "${ended.message}${NOT_SAVED}"
+    }
+    ended
+}
+
+const NOT_SAVED: str = " (SiteForge could not save the site's settings)"
+
+/// finish_site_action, saving what that changed in the site. A deleted site leaves the registry.
+pub fn finish_and_save(root_dir: str, mut site: Site, begun: ActionOutcome, mut polls_left: u64) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let before = site.clone()
+    let ended = finish_site_action(root_dir, mut site, begun, mut polls_left)
+    if ended.job is .Some(job) {
+        // A newer site with the same id has a folder
+        if job.kind == "delete" && job.status == "ok" && !path_exists(compute_site_layout(root_dir, site).site_root) {
+            if !remove_site(root_dir, site.id) {
+                ended.ok = false
+                ended.message = "${ended.message}, but could not take it off SiteForge's list"
+            }
+            return ended
+        }
+    }
+    if site != before && !save_changes(root_dir, before, site) {
+        ended.ok = false
+        ended.message = "${ended.message}${NOT_SAVED}"
+    }
+    ended
+}
+
+/// Deletes a site with its files and database as a job, so that other SiteForge processes see
+/// it, and waits for that. Not for the UI thread.
+pub fn delete_and_wait(root_dir: str, mut site: Site, mut polls_left: u64) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if blocking_job(root_dir, site.id) is .Some(kind) {
+        return refused("The ${kind} job of ${site.name} is still running. Try again when it has finished.")
+    }
+    let script = delete_script(root_dir, site, resolve_docker_bin().is_some())
+    let begun = job_outcome(root_dir, site, "delete", script, "Deleting ${site.name}...")
+    finish_and_save(root_dir, mut site, begun, mut polls_left)
+}
+
+/// Whether a job of this kind that ended ok leaves the site running.
+fn starts_site(kind: str) -> bool {
+    is_lifecycle(kind) && kind != "stop"
+}
+
+/// Whether SiteForge still has to install the site's app, which it does after the first start,
+/// and again after new code came into the site's clone.
+/// The start itself makes the project of a Node or custom site; only the blueprint's steps are left.
+pub fn needs_install(site: Site) -> bool {
+    (!site.installed || setup_is_due(site)) && (site.stack == "wordpress" || is_php_stack(site) || (is_node_or_custom(site) && !site.post_install.is_empty()))
+}
+
+/// Starts the job that installs the app of a running site for which needs_install is true.
+pub fn begin_install(root_dir: str, site: Site) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if site.stack == "wordpress" {
+        begin_wordpress_install(root_dir, site)
+    } else if is_php_stack(site) {
+        begin_php_install(root_dir, site)
+    } else {
+        begin_app_setup(root_dir, site)
+    }
+}
+
+/// Takes over what a finished job changed in the site. It is safe to call again for the same
+/// job. Returns the message for the person when it says more than the job's own; it can hold a
+/// password.
+pub fn settle_site_job(root_dir: str, mut site: Site, job: Job) -> Option<str> needs { std.sys.Fs } {
+    if is_repo_work(job.kind) {
+        return settle_repo_job(root_dir, mut site, job)
+    }
+    if job.status == "ok" && is_install(job.kind) && site.repo is .Some(repo) {
+        let done = repo.clone()
+        done.setup_due = false
+        site.repo = .Some(done)
+    }
+    if is_php_stack(site) {
+        settle_php_job(root_dir, mut site, job)
+    } else if is_node_or_custom(site) {
+        settle_node_job(mut site, job)
+        .None
+    } else {
+        settle_wordpress_job(root_dir, mut site, job)
+    }
+}
+
+/// Installs the app of a site that has just started, if that has not been done, and waits for
+/// it. .None when there was nothing to do.
+fn install_if_needed(root_dir: str, mut site: Site, mut polls_left: u64) -> Option<ActionOutcome> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !needs_install(site) {
+        if is_node_or_custom(site) {
+            site.installed = true
+        }
+        return .None
+    }
+    let begun = begin_install(root_dir, site)
+    .Some(finish_site_action(root_dir, mut site, begun, mut polls_left))
+}

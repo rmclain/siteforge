@@ -1,0 +1,263 @@
+namespace siteforge
+
+/// A static site: no database, one container.
+fn static_site() -> Site needs { std.sys.Random } {
+    let req = NewSiteRequest { name: "Brochure", stack: "static" }
+    let (built, _errors) = build_new_site([], req, [], "/mem/actions", [])
+    built ?? migrate_site(default_sites()[0])
+}
+
+fn action_ids(actions: [ServiceAction]) -> Vec<str> {
+    let ids: Vec<str> = []
+    for a in actions {
+        ids.push(a.id.clone())
+    }
+    ids
+}
+
+test "site_actions leaves out what the site has no service for" {
+    provide { std.sys.Random.Fixed } {
+        let brochure = static_site()
+        assert brochure.stack == "static"
+        let ids = action_ids(site_actions(brochure).view_of())
+        for id in ["start", "stop", "restart", "rebuild", "open-site", "open-mail", "reveal-folder", "shell-command", "logs"] {
+            assert ids.contains(id)
+        }
+        assert !ids.contains("db-export")
+        assert !ids.contains("open-db")
+
+        let blog = migrate_site(default_sites()[0])
+        let blog_ids = action_ids(site_actions(blog).view_of())
+        assert blog_ids.contains("db-export")
+        assert blog_ids.contains("db-import")
+        assert blog_ids.contains("open-db")
+
+        // MongoDB has a browser, but no .sql files
+        blog.db_engine = "mongodb"
+        let mongo_ids = action_ids(site_actions(blog).view_of())
+        assert mongo_ids.contains("open-db")
+        assert !mongo_ids.contains("db-export")
+    }
+}
+
+test "run_site_action refuses what cannot run, and says why" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/actions"
+        let blog = migrate_site(default_sites()[0])
+        let before = blog.clone()
+
+        let stopped = run_site_action(root, mut blog, "db-export", [])
+        assert !stopped.ok
+        assert stopped.message == "Start the site first"
+        assert stopped.job.is_none()
+
+        let unknown = run_site_action(root, mut blog, "make-coffee", [])
+        assert !unknown.ok
+        assert unknown.message.contains("Unknown action")
+
+        let brochure = static_site()
+        assert run_site_action(root, mut brochure, "db-export", []).message.contains("Unknown action")
+
+        let typo = run_site_action(root, mut blog, "logs", [ActionArg { key: "tail", value: "5" }])
+        assert !typo.ok
+        assert typo.message.contains("tail")
+
+        assert !run_site_action(root, mut blog, "reveal-folder", []).ok
+        assert blog == before
+    }
+}
+
+test "reveal-folder and start work on a stopped site" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/actions-start"
+        let blog = migrate_site(default_sites()[0])
+        std.sys.Fs.make_dir_all("/usr/local/bin")?
+        std.sys.write_text("/usr/local/bin/docker", "")?
+
+        let started = run_site_action(root, mut blog, "start", [])
+        assert started.ok
+        let kind = if started.job is .Some(job) { job.kind.clone() } else { "" }
+        assert kind == "start"
+
+        let folder = run_site_action(root, mut blog, "reveal-folder", [])
+        assert folder.ok
+        assert folder.reveal_path == .Some("${root}/wp-editorial")
+    }
+}
+
+test "db-import offers only the .sql files in the backup folder, newest first" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/backups"
+        let blog = migrate_site(default_sites()[0])
+        let folder = backups_dir(root, blog)
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("${folder}/100.sql", "a")?
+        std.sys.write_text("${folder}/200.sql", "b")?
+        std.sys.write_text("${folder}/300.sql.part", "c")?
+        let choices: Vec<str> = []
+        for a in site_actions_with_files(root, blog) {
+            if a.id == "db-import" {
+                assert a.destructive
+                choices = a.params[0].choices.clone()
+            }
+        }
+        assert choices == ["200.sql", "100.sql"]
+        assert args_problem(import_action(choices), [ActionArg { key: "file", value: "../../sites.json" }]).is_some()
+        assert args_problem(import_action(choices), []).is_some()
+        assert args_problem(import_action(choices), [ActionArg { key: "file", value: "100.sql" }]).is_none()
+    }
+}
+
+test "database scripts use the tools of the site's engine" {
+    provide { std.sys.Random.Fixed } {
+        let blog = migrate_site(default_sites()[0])
+        let dump = db_export_script("/mem/x", blog, "/mem/x/1.sql")
+        assert dump.contains("mysqldump")
+        assert dump.contains("exec -T db")
+        assert !dump.contains(blog.db_password)
+        let restore = db_import_script("/mem/x", blog, "/mem/x/1.sql", "/mem/x/2-before-import.sql")
+        let saved = restore.find("mysqldump")?
+        let dropped = restore.find("DROP DATABASE")?
+        assert saved < dropped
+
+        let billing = migrate_site(default_sites()[1])
+        assert db_export_script("/mem/x", billing, "/mem/x/1.sql").contains("pg_dump")
+        assert db_tool_url(billing).contains("pgsql=db&username=postgres&db=app")
+    }
+}
+
+test "shell-command goes to the service that runs the code, as one word" {
+    provide { std.sys.Random.Fixed } {
+        let blog = migrate_site(default_sites()[0])
+        assert blog.web_server == "apache"
+        assert app_service(blog) == "web"
+        blog.web_server = "nginx"
+        assert app_service(blog) == "php"
+        assert app_service(migrate_site(default_sites()[1])) == "app"
+        assert app_service(static_site()) == "web"
+        assert shell_command_script("/mem/x", blog, "echo 'a b'; id").contains("exec -T php sh -lc 'echo '\\''a b'\\''; id'")
+    }
+}
+
+test "the database browser gets a port of its own on this Mac only" {
+    provide { std.sys.Random.Fixed } {
+        let blog = migrate_site(default_sites()[0])
+        assert !site_host_ports(blog).contains(0)
+        assert !generate_compose_yaml(blog).contains(":8080\"")
+        blog.tools_port = 10020
+        assert site_host_ports(blog).contains(10020)
+        assert generate_compose_yaml(blog).contains("\"127.0.0.1:10020:8080\"")
+        blog.db_engine = "mongodb"
+        assert generate_compose_yaml(blog).contains("\"127.0.0.1:10020:8081\"")
+    }
+}
+
+test "finish_site_action takes over how the job ended" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/finish"
+        let blog = migrate_site(default_sites()[0])
+        let job = start_job(root, blog.id, "db-export", "true")
+        std.sys.write_text(job_file(root, job.id, "log"), "Access denied\nCould not export\n")?
+        std.sys.write_text(job_file(root, job.id, "exit"), "1")?
+        let begun = ActionOutcome { ok: true, message: "Exporting", job: .Some(job), reveal_path: .Some("/mem/finish/1.sql") }
+        let polls = NO_WAIT_LIMIT
+        let ended = finish_site_action(root, mut blog, begun, mut polls)
+        assert !ended.ok
+        assert ended.message == "Could not export"
+        assert ended.reveal_path.is_none()
+    }
+}
+
+test "a wait with a limit returns the job that still runs, and a later one finishes it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/finish-limit"
+        let blog = migrate_site(default_sites()[0])
+        let job = start_job(root, blog.id, "db-export", "true")
+        let begun = ActionOutcome { ok: true, message: "Exporting", job: .Some(job.clone()), reveal_path: .Some("/mem/1.sql") }
+        let polls: u64 = 3
+        let waiting = finish_site_action(root, mut blog, begun, mut polls)
+        assert polls == 0
+        assert waiting.ok
+        assert waiting.message.contains("still running")
+        assert waiting.reveal_path.is_none()
+        let .Some(running) = waiting.job else {
+            assert false
+            return
+        }
+        assert running.status == "running"
+
+        std.sys.write_text(job_file(root, job.id, "log"), "Exported\n")?
+        std.sys.write_text(job_file(root, job.id, "exit"), "0")?
+        polls = 3
+        let ended = finish_site_action(root, mut blog, waiting, mut polls)
+        assert ended.ok
+        assert ended.message == "Exported"
+        assert polls == 3
+    }
+}
+
+test "open-db takes a new port only when another program holds the saved one" {
+    let used: [u64] = [10000, 10001, 10020]
+    // Never opened: the first port that neither a site nor another program holds
+    assert pick_tools_port(0, used, [10002], false) == 10003
+    // Saved and free, or held by the site's own browser
+    assert pick_tools_port(10020, used, [10002], false) == 10020
+    assert pick_tools_port(10020, used, [10020], true) == 10020
+    assert pick_tools_port(10020, used, [10020], false) == 10002
+}
+
+test "the open-db script names a port that is taken" {
+    provide { std.sys.Random.Fixed } {
+        let blog = migrate_site(default_sites()[0])
+        blog.tools_port = 10020
+        let script = open_db_script("/mem/x", blog)
+        assert script.find("for p in 10020; do")? < script.find("up -d --no-deps")?
+    }
+}
+
+test "a setting changed elsewhere during an action survives what the action saves" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/action-merge"
+        let site = root_with_site(root)?
+        site.status = "running"
+        assert save_site(root, site)
+        let job = start_job(root, site.id, "stop", "true")
+        // The person flips a switch in the app while the CLI waits with its own copy
+        let elsewhere = site.clone()
+        elsewhere.mcp_enabled = !site.mcp_enabled
+        assert save_site(root, elsewhere)
+        std.sys.write_text(job_file(root, job.id, "exit"), "0")?
+        let polls: u64 = 3
+        let copy = site.clone()
+        let _ = finish_and_save(root, mut copy, ActionOutcome { ok: true, message: "", job: .Some(job) }, mut polls)
+        let saved = load_or_init_sites(root)
+        assert saved[0].status == "stopped"
+        assert saved[0].mcp_enabled == elsewhere.mcp_enabled
+
+        // An action that changes a setting itself, from the same old copy
+        polls = 2
+        let old = site.clone()
+        let _ = run_action_and_wait(root, mut old, "toggle-xdebug", [], mut polls)
+        saved = load_or_init_sites(root)
+        assert saved[0].xdebug_enabled == !site.xdebug_enabled
+        assert saved[0].mcp_enabled == elsewhere.mcp_enabled
+    }
+}
+
+test "a start that another process settled is not installed a second time" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/action-claimed"
+        let site = root_with_site(root)?
+        site.installed = false
+        assert needs_install(site)
+        let job = start_job(root, site.id, "start", "true")
+        std.sys.write_text(job_file(root, job.id, "log"), "It is up\n")?
+        std.sys.write_text(job_file(root, job.id, "exit"), "0")?
+        assert claim_job_end(root, job.id)
+        let polls: u64 = 3
+        let ended = finish_and_save(root, mut site, ActionOutcome { ok: true, message: "", job: .Some(job) }, mut polls)
+        assert ended.ok
+        assert ended.message == "It is up"
+        assert list_jobs(root).len() == 1
+    }
+}

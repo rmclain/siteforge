@@ -1,0 +1,132 @@
+namespace siteforge
+
+const PROC_NET_TCP: str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0B00007F:A1B3 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1001 1\n   1: 00000000:1771 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1002 1\n   2: 030012AC:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000     0        0 1003 1\n  sl  local_address                         remote_address                        st\n   0: 00000000000000000000000000000000:1771 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1004 1\n"
+
+const COMPOSE_PS: str = "{\"ID\":\"a\",\"Service\":\"app\",\"State\":\"running\",\"Publishers\":[{\"URL\":\"0.0.0.0\",\"TargetPort\":5173,\"PublishedPort\":10010,\"Protocol\":\"tcp\"},{\"URL\":\"::\",\"TargetPort\":5173,\"PublishedPort\":10010,\"Protocol\":\"tcp\"}]}\n{\"ID\":\"b\",\"Service\":\"db\",\"State\":\"running\",\"Publishers\":[{\"URL\":\"\",\"TargetPort\":5432,\"PublishedPort\":0,\"Protocol\":\"tcp\"}]}\n{\"ID\":\"c\",\"Service\":\"redis\",\"Publishers\":null}\n"
+
+/// A Vite site with web on 10000 and mail on 10001.
+fn vite_site() -> Site needs { std.sys.Random } {
+    let (built, _errors) = build_new_site([], NewSiteRequest { name: "Shop", stack: "vite" }, [], "/mem/ports", [])
+    built ?? migrate_site(default_sites()[3])
+}
+
+fn port_names(ports: [SitePort]) -> Vec<str> {
+    let names: Vec<str> = []
+    for p in ports {
+        names.push(p.name.clone())
+    }
+    names
+}
+
+fn arg(key: str, value: str) -> ActionArg {
+    ActionArg { key: key.clone(), value: value.clone() }
+}
+
+test "parse_proc_net_tcp returns the listening ports only" {
+    assert parse_proc_net_tcp(PROC_NET_TCP) == [6001]
+    assert parse_proc_net_tcp("").is_empty()
+    assert parse_proc_net_tcp("cat: can't open '/proc/net/tcp6': No such file or directory\n").is_empty()
+}
+
+test "parse_compose_ps maps published ports, from lines or from an array" {
+    let found = parse_compose_ps(COMPOSE_PS)
+    assert found.len() == 1
+    assert found[0].service == "app"
+    assert found[0].host_port == 10010
+    assert found[0].container_port == 5173
+    let rows = COMPOSE_PS.lines()
+    assert parse_compose_ps("[${rows[0]},${rows[2]}]").len() == 1
+    assert parse_compose_ps("no configuration file provided\n").is_empty()
+}
+
+test "a port that only listens in the container is listed as not published" {
+    provide { std.sys.Random.Fixed } {
+        let site = vite_site()
+        let ps = "{\"Service\":\"app\",\"Publishers\":[{\"TargetPort\":10000,\"PublishedPort\":10000}]}\n"
+        let live = ports_from_output("${ps}${PORTS_SCRIPT_MARK}\n${PROC_NET_TCP}", site, "localhost")
+        assert live.len() == 3
+        assert live[0].name == "web"
+        assert live[0].published
+        assert !live[0].listening
+        assert live[0].url == "http://127.0.0.1:10000/"
+        assert live[1].name == "mail"
+        assert !live[1].published
+        assert live[2].container_port == 6001
+        assert live[2].host_port == 0
+        assert live[2].listening
+        assert !live[2].published
+    }
+}
+
+test "publish-port takes the next free port and adds it to the compose file" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/ports"
+        let site = vite_site()
+        site.ports.push(SitePort { name: "api", host_port: 10002, container_port: 8000, protocol: "http", primary: false, path: "/" })
+        let out = run_site_action(root, mut site, "publish-port", [arg("name", "storybook"), arg("container_port", "6006")])
+        assert out.ok
+        assert out.site_changed
+        assert site.ports[3].name == "storybook"
+        assert site.ports[3].host_port == 10003
+        assert !site.ports[3].primary
+        assert std.sys.Fs.read_text("${root}/shop/docker-compose.yml")?.contains("\"10003:6006\"")
+
+        let before = site.clone()
+        assert !run_site_action(root, mut site, "publish-port", [arg("name", "storybook"), arg("container_port", "7000")]).ok
+        assert !run_site_action(root, mut site, "publish-port", [arg("name", "again"), arg("container_port", "6006")]).ok
+        assert !run_site_action(root, mut site, "publish-port", [arg("name", "bad"), arg("container_port", "70000")]).ok
+        assert site == before
+
+        let closed = run_site_action(root, mut site, "unpublish-port", [arg("port", "api")])
+        assert closed.ok
+        assert port_names(site.ports.view_of()) == ["web", "mail", "storybook"]
+        assert !std.sys.Fs.read_text("${root}/shop/docker-compose.yml")?.contains(":8000\"")
+    }
+}
+
+test "the primary port and the mail port cannot be unpublished" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let site = vite_site()
+        let before = site.clone()
+        let primary = run_site_action("/mem/ports", mut site, "unpublish-port", [arg("port", "web")])
+        assert !primary.ok
+        assert primary.message.contains("primary")
+        assert !run_site_action("/mem/ports", mut site, "unpublish-port", [arg("port", "mail")]).ok
+        assert !run_site_action("/mem/ports", mut site, "unpublish-port", [arg("port", "nope")]).ok
+        assert site == before
+    }
+}
+
+test "set-primary-port changes the address and leaves the containers as they are" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let site = vite_site()
+        site.ports.push(SitePort { name: "api", host_port: 10002, container_port: 8000, protocol: "http", primary: false, path: "/v1" })
+        let compose = generate_compose_yaml(site)
+        assert run_site_action("/mem/ports", mut site, "set-primary-port", [arg("port", "api")]).ok
+        assert site.port == 10002
+        assert site_address(site) == "http://127.0.0.1:10002"
+        assert port_url(site, site.ports[2], "localhost") == "http://127.0.0.1:10002/v1"
+        assert generate_compose_yaml(site) == compose
+        // And back again
+        assert run_site_action("/mem/ports", mut site, "set-primary-port", [arg("port", "web")]).ok
+        assert site.port == 10000
+        assert generate_compose_yaml(site) == compose
+
+        // WordPress has its address in its database
+        let blog = migrate_site(default_sites()[0])
+        blog.ports.push(SitePort { name: "vite", host_port: 10020, container_port: 5173, protocol: "http", primary: false, path: "/" })
+        assert !run_site_action("/mem/ports", mut blog, "set-primary-port", [arg("port", "vite")]).ok
+    }
+}
+
+test "behind Nginx, an extra port goes to the container that runs the code" {
+    provide { std.sys.Random.Fixed } {
+        let blog = migrate_site(default_sites()[0])
+        blog.web_server = "nginx"
+        blog.ports.push(SitePort { name: "vite", host_port: 10020, container_port: 5173, protocol: "http", primary: false, path: "/" })
+        let compose = generate_compose_yaml(blog)
+        assert compose.find("\"10000:80\"")? < compose.find("\n  php:")?
+        assert compose.find("\n  php:")? < compose.find("\"10020:5173\"")?
+        assert apply_ports_script("/mem/x", blog, .None, "done").contains("compose restart web")
+    }
+}

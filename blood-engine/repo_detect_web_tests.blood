@@ -1,0 +1,375 @@
+namespace siteforge
+
+/// The only project of a repository whose package.json is `package`.
+fn node_only(repo: str, package: str) -> RepoProject needs { std.sys.Fs } {
+    assert write_file("${repo}/package.json", package)
+    let found = detected(repo, "my-app")
+    assert found.len() == 1
+    assert found[0].slug == "my-app"
+    found[0].clone()
+}
+
+test "each Node framework gets its stack and command" {
+    provide { std.sys.MemFs } {
+        let cases: [(str, str, str, str)] = [
+            (r#"{"dependencies":{"next":"^14.2.0","react":"18"}}"#, "nextjs", "nextjs", "npx next dev --hostname 0.0.0.0 --port {port}")
+            (r#"{"scripts":{"dev":"vite"},"dependencies":{"react":"18"},"devDependencies":{"vite":"^6"}}"#, "vite", "vite", "npx vite --host 0.0.0.0 --port {port} --strictPort")
+            (r#"{"scripts":{"dev":"vite dev"},"devDependencies":{"vite":"^6","@sveltejs/kit":"2","svelte":"5"}}"#, "vite", "vite", "npx vite --host 0.0.0.0 --port {port} --strictPort")
+            (r#"{"dependencies":{"astro":"5"},"devDependencies":{"vite":"6"}}"#, "node", "node", "npx astro dev --host 0.0.0.0 --port {port}")
+            (r#"{"scripts":{"dev":"nuxt dev"},"devDependencies":{"nuxt":"3"}}"#, "node", "node", "npx nuxt dev --host 0.0.0.0 --port {port}")
+            (r#"{"scripts":{"start":"ng serve"},"devDependencies":{"@angular/cli":"19"}}"#, "node", "node", "npx ng serve --host 0.0.0.0 --port {port}")
+            (r#"{"scripts":{"serve":"vue-cli-service serve"},"devDependencies":{"@vue/cli-service":"5"}}"#, "node", "node", "npx vue-cli-service serve --host 0.0.0.0 --port {port}")
+            (r#"{"dependencies":{"gatsby":"5"}}"#, "node", "node", "npx gatsby develop -H 0.0.0.0 -p {port}")
+            (r#"{"scripts":{"start":"react-scripts start"},"dependencies":{"react-scripts":"5"}}"#, "node", "node", "PORT={port} npm start")
+            (r#"{"scripts":{"start":"nest start","start:dev":"nest start --watch"},"dependencies":{"@nestjs/core":"10"}}"#, "node", "node", "PORT={port} npm run start:dev")
+            (r#"{"scripts":{"start":"node .","dev":"nodemon"},"dependencies":{"express":"4"}}"#, "node", "node", "PORT={port} npm run dev")
+            (r#"{"scripts":{"start":"node .","start:dev":"nodemon"}}"#, "node", "node", "PORT={port} npm run start:dev")
+            (r#"{"scripts":{"start":"node ."}}"#, "node", "node", "PORT={port} npm run start")
+        ]
+        for (package, kind, stack, dev) in cases {
+            let project = node_only("/mem/w1", package)
+            assert project.kind == kind
+            assert project.subdir == ""
+            assert project.app_version == (if kind == "nextjs" { "14" } else { "" })
+            assert project.blueprint.stack == stack
+            assert project.blueprint.dev_command == dev
+            assert project.blueprint.install_command == ""
+            assert project.blueprint.runtime_version == "22"
+            assert project.blueprint.db_engine == "none"
+            assert project.blueprint.extra_services.is_empty()
+            assert project.warnings.is_empty()
+        }
+    }
+}
+
+test "a library or a broken package.json gives no Node project" {
+    provide { std.sys.MemFs } {
+        for package in [
+            r#"{"scripts":{"build":"tsc","test":"vitest"},"devDependencies":{"vite":"6","next":"15","astro":"5"}}"#
+            r#"{"scripts":{"dev":""}}"#
+            r#"{"scripts":["dev"]}"#
+            r#"{"scripts":"#
+            "[]"
+        ] {
+            assert write_file("/mem/w2/package.json", package)
+            assert detected("/mem/w2", "lib").is_empty()
+        }
+    }
+}
+
+test "the Node version comes from .nvmrc, .node-version or engines" {
+    provide { std.sys.MemFs } {
+        let cases: [(str, str, bool)] = [
+            (">=18", "22", true), ("^20.11.1", "20", true), ("20.x", "20", true), ("20.11.0", "20", true), ("18 || 20", "20", true),
+            (">=18 <21", "20", true), ("18 - 20", "20", true), (">= 18", "22", true), (">= 18  < 21", "20", true), ("~22.1.0", "22", true), ("*", "22", true), ("18.x", "22", false), (">=24", "22", false)
+        ]
+        for (engines, version, listed) in cases {
+            let project = node_only("/mem/v1", "{\"scripts\":{\"dev\":\"x\"},\"engines\":{\"node\":\"${engines}\"}}")
+            assert project.blueprint.runtime_version == version
+            assert project.warnings.is_empty() == listed
+        }
+        let files: [(str, str, bool)] = [("v20.11.0\n", "20", true), ("# ours\n20\n", "20", true), ("lts/*", "22", true), ("lts/iron", "20", true), ("16", "22", false), ("lts/hydrogen", "22", false)]
+        for (body, version, listed) in files {
+            for name in [".node-version", ".nvmrc"] {
+                let repo = "/mem/v2${name}"
+                assert write_file("${repo}/${name}", body)
+                let project = node_only(repo, r#"{"scripts":{"dev":"x"},"engines":{"node":"22"}}"#)
+                assert project.blueprint.runtime_version == version
+                assert project.warnings.is_empty() == listed
+            }
+        }
+    }
+}
+
+test "the database and Redis come from the dependencies" {
+    provide { std.sys.MemFs } {
+        for (name, engine) in [("pg", "postgres"), ("postgresql", "postgres"), ("mysql2", "mysql"), ("mysql", "mysql"), ("mongoose", "mongodb"), ("mongodb", "mongodb"), ("sqlite3", "none")] {
+            let project = node_only("/mem/d1", "{\"scripts\":{\"dev\":\"x\"},\"dependencies\":{\"${name}\":\"1\"}}")
+            assert project.blueprint.db_engine == engine
+            assert project.blueprint.extra_services.is_empty()
+        }
+        for name in ["redis", "ioredis"] {
+            let project = node_only("/mem/d1", "{\"dependencies\":{\"next\":\"15\",\"pg\":\"8\",\"${name}\":\"1\"}}")
+            assert project.blueprint.db_engine == "postgres"
+            assert project.blueprint.extra_services == ["redis"]
+        }
+    }
+}
+
+test "a Prisma schema names the database and adds one setup step" {
+    provide { std.sys.MemFs } {
+        let cases: [(str, str, u64)] = [("postgresql", "postgres", 0), ("mysql", "mysql", 0), ("mongodb", "mongodb", 0), ("sqlite", "none", 0), ("sqlserver", "none", 1)]
+        for (provider, engine, warnings) in cases {
+            assert write_file("/mem/pr1/prisma/schema.prisma", "generator client {\n  provider = \"prisma-client-js\"\n}\ndatasource db {\n  provider = \"${provider}\"\n  url = env(\"DATABASE_URL\")\n}\n")
+            let project = node_only("/mem/pr1", r#"{"dependencies":{"next":"15"}}"#)
+            assert project.blueprint.db_engine == engine
+            assert project.warnings.len() == warnings
+            assert project.blueprint.post_install == ["run:${OPENSSL_SETUP} && npx --no-install prisma db push"]
+        }
+        assert write_file("/mem/pr1/prisma/migrations/1_init/migration.sql", "")
+        let project = node_only("/mem/pr1", r#"{"dependencies":{"next":"15"}}"#)
+        assert project.blueprint.post_install == ["run:${OPENSSL_SETUP} && npx --no-install prisma migrate deploy"]
+    }
+}
+
+test "a workspace gives its apps, installed from the root" {
+    provide { std.sys.MemFs } {
+        let repo = "/mem/m1"
+        assert write_file("${repo}/package.json", r#"{"scripts":{"dev":"turbo dev"}}"#)
+        assert write_file("${repo}/.nvmrc", "20")
+        assert write_file("${repo}/pnpm-workspace.yaml", "packages:\n  - 'apps/*'\n  - \"packages/*\"\n")
+        assert write_file("${repo}/apps/web/package.json", r#"{"dependencies":{"next":"15"}}"#)
+        assert write_file("${repo}/apps/api/package.json", r#"{"scripts":{"dev":"nodemon"},"dependencies":{"express":"4","pg":"8"}}"#)
+        assert write_file("${repo}/apps/api/prisma/schema.prisma", "")
+        assert write_file("${repo}/apps/bad name/package.json", r#"{"scripts":{"dev":"x"}}"#)
+        assert write_file("${repo}/packages/ui/package.json", r#"{"scripts":{"build":"tsc"}}"#)
+        let found = detected(repo, "mono")
+        assert found.len() == 2
+        assert found[0].subdir == "apps/api"
+        assert found[0].blueprint.stack == "node"
+        assert found[0].blueprint.db_engine == "postgres"
+        assert found[0].blueprint.dev_command == "cd apps/api && PORT={port} npm run dev"
+        assert found[0].blueprint.post_install == ["run:cd apps/api && ${OPENSSL_SETUP} && npx --no-install prisma db push"]
+        assert found[1].subdir == "apps/web"
+        assert found[1].blueprint.stack == "nextjs"
+        assert found[1].blueprint.dev_command == "cd apps/web && npx next dev --hostname 0.0.0.0 --port {port}"
+        for project in found {
+            assert project.blueprint.install_command == ""
+            assert project.blueprint.runtime_version == "20"
+        }
+
+        // An example that is no member has its own packages
+        assert write_file("${repo}/examples/demo/package.json", r#"{"scripts":{"start":"node ."}}"#)
+        let more = detected(repo, "mono")
+        assert more.len() == 3
+        assert more[2].blueprint.install_command == "(cd examples/demo && npm install)"
+    }
+}
+
+test "in_workspace follows the patterns" {
+    assert in_workspace(["apps/*", "!apps/old", "web"], "apps/new")
+    assert !in_workspace(["apps/*", "!apps/old", "web"], "apps/old")
+    assert in_workspace(["web"], "web")
+    assert in_workspace(["*"], "web")
+    assert !in_workspace(["*"], "apps/web")
+    assert !in_workspace([], "web")
+}
+
+test "folders without a workspace install their own packages, and a root project hides them" {
+    provide { std.sys.MemFs } {
+        let repo = "/mem/m2"
+        assert write_file("${repo}/client/package.json", r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"6"}}"#)
+        assert write_file("${repo}/node_modules/x/package.json", r#"{"scripts":{"dev":"x"}}"#)
+        assert write_file("${repo}/server/main.py", "from fastapi import FastAPI\napp = FastAPI()\n")
+        assert write_file("${repo}/server/requirements.txt", "fastapi\nuvicorn\n")
+        let found = detected(repo, "duo")
+        assert found.len() == 2
+        assert found[0].subdir == "client"
+        assert found[0].blueprint.stack == "vite"
+        assert found[0].blueprint.install_command == "(cd client && npm install)"
+        assert found[0].blueprint.dev_command == "cd client && npx vite --host 0.0.0.0 --port {port} --strictPort"
+        assert found[1].subdir == "server"
+        assert found[1].blueprint.scaffold == ["(cd server && pip install --no-cache-dir -r requirements.txt)"]
+        assert found[1].blueprint.dev_command == "cd server && uvicorn main:app --reload --host 0.0.0.0 --port {port}"
+
+        let root = node_only(repo, r#"{"scripts":{"dev":"x"}}"#)
+        assert root.subdir == ""
+
+        // At most 40 folders
+        for i in 10..60 {
+            assert write_file("/mem/m3/f${i}/package.json", r#"{"scripts":{"dev":"x"}}"#)
+        }
+        assert detected("/mem/m3", "many").len() == 40
+    }
+}
+
+test "a Django project" {
+    provide { std.sys.MemFs } {
+        let repo = "/mem/py1"
+        assert write_file("${repo}/manage.py", "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'shop.settings')\nfrom django.core.management import execute_from_command_line\n")
+        assert write_file("${repo}/requirements.txt", "Django==5.1\n")
+        assert write_file("${repo}/.python-version", "3.12.4\n")
+        let found = detected(repo, "shop")
+        assert found.len() == 1
+        assert found[0].kind == "python"
+        assert found[0].label == "Django"
+        let bp = found[0].blueprint.clone()
+        assert bp.stack == "custom"
+        assert bp.image == "python:3.12-slim"
+        assert bp.dev_command == "python manage.py migrate --noinput && python manage.py runserver 0.0.0.0:{port}"
+        assert bp.admin_path == "/admin/"
+        assert bp.db_engine == "none"
+        assert bp.ports == [PortSpec { name: "web", container_port: 8000, primary: true }]
+        assert bp.env == [ActionArg { key: "PYTHONUNBUFFERED", value: "1" }]
+        assert bp.scaffold == ["pip install --no-cache-dir -r requirements.txt"]
+        assert bp.install_command == "pip install --no-cache-dir -r requirements.txt"
+        assert found[0].warnings.is_empty()
+
+        assert write_file("${repo}/.python-version", "pypy3.10; rm\n")
+        let odd = detected(repo, "shop")
+        assert odd[0].blueprint.image == "python:3.13-slim"
+        assert odd[0].warnings.len() == 1
+    }
+}
+
+test "a Django project with a Procfile runs with its .env, as heroku local does" {
+    provide { std.sys.MemFs } {
+        let repo = "/mem/py-procfile"
+        assert write_file("${repo}/manage.py", "from django.core.management import execute_from_command_line\n")
+        assert write_file("${repo}/requirements.txt", "Django==5.1\n")
+        assert write_file("${repo}/.env", "ENVIRONMENT=development\n")
+        assert !detected(repo, "shop")[0].blueprint.dev_command.contains("dotenv")
+        assert write_file("${repo}/Procfile", "web: gunicorn shop.wsgi\n")
+        let project = detected(repo, "shop")[0].clone()
+        assert project.blueprint.dev_command == "python -m dotenv run --no-override python manage.py migrate --noinput && python -m dotenv run --no-override python manage.py runserver 0.0.0.0:{port}"
+        assert project.blueprint.install_command.ends_with(" && pip install --no-cache-dir 'python-dotenv[cli]'")
+        // The values stay in the repository's file
+        assert project.blueprint.env.len() == 1
+
+        // A link could lead to a file of the person
+        std.sys.Fs.remove("${repo}/.env")?
+        assert write_link("/mem/elsewhere", "${repo}/.env")
+        assert !detected(repo, "shop")[0].blueprint.dev_command.contains("dotenv")
+    }
+}
+
+test "FastAPI and Flask start with the module and variable of their app" {
+    provide { std.sys.MemFs } {
+        let cases: [(str, str, str)] = [
+            ("main.py", "app = FastAPI(\n  title='x')\n", "uvicorn main:app --reload --host 0.0.0.0 --port {port}")
+            ("app/server.py", "api: FastAPI = fastapi.FastAPI()\n", "uvicorn app.server:api --reload --host 0.0.0.0 --port {port}")
+            ("src/shop/main.py", "app = FastAPI()\n", "uvicorn shop.main:app --reload --app-dir src --host 0.0.0.0 --port {port}")
+            ("app/factory.py", "def create_app() -> FastAPI:\n    app = FastAPI()\n    return app\n", "uvicorn app.factory:create_app --reload --factory --host 0.0.0.0 --port {port}")
+            ("app/both.py", "def make():\n    return FastAPI()\n\nserver = make()\n", "uvicorn app.both:server --reload --host 0.0.0.0 --port {port}")
+            ("app.py", "app = Flask(__name__)\n", "flask --app app run --debug --host 0.0.0.0 --port {port}")
+            ("web/__init__.py", "def create_app():\n    app = Flask(__name__)\n    return app\n", "flask --app web run --debug --host 0.0.0.0 --port {port}")
+            ("site.py", "server = Flask(__name__)\n", "flask --app site:server run --debug --host 0.0.0.0 --port {port}")
+            ("src/shop/__init__.py", "app = flask.Flask(__name__)\n", "PYTHONPATH=src flask --app shop run --debug --host 0.0.0.0 --port {port}")
+        ]
+        for i in 0..cases.len() {
+            let (file, body, dev) = cases[i].clone()
+            let repo = "/mem/py2-${i}"
+            assert write_file("${repo}/${file}", body)
+            assert write_file("${repo}/tests/app.py", "app = FastAPI()\n")
+            let found = detected(repo, "api")
+            assert found.len() == 1
+            assert found[0].blueprint.dev_command == dev
+            assert found[0].blueprint.admin_path == ""
+            // No file lists the packages
+            assert found[0].warnings.len() == 1
+        }
+        assert write_file("/mem/py3/main.py", "# app = FastAPI()\nprint('FastAPI(')\ndef helper():\n    x = FastAPI()\n")
+        assert detected("/mem/py3", "none").is_empty()
+    }
+}
+
+test "Python packages come from the first file that lists them" {
+    provide { std.sys.MemFs } {
+        let repo = "/mem/py4"
+        assert write_file("${repo}/main.py", "app = FastAPI()\n")
+        let uvicorn = " && pip install --no-cache-dir uvicorn"
+        let poetry = "pip install --no-cache-dir poetry && POETRY_VIRTUALENVS_CREATE=false poetry install --no-interaction --no-root"
+        // Each file comes before those written earlier
+        let cases: [(str, str, str)] = [
+            ("pyproject.toml", "[tool.poetry]\nname = 'x'\n", "${poetry}${uvicorn}")
+            ("pyproject.toml", "[project]\ndependencies = ['fastapi', 'uvicorn']\n", "pip install --no-cache-dir uv && uv pip install --system -r pyproject.toml")
+            ("poetry.lock", "name = 'uvicorn'\n", poetry)
+            ("uv.lock", "name = 'uvicorn'\n", "pip install --no-cache-dir uv && UV_PROJECT_ENVIRONMENT=/usr/local uv sync --frozen --inexact --no-install-project --python /usr/local/bin/python3")
+            ("requirements.txt", "fastapi\n", "pip install --no-cache-dir -r requirements.txt${uvicorn}")
+        ]
+        for (file, body, install) in cases {
+            assert write_file("${repo}/${file}", body)
+            let found = detected(repo, "api")
+            assert found.len() == 1
+            assert found[0].blueprint.image == "python:3.13-slim"
+            assert found[0].blueprint.install_command == install
+            assert found[0].blueprint.scaffold == [install.clone()]
+            assert found[0].warnings.is_empty()
+        }
+    }
+}
+
+test "HTML files are a static site only when there is nothing else" {
+    provide { std.sys.MemFs } {
+        for dir in ["site", "dist", "docs", "public", ""] {
+            assert write_file(std.path.join("/mem/st1", repo_join(dir, "index.html")), "<h1>Hi</h1>")
+            let found = detected("/mem/st1", "brochure")
+            assert found.len() == 1
+            assert found[0].kind == "static"
+            assert found[0].subdir == dir
+            assert found[0].blueprint.stack == "static"
+        }
+        assert node_only("/mem/st1", r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"6"}}"#).kind == "vite"
+    }
+}
+
+test "the package.json and HTML files of a PHP project are no projects of their own" {
+    provide { std.sys.MemFs } {
+        let vite = r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"6"}}"#
+        assert write_file("/mem/ph1/artisan", "")
+        assert write_file("/mem/ph1/composer.json", r#"{"require":{"laravel/framework":"^12.0"}}"#)
+        assert write_file("/mem/ph1/public/index.html", "")
+        assert node_only("/mem/ph1", vite).kind == "laravel"
+        // A front end beside a plugin is one
+        assert write_file("/mem/ph2/plugin/a.php", "<?php\n/* Plugin Name: A */\n")
+        assert write_file("/mem/ph2/web/package.json", vite)
+        let found = detected("/mem/ph2", "headless")
+        assert found.len() == 2
+        assert found[0].kind == "wp-plugin"
+        assert found[1].subdir == "web"
+    }
+}
+
+test "a Dockerfile in the root is a project, with the first port it exposes" {
+    provide { std.sys.MemFs } {
+        let cases: [(str, u64, bool)] = [
+            ("FROM node:22\nEXPOSE 3000/tcp\nCMD [\"node\", \".\"]\n", 3000, true)
+            ("FROM a\r\nexpose 53/udp 80 443\r\n", 80, true)
+            ("FROM a\nENV PORT=5000 A=b\nEXPOSE $$PORT\n", 5000, true)
+            ("FROM a\nENV PORT 5001\nEXPOSE $${PORT}/tcp\n", 5001, true)
+            ("ARG P=\"5002\"\nFROM a\nEXPOSE \\\n  $${P}\n", 5002, true)
+            ("FROM a\nEXPOSE $${PORT:-5003}\n", 5003, true)
+            ("FROM a\nEXPOSE 7000-7005\n", 7000, true)
+            // Only the last stage runs
+            ("FROM a AS dev\nEXPOSE 9229\nFROM a\nEXPOSE 80\n", 80, true)
+            ("FROM a AS base\nEXPOSE 4000\nFROM base\nCMD run\n", 4000, true)
+            ("FROM a\n# EXPOSE 3000\n", 8080, false)
+            ("FROM a\nEXPOSE $$PORT 99999\n", 8080, false)
+        ]
+        for (body, port, known) in cases {
+            assert write_file("/mem/df1/Dockerfile", body)
+            let found = detected("/mem/df1", "tool")
+            assert found.len() == 1
+            assert found[0].kind == "docker" && found[0].subdir == ""
+            let bp = found[0].blueprint.clone()
+            assert bp.stack == "custom" && bp.image == "siteforge/repo" && bp.dev_command == "image-default"
+            assert !bp.same_port
+            assert bp.ports == [PortSpec { name: "web", container_port: port, primary: true }]
+            assert found[0].warnings.is_empty() == known
+        }
+    }
+}
+
+test "a Dockerfile comes after every other project, and compose files give a warning" {
+    provide { std.sys.MemFs } {
+        assert write_file("/mem/df2/Dockerfile", "FROM node:22\nEXPOSE 3000\n")
+        assert write_file("/mem/df2/package.json", r#"{"dependencies":{"next":"15"}}"#)
+        let found = detected("/mem/df2", "web")
+        assert found.len() == 2
+        assert found[0].kind == "nextjs" && found[1].kind == "docker"
+        assert found[1].warnings.is_empty()
+
+        assert write_file("/mem/df3/Dockerfile", "FROM php:8.3\nEXPOSE 80\n")
+        assert write_file("/mem/df3/artisan", "")
+        assert write_file("/mem/df3/composer.json", r#"{"require":{"laravel/framework":"^12.0"}}"#)
+        assert write_file("/mem/df3/docker-compose.yml", "services: {}\n")
+        let app = detected("/mem/df3", "app")
+        assert app.len() == 2
+        assert app[0].kind == "laravel" && app[1].kind == "docker"
+        assert app[1].warnings.len() == 1 && app[1].warnings[0].contains("docker-compose.yml")
+
+        // One in a subfolder is not the repository's
+        assert write_file("/mem/df4/docker/Dockerfile", "FROM a\n")
+        assert detected("/mem/df4", "lib").is_empty()
+    }
+}

@@ -1,0 +1,100 @@
+namespace siteforge
+
+test "start_job writes the script, and poll_job maps the exit code to a status" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let root = "/mem/jobs"
+        let a = start_job(root, "blog", "start", "echo hello")
+        let b = start_job(root, "blog", "start", "echo again")
+        assert a.status == "running"
+        assert a.id != b.id
+        let script = std.sys.Fs.read_text(job_file(root, a.id, "sh"))?
+        assert script.contains("echo hello")
+        assert script.contains(DOCKER_PATH_PREFIX)
+
+        // No exit file yet, or one the shell has only just created
+        std.sys.write_text(job_file(root, a.id, "log"), "pulling\n")?
+        std.sys.write_text(job_file(root, a.id, "exit"), "")?
+        let waiting = poll_job(root, a)
+        assert waiting.status == "running"
+        assert waiting.log_tail == "pulling"
+
+        std.sys.write_text(job_file(root, a.id, "log"), "pulling\nBlog is live\n\n")?
+        std.sys.write_text(job_file(root, a.id, "exit"), "0\n")?
+        std.sys.write_text(job_file(root, b.id, "exit"), "1\n")?
+        let done = poll_job(root, a)
+        assert done.status == "ok"
+        assert done.message == "Blog is live"
+        let failed = poll_job(root, b)
+        assert failed.status == "failed"
+        assert !failed.message.is_empty()
+
+        // A later run of the app finds both
+        let found = list_jobs(root)
+        assert found.len() == 2
+        assert found[0].id == a.id
+        assert found[0].site_id == "blog"
+        assert found[0].kind == "start"
+        assert found[0].status == "ok"
+        assert found[1].status == "failed"
+        assert list_jobs("/mem/none").len() == 0
+    }
+}
+
+test "an id that another process has claimed is not used again" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let first = start_job("/mem/jobs-other", "blog", "artisan", "echo one")
+        // The other process has created the record but not written it yet
+        let root = "/mem/jobs-claimed"
+        std.sys.Fs.make_dir_all("${root}/.siteforge/jobs")?
+        std.sys.write_text(job_file(root, first.id, "json"), "")?
+        let second = start_job(root, "blog", "artisan", "echo two")
+        assert second.id == "${first.id}-2"
+        assert std.sys.Fs.read_text(job_file(root, first.id, "json"))? == ""
+        assert !path_exists(job_file(root, first.id, "sh"))
+        assert list_jobs(root)[0].id == second.id
+    }
+}
+
+test "a job that cannot claim an id is failed" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/mem/jobs-blocked/.siteforge")?
+        std.sys.write_text("/mem/jobs-blocked/.siteforge/jobs", "a file, not a folder")?
+        assert start_job("/mem/jobs-blocked", "blog", "start", "true").status == "failed"
+    }
+}
+
+test "only the newest finished jobs are kept, and a running one is never removed" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let root = "/mem/jobs-prune"
+        let running = start_job(root, "a-site", "start", "true")
+        for i in 0..(KEPT_JOBS + 3) {
+            let job = start_job(root, "site-${i}", "stop", "true")
+            std.sys.write_text(job_file(root, job.id, "exit"), "0")?
+        }
+        let _ = start_job(root, "z-site", "start", "true")
+        let left = list_jobs(root)
+        assert left.len() == KEPT_JOBS + 2
+        assert left[0].id == running.id
+    }
+}
+
+test "tail_lines keeps the last lines" {
+    assert tail_lines("a\nb\nc\n", 2) == "b\nc"
+    assert tail_lines("a", 60) == "a"
+    assert tail_lines("", 60) == ""
+}
+
+test "only one process gets to settle a job" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let root = "/mem/jobs-claim"
+        let job = start_job(root, "blog", "start", "true")
+        assert !is_settled(root, job.id)
+        assert claim_job_end(root, job.id)
+        assert is_settled(root, job.id)
+        assert !claim_job_end(root, job.id)
+        assert unknown_jobs(root, []).len() == 1
+        assert unknown_jobs(root, [job.id.clone()]).len() == 0
+        remove_job_files(root, job.id)
+        assert !is_settled(root, job.id)
+    }
+}

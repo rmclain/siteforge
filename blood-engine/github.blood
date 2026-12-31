@@ -1,0 +1,255 @@
+namespace siteforge
+
+/// The site id of the GitHub jobs, which belong to no site. No real site id starts with '_'.
+pub const GITHUB_JOB_ID: str = "_github"
+
+/// Where the person types the one-time code.
+pub const GITHUB_DEVICE_URL: str = "https://github.com/login/device"
+
+const GH_MISSING: str = "The GitHub CLI is not installed. Install it with: brew install gh"
+
+/// Whom the GitHub CLI is logged in as. The CLI keeps the token; SiteForge never sees it.
+@derive(std.Json, std.Eq)
+pub struct GithubAccount {
+    /// Whether gh is on this Mac.
+    pub installed: bool
+    pub connected: bool
+    pub login: str
+    /// Why it is not connected, when that is more than "nobody has logged in".
+    pub problem: str
+}
+
+/// A repository as GitHub lists it. A missing description or language is "".
+@derive(std.Json)
+pub struct GithubRepo {
+    /// owner/repo
+    pub full_name: str
+    pub description: str
+    pub language: str
+    pub default_branch: str
+    pub pushed_at: str
+    pub html_url: str
+    pub private: bool
+    pub fork: bool
+    pub archived: bool
+}
+
+/// Finds the GitHub CLI, also when launched from Finder (see resolve_docker_bin).
+pub fn resolve_gh_bin() -> Option<str> needs { std.sys.Fs } {
+    let candidates: [str] = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]
+    for p in candidates {
+        if path_exists(p) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// The account while the GitHub CLI is not installed.
+pub fn github_account_without_gh() -> GithubAccount {
+    GithubAccount { installed: false, connected: false, login: "", problem: GH_MISSING }
+}
+
+/// Runs `script`, in which `gh` is the GitHub CLI, as a background job.
+fn github_job(root_dir: str, kind: str, script: str, message: str) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(bin) = resolve_gh_bin() else {
+        return refused(GH_MISSING)
+    }
+    // The debug settings would log requests, and the others put colours in the output
+    let head = "exec 2>&1 </dev/null\nunset GH_DEBUG DEBUG GH_FORCE_TTY CLICOLOR_FORCE\nexport GH_NO_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1 NO_COLOR=1\n"
+    let job = start_job(root_dir, GITHUB_JOB_ID, kind, "${head}${script_basics()}gh() { ${shell_quote(bin)} \"$$@\"; }\n${script}")
+    if job.status == "failed" {
+        return refused(job.message)
+    }
+    ActionOutcome { ok: true, message: message.clone(), job: .Some(move job) }
+}
+
+/// Starts the job whose output github_account_from_output reads.
+pub fn begin_github_account(root_dir: str) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    github_job(root_dir, "github-account", "gh auth status --active --hostname github.com --json hosts\n", "Checking the GitHub login...")
+}
+
+/// Prints "connected <login>", "unreachable <why>", or nothing when a login is needed.
+const CONNECT_STATE_JQ: str = ".hosts[][0] | if .state == \"success\" then \"connected \" + .login elif ((.error // \"\") | test(\"401|token\"; \"i\")) then \"\" else \"unreachable \" + (.error // \"no answer\") end"
+
+/// Starts the job that logs gh in. Its output has the code (github_connect_code) that the
+/// person types at GITHUB_DEVICE_URL, and it ends once they have. With a login that works it
+/// says so and ends at once.
+pub fn begin_github_connect(root_dir: str) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let script = "state() { gh auth status --active --hostname github.com --json hosts --jq ${shell_quote(CONNECT_STATE_JQ)} 2>/dev/null; }\n"
+    script.push("now=$$(state)\ncase \"$$now\" in\n")
+    script.push("  connected*) say \"GitHub is already connected as $${now#connected }\"; exit 0;;\n")
+    // Logging in again would replace a login that is probably fine
+    script.push("  unreachable*) give_up \"GitHub did not answer: $${now#unreachable }\";;\nesac\n")
+    script.push("gh auth login --hostname github.com --git-protocol https --web </dev/null || exit 1\n")
+    script.push("now=$$(state)\ncase \"$$now\" in\n  connected*) say \"Connected to GitHub as $${now#connected }\";;\n  *) say 'Connected to GitHub';;\nesac\n")
+    github_job(root_dir, "github-connect", script, "Asking GitHub for a code...")
+}
+
+const REPOS_JQ: str = ".[] | {full_name, description, language, default_branch, pushed_at, html_url, private, fork, archived}"
+
+/// Starts the job whose output github_repos_from_output reads: every repository the person
+/// can use, the last pushed first.
+pub fn begin_github_repos(root_dir: str) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let script = "gh api --hostname github.com --paginate 'user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member' --jq ${shell_quote(REPOS_JQ)}\ncode=$$?\n"
+    // gh exits with 4 when it has no login
+    script.push("[ $$code -ne 4 ] || give_up 'GitHub is not connected'\nexit $$code\n")
+    github_job(root_dir, "github-repos", script, "Reading your GitHub repositories...")
+}
+
+/// The JSON objects in a job's output, which has one on a line of its own among messages.
+fn json_object_lines(output: str) -> Vec<std.json.Value> {
+    let found: Vec<std.json.Value> = []
+    for line in output.lines() {
+        if !line.trim().starts_with("{") {
+            continue
+        }
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(line.trim())?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if parsed is .Some(value) {
+            found.push(value.clone())
+        }
+    }
+    found
+}
+
+/// Reads the output of the github-account job.
+pub fn github_account_from_output(output: str) -> GithubAccount {
+    let account = GithubAccount { installed: true, connected: false, login: "", problem: "" }
+    for status in json_object_lines(output) {
+        let .Some(hosts) = status.get_view("hosts") else {
+            continue
+        }
+        let .Some(logins) = hosts.get_view("github.com") else {
+            return account
+        }
+        let .Some(login) = logins.at_view(0) else {
+            return account
+        }
+        account.login = str_arg(login, "login")
+        account.connected = str_arg(login, "state") == "success"
+        if !account.connected {
+            let why = str_arg(login, "error")
+            account.problem = if why.contains("401") {
+                "GitHub no longer accepts this login. Connect again"
+            } else {
+                "GitHub did not answer: ${if why.is_empty() { "no reason given" } else { why }}"
+            }
+        }
+        return account
+    }
+    let said = tail_lines(output, 1)
+    account.problem = if said.contains("unknown flag") {
+        "The GitHub CLI is too old. Update it with: brew upgrade gh"
+    } else {
+        "The GitHub CLI did not say who is logged in${if said.is_empty() { "" } else { ": ${said}" }}"
+    }
+    account
+}
+
+/// Whether `word` looks like 1A2B-C3D4.
+fn is_device_code(word: str) -> bool {
+    if word.len() != 9 {
+        return false
+    }
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if i == 4 {
+            if b != 45u8 {
+                return false
+            }
+        } else if !is_alnum(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// The one-time code in the output of the github-connect job, once gh has printed it.
+pub fn github_connect_code(output: str) -> Option<str> {
+    for line in output.lines() {
+        // "One-time code (1A2B-C3D4)", in older versions "your one-time code: 1A2B-C3D4"
+        if !line.contains("ne-time code") {
+            continue
+        }
+        for word in line.replace("(", " ").replace(")", " ").split(" ") {
+            if is_device_code(word) {
+                return .Some(word.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Reads the output of the github-repos job. A name that parse_repo_ref refuses is left out,
+/// because the person could not import that repository.
+pub fn github_repos_from_output(output: str) -> Vec<GithubRepo> {
+    let repos: Vec<GithubRepo> = []
+    for repo in json_object_lines(output) {
+        let .Ok(full_name) = parse_repo_ref(str_arg(repo, "full_name")) else {
+            continue
+        }
+        repos.push(GithubRepo {
+            full_name: full_name.clone()
+            description: str_arg(repo, "description")
+            language: str_arg(repo, "language")
+            default_branch: str_arg(repo, "default_branch")
+            pushed_at: str_arg(repo, "pushed_at")
+            html_url: str_arg(repo, "html_url")
+            private: bool_arg(repo, "private")
+            fork: bool_arg(repo, "fork")
+            archived: bool_arg(repo, "archived")
+        })
+    }
+    repos
+}
+
+/// Whether `name` can be an owner or a repository. It becomes an argument and a folder name,
+/// so nothing that starts like an option or leads out of a folder.
+fn is_repo_name_part(name: str) -> bool {
+    if name.is_empty() || name == "." || name.contains("..") || name.starts_with("-") {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        // . _ -
+        if !is_alnum(b) && b != 46u8 && b != 95u8 && b != 45u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// The owner/repo that `text` names: that itself, or an address copied from GitHub. A branch
+/// in the address is left out.
+pub fn parse_repo_ref(text: str) -> Result<str, str> {
+    let given = text.trim()
+    let problem = "'${given}' is not a GitHub repository. Use owner/repo or https://github.com/owner/repo"
+    let web = "https://github.com/"
+    let ssh = "git@github.com:"
+    let is_web = given.starts_with(web)
+    let path = if is_web {
+        given[web.len()..given.len()].clone()
+    } else if given.starts_with(ssh) {
+        given[ssh.len()..given.len()].clone()
+    } else {
+        given.clone()
+    }
+    let parts = path.split("/")
+    let is_tree = parts.len() > 3 && parts[2] == "tree"
+    let ends_in_slash = parts.len() == 3 && parts[2].is_empty()
+    if parts.len() != 2 && !(is_web && (is_tree || ends_in_slash)) {
+        return .Err(problem)
+    }
+    let repo = parts[1].clone()
+    if repo.ends_with(".git") {
+        repo = repo[0..(repo.len() - 4)].clone()
+    }
+    if !is_repo_name_part(parts[0]) || !is_repo_name_part(repo) {
+        return .Err(problem)
+    }
+    .Ok("${parts[0]}/${repo}")
+}

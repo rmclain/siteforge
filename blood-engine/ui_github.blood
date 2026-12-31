@@ -1,0 +1,561 @@
+namespace siteforge
+
+/// A clone that the person no longer waits for.
+struct LeftClone {
+    job_id: str
+    import_id: str
+}
+
+/// The From GitHub page of the New Site sheet, and the import that the form is about.
+pub struct GithubPage {
+    /// .None until GitHub was asked for the first time.
+    pub account: Option<GithubAccount> = .None
+    /// As GitHub lists them, but archived ones last.
+    pub repos: Vec<GithubRepo> = []
+    /// When `repos` was read; 0 while it never was.
+    pub repos_at: u64 = 0
+    pub query: str = ""
+    /// The repository typed by hand.
+    pub address: str = ""
+    /// The running login, and the code that GitHub wants for it once there is one.
+    pub connect_job: str = ""
+    pub connect_code: str = ""
+    /// The running clone: the import's id, its job, its repository and what git says.
+    pub import_id: str = ""
+    pub clone_job: str = ""
+    pub cloning: str = ""
+    pub progress: str = ""
+    /// The finished clone, until it is a site.
+    pub import: Option<RepoImport> = .None
+    /// What the clone's job said besides that it worked.
+    pub import_note: str = ""
+    /// The project the form is about.
+    pub project: Option<RepoProject> = .None
+    /// Why the last thing on the page did not work.
+    pub problem: str = ""
+    pub left_clones: Vec<LeftClone> = []
+}
+
+/// The most repositories the page shows; the search finds the others.
+const REPOS_SHOWN: u64 = 60
+
+/// The repositories that match the page's search, as positions in GithubPage.repos.
+pub fn shown_repos(g: GithubPage) -> Vec<u64> {
+    let wanted = std.text.lower(g.query.trim())
+    let found: Vec<u64> = []
+    for i in 0..g.repos.len() {
+        let repo = g.repos[i]
+        if std.text.lower("${repo.full_name}\n${repo.description}\n${repo.language}").contains(wanted) {
+            found.push(i)
+        }
+    }
+    found
+}
+
+fn archived_last(repos: [GithubRepo]) -> Vec<GithubRepo> {
+    let out: Vec<GithubRepo> = []
+    for archived in [false, true] {
+        for repo in repos {
+            if repo.archived == archived {
+                out.push(repo.clone())
+            }
+        }
+    }
+    out
+}
+
+/// "3 days ago", for a time as GitHub writes it. Empty when it is none.
+fn age_text(time: str, now: u64) -> str {
+    let then = try {
+        std.time.parse_rfc3339(time)?.ns / 1000000000i64
+    } catch {
+        std.Malformed { .. } => return ""
+    }
+    let minutes = (now.to_i64() - then) / 60
+    let (count, unit) = if minutes < 1 {
+        return "just now"
+    } else if minutes < 60 {
+        (minutes, "minute")
+    } else if minutes < 1440 {
+        (minutes / 60, "hour")
+    } else if minutes < 43200 {
+        (minutes / 1440, "day")
+    } else if minutes < 525600 {
+        (minutes / 43200, "month")
+    } else {
+        (minutes / 525600, "year")
+    }
+    "${count} ${unit}${if count == 1 { "" } else { "s" }} ago"
+}
+
+fn github_check_running(s: MacAppState, kind: str) -> bool {
+    for check in s.checks {
+        if check.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+/// Keeps the job that was begun, so that PollJobs follows it. Returns its id, or "" when none
+/// began, and then the page says why.
+fn keep_github_job(mut s: MacAppState, begun: ActionOutcome) -> str {
+    let .Some(job) = begun.job else {
+        s.github.problem = begun.message.clone()
+        return ""
+    }
+    if is_check(job.kind) {
+        s.checks.push(job.clone())
+    } else {
+        s.jobs.push(job.clone())
+    }
+    job.id.clone()
+}
+
+/// Asks who is logged in; the repositories follow when somebody is.
+fn read_github_account(mut s: MacAppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if github_check_running(s, "github-account") || github_check_running(s, "github-repos") {
+        return
+    }
+    if resolve_gh_bin().is_none() {
+        s.github.account = .Some(github_account_without_gh())
+        return
+    }
+    let begun = begin_github_account(s.workspace_root)
+    let _ = keep_github_job(mut s, begun)
+}
+
+/// Takes over what a github-account or github-repos job found.
+fn settle_github_check(mut s: MacAppState, check: Job, output: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if check.kind == "github-account" {
+        let account = github_account_from_output(output)
+        let connected = account.connected
+        s.github.account = .Some(move account)
+        if connected {
+            // PollJobs goes on while this job runs
+            let begun = begin_github_repos(s.workspace_root)
+            let _ = keep_github_job(mut s, begun)
+        } else {
+            s.github.repos = []
+            s.github.repos_at = 0
+        }
+    } else if check.status == "ok" {
+        s.github.repos = archived_last(github_repos_from_output(output).view_of())
+        s.github.repos_at = (std.time.wall_ns() / 1000000000i64).to_u64()
+    } else {
+        s.github.problem = "Could not read your repositories: ${check.message}"
+    }
+}
+
+/// Shows what the running login and the running clone have printed.
+fn show_github_progress(mut s: MacAppState) {
+    for job in s.jobs {
+        if job.id == s.github.connect_job {
+            if github_connect_code(job.log_tail) is .Some(code) {
+                s.github.connect_code = code
+            }
+        } else if job.id == s.github.clone_job {
+            let line = tail_lines(job.log_tail, 1)
+            // That line only names a folder that will be gone in a moment
+            s.github.progress = if line.starts_with("Cloning into ") { "" } else { line }
+        }
+    }
+}
+
+/// Whether the person is looking at the From GitHub page.
+fn on_github_page(s: MacAppState) -> bool {
+    s.view == .NewSite && s.new_step == .Github
+}
+
+/// Takes over the end of a github-connect or github-clone job. The CLI and MCP servers start such
+/// jobs too, and those change nothing here.
+fn settle_github_job(mut s: MacAppState, job: Job) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    push_log(mut s, job.message)
+    if job.kind == "github-connect" {
+        let ours = job.id == s.github.connect_job
+        if ours {
+            s.github.connect_job = ""
+            s.github.connect_code = ""
+        }
+        if job.status == "ok" {
+            read_github_account(mut s)
+        } else if ours {
+            s.github.problem = job.message.clone()
+        }
+        return
+    }
+    let left: Vec<LeftClone> = []
+    for clone in s.github.left_clones {
+        if clone.job_id == job.id {
+            // Git may have written more since the import was dropped
+            drop_repo_import(s.workspace_root, clone.import_id)
+        } else {
+            left.push(LeftClone { job_id: clone.job_id.clone(), import_id: clone.import_id.clone() })
+        }
+    }
+    s.github.left_clones = move left
+    if s.github.clone_job.is_empty() || job.id != s.github.clone_job {
+        return
+    }
+    let id = s.github.import_id.clone()
+    let looking = on_github_page(s)
+    s.github.clone_job = ""
+    s.github.import_id = ""
+    s.status_banner = job.message.clone()
+    if !looking {
+        show_toast(mut s, job.message, job.status == "ok")
+    }
+    let found: Option<RepoImport> = if job.status == "ok" { read_repo_import(s.workspace_root, id) } else { .None }
+    let .Some(import) = found else {
+        drop_repo_import(s.workspace_root, id)
+        s.github.problem = if job.status == "ok" { "The clone of ${s.github.cloning} is gone. Import it again" } else { job.message.clone() }
+        return
+    }
+    s.new_name = import.full_name.split("/")[1].clone()
+    s.new_domain = ""
+    s.new_domain_typed = false
+    s.github.import_note = if job.message == "Cloned ${import.full_name}" { "" } else { job.message.clone() }
+    let only_one = import.projects.len() == 1
+    s.github.import = .Some(move import)
+    // Whoever left the page finds the project on it, but is not put on the form
+    if looking && only_one {
+        choose_repo_project(mut s, 0)
+    }
+}
+
+/// Opens the form for this project of the open import.
+fn open_import_form(mut s: MacAppState, project: RepoProject) {
+    s.github.project = .Some(project.clone())
+    s.new_bp_idx = .None
+    s.new_step = .Form
+    reset_form_choices(mut s)
+}
+
+fn choose_repo_project(mut s: MacAppState, index: u64) {
+    let chosen: Option<RepoProject> = if s.github.import is .Some(import) && index < import.projects.len() { .Some(import.projects[index].clone()) } else { .None }
+    if chosen is .Some(project) {
+        open_import_form(mut s, project)
+    }
+}
+
+/// Gives up the open import or the running clone, and removes what was cloned.
+fn leave_import(mut s: MacAppState) needs { std.sys.Fs } {
+    let had_import = s.github.import.is_some()
+    if s.github.import is .Some(import) {
+        drop_repo_import(s.workspace_root, import.id)
+    }
+    if !s.github.clone_job.is_empty() {
+        drop_repo_import(s.workspace_root, s.github.import_id)
+        s.github.left_clones.push(LeftClone { job_id: s.github.clone_job.clone(), import_id: s.github.import_id.clone() })
+    }
+    s.github.import = .None
+    s.github.import_note = ""
+    s.github.project = .None
+    s.github.import_id = ""
+    s.github.clone_job = ""
+    s.github.cloning = ""
+    s.github.progress = ""
+    s.github.problem = ""
+    if had_import {
+        // It was the repository's
+        s.new_name = ""
+        s.new_domain = ""
+        s.new_domain_typed = false
+    }
+}
+
+/// Starts cloning a repository, given as owner/repo or as an address.
+fn begin_import(mut s: MacAppState, wanted: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !s.github.clone_job.is_empty() || s.github.import.is_some() {
+        return
+    }
+    s.github.problem = ""
+    let (id, begun) = begin_repo_clone(s.workspace_root, wanted, "")
+    s.github.clone_job = keep_github_job(mut s, begun)
+    if !s.github.clone_job.is_empty() {
+        s.github.import_id = id
+        s.github.cloning = match parse_repo_ref(wanted) {
+            .Ok(name) => name.clone()
+            .Err(_) => wanted.clone()
+        }
+        s.github.progress = ""
+        push_log(mut s, begun.message)
+    }
+}
+
+/// What the page's buttons send, inside AppMsg.Github.
+@derive(Eq)
+pub enum GithubMsg {
+    /// Opens the page, or reads the account and the repositories again.
+    Open
+    Connect
+    CopyCode
+    OpenDevicePage
+    SetQuery { query: str }
+    SetAddress { address: str }
+    /// owner/repo or an address
+    Import { repo: str }
+    /// The position in the projects of the open import.
+    ChooseProject { index: u64 }
+}
+
+fn handle_github(mut s: MacAppState, move msg: GithubMsg, mut cmds: ui.Cmds<AppMsg>) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let polling = is_polling(s)
+    match move msg {
+        .Open => {
+            s.view = .NewSite
+            s.new_step = .Github
+            s.github.problem = ""
+            read_github_account(mut s)
+        }
+        .Connect => {
+            if s.github.connect_job.is_empty() {
+                s.github.problem = ""
+                s.github.connect_code = ""
+                let begun = begin_github_connect(s.workspace_root)
+                s.github.connect_job = keep_github_job(mut s, begun)
+            }
+        }
+        .CopyCode => {
+            let copied = copy_to_clipboard(s.github.connect_code)
+            show_toast(mut s, if copied { "Copied the code" } else { "SiteForge could not copy the code" }, copied)
+        }
+        .OpenDevicePage => {
+            if !open_in_app(GITHUB_DEVICE_URL) {
+                show_toast(mut s, "macOS could not open ${GITHUB_DEVICE_URL}", false)
+            }
+        }
+        .SetQuery { query } => {
+            s.github.query = query
+        }
+        .SetAddress { address } => {
+            s.github.address = address
+            s.github.problem = ""
+        }
+        .Import { repo } => {
+            begin_import(mut s, repo)
+        }
+        .ChooseProject { index } => {
+            choose_repo_project(mut s, index)
+        }
+    }
+    if !polling && is_polling(s) {
+        schedule_poll(mut cmds)
+    }
+}
+
+fn github_msg(move msg: GithubMsg) -> AppMsg {
+    AppMsg.Github { msg: move msg }
+}
+
+/// The room for text inside a card of the sheet.
+fn github_card_width(t: Theme) -> f32 {
+    SHEET_WIDTH - 2.0 * t.space_xl - 2.0 * t.space_l - 4.0
+}
+
+/// The From GitHub page: choose a repository, watch its clone, and choose what to run of it.
+pub fn draw_github_page(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let g = s.github
+    v.scroll("github", ui.Box { w: .Fill, h: .Fill, gap: t.space_l }) { mut v =>
+        if !g.problem.is_empty() {
+            text_untrusted(mut v, "github-problem", g.problem, st.bad)
+        }
+        if g.import is .Some(import) {
+            draw_projects(g, import, mut v, t, st)
+        } else if !g.clone_job.is_empty() {
+            v.col("clone", ui.Box { w: .Fill, gap: t.space_s, style: st.card }) { mut v =>
+                line_untrusted(mut v, "clone-title", "Cloning ${g.cloning}", github_card_width(t), st.heading)
+                line_untrusted(mut v, "clone-progress", if g.progress.is_empty() { "Starting..." } else { g.progress.clone() }, github_card_width(t), st.muted)
+            }
+            v.describe_live_polite()
+        } else {
+            draw_address(g, mut v, t, st)
+            draw_account(s, mut v, t, st)
+            if g.repos_at > 0 {
+                draw_repos(g, mut v, t, st)
+            } else if github_check_running(s, "github-repos") {
+                v.text("repos-wait", "Reading your repositories...", st.muted)
+            }
+        }
+    }
+    v.row("github-buttons", ui.Box { w: .Fill, gap: t.space_s }) { mut v =>
+        let label = if g.import.is_some() { "Choose Another Repository" } else if !g.clone_job.is_empty() { "Stop" } else { "Back" }
+        v.button_styled("github-back", label, st.subtle, AppMsg.BackToGallery)
+    }
+}
+
+fn draw_address(g: GithubPage, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    v.col("address", ui.Box { w: .Fill, gap: t.space_xs }) { mut v =>
+        v.text("label", "Repository", st.label)
+        v.row("line", ui.Box { w: .Fill, gap: t.space_s, align: .Center }) { mut v =>
+            v.field("github-address", "owner/repo or https://github.com/owner/repo", g.address, ui.FieldSpec { style: if g.address.is_empty() { st.field_empty } else { st.field } }) { move text =>
+                github_msg(GithubMsg.SetAddress { address: move text })
+            }
+            let typed = !g.address.trim().is_empty()
+            if typed {
+                v.on_key(.Enter, ui.Mods {}, github_msg(GithubMsg.Import { repo: g.address.clone() }))
+            }
+            draw_button(mut v, "github-import", "Import", typed, st.primary, github_msg(GithubMsg.Import { repo: g.address.clone() }), st)
+        }
+        v.text("about", "Public repositories need no login. SiteForge runs their code only in containers.", st.muted)
+    }
+}
+
+/// Who is logged in, or what to do about it.
+fn draw_account(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let g = s.github
+    if !g.connect_job.is_empty() {
+        v.col("connect", ui.Box { w: .Fill, gap: t.space_m, style: st.card }) { mut v =>
+            if g.connect_code.is_empty() {
+                v.text("connect-wait", "Asking GitHub for a code...", st.body)
+            } else {
+                let big = v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: 32.0, face: ui.FACE_MONO } })
+                v.text("connect-about", "Type this code at ${GITHUB_DEVICE_URL}", st.body)
+                v.text("connect-code", g.connect_code, big)
+                v.row("connect-buttons", ui.Box { w: .Fill, gap: t.space_s }) { mut v =>
+                    v.button_styled("connect-copy", "Copy Code", st.subtle, github_msg(GithubMsg.CopyCode))
+                    v.button_styled("connect-open", "Open GitHub", st.primary, github_msg(GithubMsg.OpenDevicePage))
+                }
+                v.text("connect-then", "Your repositories appear here once GitHub has accepted it.", st.muted)
+            }
+        }
+        return
+    }
+    v.row("account", ui.Box { w: .Fill, gap: t.space_m, justify: .SpaceBetween, align: .Center, style: st.card }) { mut v =>
+        let room = github_card_width(t) - 150.0
+        let .Some(account) = g.account else {
+            v.text("account-wait", "Checking the GitHub login...", st.muted)
+            return
+        }
+        v.col("account-side", ui.Box { w: .Fill, gap: t.space_xs }) { mut v =>
+            if account.connected {
+                line_untrusted(mut v, "account-text", "Connected as ${account.login}", room, st.body_bold)
+            } else if !account.installed {
+                v.text("account-text", "Install the GitHub CLI to see your repositories", st.body_bold)
+                v.text("account-how", "Run this in Terminal: brew install gh", st.muted)
+            } else {
+                v.text("account-text", "Connect GitHub to see your repositories, also private ones", st.body_bold)
+                if !account.problem.is_empty() {
+                    text_untrusted(mut v, "account-problem", account.problem, st.bad)
+                }
+            }
+        }
+        if account.installed && !account.connected {
+            v.button_styled("account-connect", "Connect GitHub", st.primary, github_msg(GithubMsg.Connect))
+        } else {
+            let reading = github_check_running(s, "github-account") || github_check_running(s, "github-repos")
+            draw_button(mut v, "account-again", if account.installed { "Refresh" } else { "Check Again" }, !reading, st.subtle, github_msg(GithubMsg.Open), st)
+        }
+    }
+}
+
+/// A word in a small box, such as Private.
+fn draw_badge(mut v: ui.View<AppMsg>, key: str, text: str, t: Theme, st: Styles) {
+    let badge = v.style(ui.Style { bg: .Some(t.code), radius: 5.0, pad: ui.Insets.xy(6.0, 2.0) })
+    v.row(key, ui.Box { w: .Hug, style: badge }) { mut v =>
+        v.text("text", text, st.label)
+    }
+}
+
+fn draw_repos(g: GithubPage, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let shown = shown_repos(g)
+    v.col("repos", ui.Box { w: .Fill, gap: t.space_s }) { mut v =>
+        v.text("repos-title", "Your repositories", st.heading)
+        if g.repos.is_empty() {
+            v.text("repos-none", "This GitHub account has no repositories yet.", st.muted)
+            return
+        }
+        v.field("repos-search", "Search your repositories", g.query, ui.FieldSpec { style: if g.query.is_empty() { st.field_empty } else { st.field } }) { move text =>
+            github_msg(GithubMsg.SetQuery { query: move text })
+        }
+        if shown.is_empty() {
+            v.text("repos-no-match", "No repository matches. Type its address above if it is not yours.", st.muted)
+        }
+        for n in 0..shown.len() {
+            if n < REPOS_SHOWN {
+                draw_repo(g.repos[shown[n]], g.repos_at, mut v, t, st)
+            }
+        }
+        if shown.len() > REPOS_SHOWN {
+            v.text("repos-more", "${shown.len() - REPOS_SHOWN} more. Search to find them.", st.muted)
+        }
+    }
+}
+
+fn draw_repo(repo: GithubRepo, now: u64, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    let width = SHEET_WIDTH - 2.0 * t.space_xl - 2.0 * t.space_s - 4.0
+    v.col("repo-${repo.full_name}", ui.Box { w: .Fill, gap: 3.0, style: st.row }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, gap: t.space_s, align: .Center }) { mut v =>
+            line_untrusted(mut v, "name", repo.full_name, width - 160.0, st.body_bold)
+            if repo.private {
+                draw_badge(mut v, "private", "Private", t, st)
+            }
+            if repo.archived {
+                draw_badge(mut v, "archived", "Archived", t, st)
+            }
+        }
+        let facts: Vec<str> = []
+        for fact in [repo.language.clone(), age_text(repo.pushed_at, now), repo.description.clone()] {
+            if !fact.is_empty() {
+                facts.push(fact.clone())
+            }
+        }
+        line_untrusted(mut v, "facts", std.text.join(facts, "  ·  "), width, st.muted)
+    }
+    v.on_click(github_msg(GithubMsg.Import { repo: repo.full_name.clone() }))
+}
+
+/// "acme/shop, branch main"
+fn import_origin(import: RepoImport) -> str {
+    if import.branch.is_empty() { import.full_name.clone() } else { "${import.full_name}, branch ${import.branch}" }
+}
+
+/// What the finished clone can run.
+fn draw_projects(g: GithubPage, import: RepoImport, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    text_untrusted(mut v, "import-origin", import_origin(import), st.body_bold)
+    if !g.import_note.is_empty() {
+        text_untrusted(mut v, "import-note", g.import_note, st.muted)
+    }
+    if import.projects.is_empty() {
+        v.col("unknown", ui.Box { w: .Fill, gap: t.space_m, style: st.card }) { mut v =>
+            v.text("unknown-title", "SiteForge does not recognise this project", st.heading)
+            v.text("unknown-text", "Say which Docker image and command run it, and SiteForge makes the site from that.", st.muted)
+            v.row("unknown-buttons", ui.Box { w: .Fill }) { mut v =>
+                v.button_styled("unknown-describe", "Describe It Yourself", st.primary, AppMsg.DescribeImage)
+            }
+        }
+        return
+    }
+    v.text("projects-title", if import.projects.len() == 1 { "SiteForge found this project" } else { "Choose the project to run" }, st.heading)
+    let card = v.style(ui.Style { bg: .Some(t.surface), hover_bg: .Some(t.hover), radius: t.radius_m, border: .Some(t.line), border_w: 1.0, pad: ui.Insets.all(t.space_m) })
+    for i in 0..import.projects.len() {
+        let project = import.projects[i].clone()
+        v.col("project-${i}", ui.Box { w: .Fill, gap: t.space_xs, style: card }) { mut v =>
+            text_untrusted(mut v, "label", project.label, st.body_bold)
+            text_untrusted(mut v, "folder", project_place(project), st.label)
+            text_untrusted(mut v, "reasons", std.text.join(project.reasons, "; "), st.muted)
+        }
+        v.on_click(github_msg(GithubMsg.ChooseProject { index: i }))
+    }
+}
+
+fn project_place(project: RepoProject) -> str {
+    if project.subdir.is_empty() { "The whole repository" } else { "In ${project.subdir}/" }
+}
+
+/// Above the form: where the site comes from, and what SiteForge made of it.
+fn draw_import_summary(s: MacAppState, mut v: ui.View<AppMsg>, t: Theme, st: Styles) {
+    if s.github.import is .Some(import) && s.github.project is .Some(project) {
+        v.col("import-summary", ui.Box { w: .Fill, gap: t.space_xs, style: st.card }) { mut v =>
+            text_untrusted(mut v, "origin", import_origin(import), st.body_bold)
+            text_untrusted(mut v, "label", if project.subdir.is_empty() { project.label.clone() } else { "${project.label} in ${project.subdir}/" }, st.body)
+            text_untrusted(mut v, "reasons", std.text.join(project.reasons, "; "), st.muted)
+            if !s.github.import_note.is_empty() {
+                text_untrusted(mut v, "note", "Note: ${s.github.import_note}", st.body)
+            }
+            for i in 0..project.warnings.len() {
+                text_untrusted(mut v, "warning-${i}", "Note: ${project.warnings[i]}", st.body)
+            }
+        }
+    }
+}

@@ -1,0 +1,738 @@
+namespace siteforge
+
+test "starting a site runs a background job, and the site settles when the job ends" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-jobs"
+        std.sys.Fs.make_dir_all("/usr/local/bin")?
+        std.sys.write_text("/usr/local/bin/docker", "")?
+        let sites: Vec<Site> = [migrate_site(default_sites()[0]), migrate_site(default_sites()[1])]
+        assert save_site_registry(root, sites.view_of())
+        let s = initial_mac_state_in(root)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        update_mac_state(mut s, AppMsg.ToggleStartSelected, mut cmds)
+        assert s.sites[0].status == "starting"
+        assert s.jobs.len() == 1
+        assert timers(mut cmds) == 1
+
+        // A second click, a delete and a Docker refresh leave the running job alone
+        update_mac_state(mut s, AppMsg.ToggleStartSelected, mut cmds)
+        update_mac_state(mut s, AppMsg.ConfirmDeleteSelected, mut cmds)
+        update_mac_state(mut s, AppMsg.RefreshDockerStatus, mut cmds)
+        assert s.jobs.len() == 1
+        assert s.checks.len() == 1
+        assert s.sites.len() == 2
+        assert s.sites[0].status == "starting"
+
+        // Start All only starts the other site, and there is still one poll, not two
+        update_mac_state(mut s, AppMsg.StartAll, mut cmds)
+        assert s.jobs.len() == 2
+        assert s.sites[1].status == "starting"
+        assert timers(mut cmds) == 1
+
+        // Another run of the app picks both jobs up
+        let again = initial_mac_state_in(root)
+        assert again.jobs.len() == 2
+        assert again.sites[0].status == "starting"
+
+        std.sys.write_text(job_file(root, s.jobs[0].id, "log"), "pulling\n")?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.jobs[0].log_tail == "pulling"
+        assert timers(mut cmds) == 2
+
+        // The test Docker says nothing runs, so the site settles on stopped, whatever the exit code
+        for i in 0..2 {
+            std.sys.write_text(job_file(root, s.jobs[i].id, "log"), "No space left\n")?
+            std.sys.write_text(job_file(root, s.jobs[i].id, "exit"), "1\n")?
+        }
+        end_job(root, s.checks[0].id, "docker down\n", 0)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.jobs[0].status == "failed"
+        assert s.sites[0].status == "stopped"
+        assert s.sites[1].status == "stopped"
+        assert s.status_banner == "No space left"
+        assert timers(mut cmds) == 2
+    }
+}
+
+/// How many effects wait, without those that only take a toast away again.
+fn timers(mut cmds: ui.Cmds<AppMsg>) -> u64 {
+    let kept: Vec<ui.Effect<AppMsg>> = []
+    while cmds.pop() is .Some(effect) {
+        if effect is .After { msg: .HideToast { .. }, .. } {
+            continue
+        }
+        kept.push(move effect)
+    }
+    // Their order does not matter here
+    let count = kept.len()
+    for effect in move kept {
+        cmds.push(move effect)
+    }
+    count
+}
+
+/// A state with the first two example sites, and a docker binary that the app can find.
+fn state_with_docker(root: str) -> MacAppState needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/usr/local/bin")?
+    std.sys.write_text("/usr/local/bin/docker", "")?
+    let sites: Vec<Site> = [migrate_site(default_sites()[0]), migrate_site(default_sites()[1])]
+    let _ = save_site_registry(root, sites.view_of())
+    initial_mac_state_in(root)
+}
+
+fn end_job(root: str, id: str, log: str, code: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(job_file(root, id, "log"), log)?
+    std.sys.write_text(job_file(root, id, "exit"), "${code}\n")?
+}
+
+test "a site stays listed as deleting until its delete job ends ok" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-delete"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        let gone = s.sites[0].id.clone()
+        let kept = s.sites[1].id.clone()
+
+        update_mac_state(mut s, AppMsg.ConfirmDeleteSelected, mut cmds)
+        assert s.sites.len() == 2
+        assert s.sites[0].status == "deleting"
+        assert s.jobs.len() == 1
+        assert s.jobs[0].kind == "delete"
+        assert timers(mut cmds) == 1
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.sites[0].status == "deleting"
+
+        // Nothing else can be done to it meanwhile
+        update_mac_state(mut s, AppMsg.ToggleStartSelected, mut cmds)
+        update_mac_state(mut s, AppMsg.ConfirmDeleteSelected, mut cmds)
+        update_mac_state(mut s, AppMsg.InvokeMcpTool { tool: "start_site" }, mut cmds)
+        assert s.jobs.len() == 1
+
+        // A failed delete keeps the site, with the reason
+        end_job(root, s.jobs[0].id, "Docker compose down failed\n", 1)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.sites.len() == 2
+        assert s.sites[0].status == "stopped"
+        assert s.status_banner == "Docker compose down failed"
+        assert load_or_init_sites(root).len() == 2
+
+        // The person looks at the other site while the second try runs
+        // The MCP Hub asks first, like the Delete button
+        update_mac_state(mut s, AppMsg.InvokeMcpTool { tool: "delete_site" }, mut cmds)
+        assert s.jobs.len() == 1
+        assert s.confirm_delete_id == .Some(gone.clone())
+        update_mac_state(mut s, AppMsg.ConfirmDeleteSelected, mut cmds)
+        assert s.jobs.len() == 2
+        assert s.sites[0].status == "deleting"
+        update_mac_state(mut s, AppMsg.SelectSite { index: 1 }, mut cmds)
+        end_job(root, s.jobs[1].id, "Deleted it\n", 0)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.sites.len() == 1
+        assert s.sites[0].id == kept
+        assert s.selected_idx == 0
+        assert s.status_banner == "Deleted it"
+        let saved = load_or_init_sites(root)
+        assert saved.len() == 1
+        assert saved[0].id != gone
+    }
+}
+
+test "a delete that ended while the app was closed is finished at launch" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-delete-closed"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        update_mac_state(mut s, AppMsg.ConfirmDeleteSelected, mut cmds)
+        assert initial_mac_state_in(root).sites[0].status == "deleting"
+
+        end_job(root, s.jobs[0].id, "Deleted it\n", 0)?
+        // A new site with the same id has a folder, so the old job is not about it
+        let site_root = compute_site_layout(root, s.sites[0]).site_root
+        std.sys.Fs.make_dir_all(site_root)?
+        std.sys.write_text("${site_root}/siteforge.json", "{}")?
+        assert initial_mac_state_in(root).sites.len() == 2
+
+        std.sys.Fs.remove("${site_root}/siteforge.json")?
+        std.sys.Fs.remove(site_root)?
+        let again = initial_mac_state_in(root)
+        assert again.sites.len() == 1
+        assert again.sites[0].id == s.sites[1].id
+        assert load_or_init_sites(root).len() == 1
+    }
+}
+
+test "a Docker check runs in the background and sets the status and health of every site" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-checks"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        update_mac_state(mut s, AppMsg.RefreshDockerStatus, mut cmds)
+        // One check at a time
+        update_mac_state(mut s, AppMsg.RefreshDockerStatus, mut cmds)
+        update_mac_state(mut s, AppMsg.InvokeMcpTool { tool: "list_sites" }, mut cmds)
+        assert s.checks.len() == 1
+        assert s.jobs.len() == 0
+        assert timers(mut cmds) == 1
+        assert !s.docker_ready
+
+        let id = s.checks[0].id.clone()
+        end_job(root, id, "docker up\nsite up 200 45 ${s.sites[0].id}\nsite down 0 0 ${s.sites[1].id}\n", 0)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.docker_ready
+        assert s.sites[0].status == "running"
+        assert s.sites[1].status == "stopped"
+        assert s.last_health.len() == 2
+        assert s.last_health[0].http_status == 200
+        assert s.last_health[0].response_ms == 45
+        assert s.last_mcp_output.contains("\"http_status\":200")
+        assert s.status_banner == "Docker is running: 1 of 2 sites are up"
+        // Checks leave nothing behind. The ports of the selected site are next, now that it runs.
+        assert !path_exists(job_file(root, id, "json"))
+        assert s.checks.len() == 1
+        assert s.checks[0].kind == "ports"
+        end_job(root, s.checks[0].id, "answer ${s.sites[0].port} 200\n{\"Service\":\"web\",\"Publishers\":[{\"TargetPort\":80,\"PublishedPort\":${s.sites[0].port}}]}\n${PORTS_SCRIPT_MARK}\n", 0)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.checks.len() == 0
+        assert s.ports_site_id == s.sites[0].id
+        assert ports_view_model(s.sites[0], s.live_ports.view_of())[0].state == .Answers
+
+        // Without Docker nothing runs. A site that is being started keeps its status.
+        update_mac_state(mut s, AppMsg.RefreshDockerStatus, mut cmds)
+        update_mac_state(mut s, AppMsg.SelectSite { index: 1 }, mut cmds)
+        update_mac_state(mut s, AppMsg.ToggleStartSelected, mut cmds)
+        end_job(root, s.checks[0].id, "docker down\n", 0)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert !s.docker_ready
+        assert s.sites[0].status == "stopped"
+        assert s.sites[1].status == "starting"
+
+        // An interrupted check says nothing about Docker, so nothing changes
+        s.docker_ready = true
+        end_job(root, s.jobs[0].id, "No space left\n", 1)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        // A job that ended in the same second does not leave the banner on "Checking"
+        update_mac_state(mut s, AppMsg.RefreshDockerStatus, mut cmds)
+        end_job(root, s.checks[0].id, "", 1)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.docker_ready
+        assert s.status_banner == "The Docker check did not finish. Try again."
+    }
+}
+
+test "container logs are read in the background, for the site they were asked for" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-logs"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        update_mac_state(mut s, AppMsg.RunAction { action_id: "logs" }, mut cmds)
+        assert s.live_container_logs.contains("No docker-compose.yml yet")
+        assert s.checks.len() == 0
+
+        for i in 0..2 {
+            assert scaffold_site_on_disk(root, s.sites[i]).ok
+        }
+        update_mac_state(mut s, AppMsg.RunAction { action_id: "logs" }, mut cmds)
+        update_mac_state(mut s, AppMsg.RunAction { action_id: "logs" }, mut cmds)
+        assert s.checks.len() == 1
+        // Reading logs does not keep the site from starting
+        assert busy_with(s, s.sites[0].id).is_none()
+        update_mac_state(mut s, AppMsg.SelectSite { index: 1 }, mut cmds)
+        update_mac_state(mut s, AppMsg.RunAction { action_id: "logs" }, mut cmds)
+        assert s.checks.len() == 2
+        end_job(root, s.checks[0].id, "first site\n", 0)?
+        end_job(root, s.checks[1].id, "second site\n", 0)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.logs_site_id == s.sites[1].id
+        assert s.live_container_logs.trim() == "second site"
+        assert s.checks.len() == 0
+    }
+}
+
+test "WordPress is installed after the first start, and not again" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-wp-install"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        update_mac_state(mut s, AppMsg.ToggleStartSelected, mut cmds)
+        end_job(root, s.jobs[0].id, "Editorial Studio is live\n", 0)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.jobs.len() == 2
+        assert s.jobs[1].kind == "wp-install"
+        assert s.jobs[1].status == "running"
+        // The poll goes on for the new job
+        assert timers(mut cmds) == 2
+        assert !s.sites[0].installed
+
+        // Nothing stops the site halfway, and the banner says why
+        update_mac_state(mut s, AppMsg.ToggleStartSelected, mut cmds)
+        assert s.jobs.len() == 2
+        assert s.status_banner.contains("wp-install")
+
+        end_job(root, s.jobs[1].id, "Installed WordPress on Editorial Studio\n", 0)?
+        // An app that was closed meanwhile learns it at launch
+        assert initial_mac_state_in(root).sites[0].installed
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.sites[0].installed
+        assert load_or_init_sites(root)[0].installed
+        assert s.status_banner.contains("Installed WordPress")
+
+        update_mac_state(mut s, AppMsg.ToggleStartSelected, mut cmds)
+        end_job(root, s.jobs[2].id, "Editorial Studio is live\n", 0)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.jobs.len() == 3
+    }
+}
+
+test "the app offers custom blueprints with their own versions, and logs the files it skips" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-blueprints"
+        let bp = Blueprint { id: "old-wp", name: "Old WP", stack: "wordpress", app_version: "6.6", runtime_version: "8.2" }
+        assert save_blueprint(root, bp, false).0
+        assert write_file("${root}/blueprints/foo.json", "{\"id\":\"r\",\"name\":\"R\",\"stack\":\"rails\"}")
+        let s = initial_mac_state_in(root)
+        let cmds = ui.Cmds.new<AppMsg>()
+        assert path_exists("${root}/blueprints/README.md")
+        assert s.activity_logs.contains("Skipped blueprints/foo.json: stack 'rails' is not supported")
+        let last = s.blueprints.len() - 1
+        assert s.blueprints[last].id == "old-wp"
+
+        update_mac_state(mut s, AppMsg.CreateFromBlueprint { bp_index: last }, mut cmds)
+        assert s.new_app_version == "6.6"
+        assert s.new_runtime == "8.2"
+        update_mac_state(mut s, AppMsg.SetNewName { name: "Old" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        assert s.sites.len() == 1
+        assert s.sites[0].app_version == "6.6"
+        assert s.sites[0].blueprint_id == "old-wp"
+    }
+}
+
+test "the MCP Hub does not claim to run a tool that needs arguments" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = state_with_docker("/mem/app-hub")?
+        let cmds = ui.Cmds.new<AppMsg>()
+        for tool in mcp_tool_catalog() {
+            update_mac_state(mut s, AppMsg.InvokeMcpTool { tool: tool.name.clone() }, mut cmds)
+            assert !s.last_mcp_output.contains("Unknown tool")
+        }
+        update_mac_state(mut s, AppMsg.InvokeMcpTool { tool: "create_site" }, mut cmds)
+        assert s.last_mcp_output.starts_with("Not run")
+        assert s.last_mcp_output.contains("blueprint_id")
+        assert s.sites.len() == 2
+    }
+}
+
+/// A third site, as an MCP client or the CLI saves it while the app is open.
+fn add_site_elsewhere(root: str) -> Site needs { std.sys.Fs, std.sys.Random } {
+    let site = migrate_site(default_sites()[2])
+    let _ = add_site(root, site)
+    site
+}
+
+test "a site added elsewhere survives what the app saves, and appears in the list" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-sync-add"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        update_mac_state(mut s, AppMsg.SelectSite { index: 1 }, mut cmds)
+        let added = add_site_elsewhere(root)
+        // Another process also changes the site that the app is about to change
+        let renamed = s.sites[1].clone()
+        renamed.name = "Renamed elsewhere"
+        assert save_site(root, renamed)
+
+        let access = s.sites[1].mcp_enabled
+        update_mac_state(mut s, AppMsg.ToggleMcp, mut cmds)
+        let saved = load_or_init_sites(root)
+        assert saved.len() == 3
+        assert saved[2] == added
+        assert saved[1].name == "Renamed elsewhere"
+        assert saved[1].mcp_enabled == !access
+
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        assert s.sites == saved
+        assert s.selected_idx == 1
+        assert s.activity_logs.contains("Added ${added.name}, made outside the app")
+        // The check goes on
+        assert timers(mut cmds) == 1
+    }
+}
+
+test "a reload keeps the status the app knows better" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-sync-status"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        update_mac_state(mut s, AppMsg.ToggleStartSelected, mut cmds)
+        // A Docker check found it running, which is not in the file
+        s.sites[1].status = "running"
+        let _ = add_site_elsewhere(root)
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        assert s.sites.len() == 3
+        assert s.sites[0].status == "starting"
+        assert s.sites[1].status == "running"
+
+        // MCP started the new one
+        let started = s.sites[2].clone()
+        started.status = "running"
+        assert save_site(root, started)
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        assert s.sites[2].status == "running"
+
+        // A file that is being edited by hand changes nothing
+        std.sys.write_text(registry_file_path(root), "[{")?
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        assert s.sites.len() == 3
+        assert std.sys.Fs.read_text(registry_file_path(root))? == "[{"
+        update_mac_state(mut s, AppMsg.ToggleMcp, mut cmds)
+        assert s.status_banner.contains("could not save the settings")
+    }
+}
+
+test "a site deleted elsewhere leaves the list and does not come back" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-sync-delete"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        let gone = s.sites[0].clone()
+        let kept = s.sites[1].clone()
+        update_mac_state(mut s, AppMsg.RequestDeleteSelected, mut cmds)
+        assert remove_site(root, gone.id)
+
+        // The click was meant for the deleted site, so it does nothing to the next one
+        update_mac_state(mut s, AppMsg.ConfirmDeleteSelected, mut cmds)
+        assert s.jobs.len() == 0
+        assert s.sites == [kept.clone()]
+        assert s.confirm_delete_id.is_none()
+        assert s.status_banner.contains(gone.name)
+
+        update_mac_state(mut s, AppMsg.ToggleMcp, mut cmds)
+        let saved = load_or_init_sites(root)
+        assert saved.len() == 1
+        assert saved[0].id == kept.id
+        assert saved[0].mcp_enabled == !kept.mcp_enabled
+
+        // The selection stays on its site when one before it goes
+        let added = add_site_elsewhere(root)
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        update_mac_state(mut s, AppMsg.SelectSite { index: 1 }, mut cmds)
+        assert remove_site(root, kept.id)
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        assert s.sites.len() == 1
+        assert s.sites[s.selected_idx].id == added.id
+    }
+}
+
+test "a blueprint saved elsewhere appears, and the form keeps the one it is on" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-sync-blueprints"
+        let s = initial_mac_state_in(root)
+        let cmds = ui.Cmds.new<AppMsg>()
+        let before = s.blueprints.len()
+        assert save_blueprint(root, Blueprint { id: "m-wp", name: "M WP", stack: "wordpress", app_version: "6.6", runtime_version: "8.2" }, false).0
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        assert s.blueprints.len() == before + 1
+        assert s.blueprints[before].id == "m-wp"
+
+        update_mac_state(mut s, AppMsg.CreateFromBlueprint { bp_index: before }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewChoice { key: "runtime_version", value: "8.3" }, mut cmds)
+        // This one sorts before it
+        assert save_blueprint(root, Blueprint { id: "a-wp", name: "A WP", stack: "wordpress" }, false).0
+        assert write_file("${root}/blueprints/bad.json", "{")
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        assert s.blueprints.len() == before + 2
+        assert s.new_bp_idx == .Some(before + 1)
+        assert s.blueprints[before + 1].id == "m-wp"
+        assert s.new_runtime == "8.3"
+        let logged = s.activity_logs.len()
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        assert s.activity_logs.len() == logged
+
+        // Without its blueprint the form does not make some other site
+        assert delete_blueprint(root, "m-wp")
+        update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        assert s.sites.len() == 0
+        assert s.new_bp_idx.is_none()
+        assert s.status_banner.contains("M WP")
+    }
+}
+
+test "a job started outside the app is shown, and keeps the app off that site" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-outside"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        let id = s.sites[0].id.clone()
+        let _ = start_job(root, id, "start", "true")
+
+        // Even before the app has looked at the folder
+        update_mac_state(mut s, AppMsg.ToggleStartSelected, mut cmds)
+        assert list_jobs(root).len() == 1
+        assert s.status_banner.contains("still running")
+        assert s.jobs.len() == 1
+        assert s.sites[0].status == "starting"
+        assert timers(mut cmds) == 1
+
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        assert s.jobs.len() == 1
+        assert timers(mut cmds) == 2
+        update_mac_state(mut s, AppMsg.ConfirmDeleteSelected, mut cmds)
+        assert list_jobs(root).len() == 1
+        update_mac_state(mut s, AppMsg.StartAll, mut cmds)
+        assert list_jobs(root).len() == 2
+        assert s.sites[1].status == "starting"
+
+        // A command that may never end does not keep the site from being stopped
+        let other = "/mem/app-outside-pm"
+        let t = state_with_docker(other)?
+        let _ = start_job(other, id, "pm", "true")
+        update_mac_state(mut t, AppMsg.CheckFiles, mut cmds)
+        assert t.jobs.len() == 1
+        update_mac_state(mut t, AppMsg.ToggleStartSelected, mut cmds)
+        assert t.jobs.len() == 2
+    }
+}
+
+test "the app leaves the end of an outside job to the process that waits for it" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-outside-claimed"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        s.sites[0].installed = false
+        assert save_site(root, s.sites[0])
+        let id = s.sites[0].id.clone()
+        let job = start_job(root, id, "start", "true")
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        end_job(root, job.id, "It is up\n", 0)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        // Ended, but the other process has not got to it yet
+        assert s.sites[0].status == "starting"
+        assert s.jobs[0].log_tail == "It is up"
+
+        assert claim_job_end(root, job.id)
+        // It goes on with the installation, which the app shows too
+        let install = start_job(root, id, "wp-install", "true")
+        let on_disk = load_or_init_sites(root)
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.jobs[0].status == "ok"
+        assert s.sites[0].status == "stopped"
+        assert s.activity_logs.contains("It is up")
+        assert list_jobs(root).len() == 2
+        assert load_or_init_sites(root) == on_disk
+        assert s.jobs.len() == 2
+        assert s.jobs[1].id == install.id
+        assert s.jobs[1].status == "running"
+
+        // A site that MCP deletes
+        let gone = s.sites[1].id.clone()
+        let deleting = start_job(root, gone, "delete", "true")
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        assert s.sites[1].status == "deleting"
+        end_job(root, deleting.id, "Deleted it\n", 0)?
+        assert claim_job_end(root, deleting.id)
+        assert remove_site(root, gone)
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.sites.len() == 1
+    }
+}
+
+test "the app settles an outside job that nobody waits for" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-outside-orphan"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        s.sites[0].installed = false
+        assert save_site(root, s.sites[0])
+        assert scaffold_site_on_disk(root, s.sites[0]).ok
+        let job = start_job(root, s.sites[0].id, "start", "true")
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        end_job(root, job.id, "It is up\n", 0)?
+        for _i in 0..OUTSIDE_JOB_POLLS {
+            update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+            assert s.jobs.len() == 1
+            assert s.jobs[0].status == "running"
+        }
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.jobs[0].status == "ok"
+        assert !claim_job_end(root, job.id)
+        assert s.jobs.len() == 2
+        assert s.jobs[1].kind == "wp-install"
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert list_jobs(root).len() == 2
+    }
+}
+
+test "native macOS app full validation: site creation, version selection, disk scaffold, DNS check, light mode, async start/stop, MCP" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/siteforge-app-test"
+        let s = initial_mac_state_in(root)
+        let cmds = ui.Cmds.new<AppMsg>()
+        assert s.sites.len() == 0
+        assert s.blueprints.len() == 13
+        assert !s.docker_ready
+
+        // Create a WordPress 6.6 + PHP 8.2 site via the New Site form and verify compose + disk files
+        update_mac_state(mut s, AppMsg.SetNewName { name: "Agency Blog" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewDomain { domain: "agency.local" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewStack { stack: "wordpress" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewChoice { key: "app_version", value: "6.6" }, mut cmds)
+        // 6.6 has no PHP 8.4 image, so the form offers 8.3, 8.2 and 8.1
+        assert form_runtime_versions(s) == ["8.3", "8.2", "8.1"]
+        update_mac_state(mut s, AppMsg.SetNewChoice { key: "runtime_version", value: "8.2" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        assert s.sites.len() == 1
+        assert s.sites[0].name == "Agency Blog"
+        assert s.sites[0].app_version == "6.6"
+        assert s.sites[0].runtime_version == "8.2"
+        assert s.sites[0].status == "stopped"
+        assert s.status_banner.contains("Docker is not installed")
+        assert path_exists("/mem/siteforge-app-test/agency-blog/docker-compose.yml")
+        assert path_exists("/mem/siteforge-app-test/agency-blog/siteforge.json")
+
+        // A second site with the same domain is refused; one with the same name gets a unique id
+        update_mac_state(mut s, AppMsg.SetNewName { name: "Agency Blog" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewDomain { domain: "agency.local" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        assert s.sites.len() == 1
+        update_mac_state(mut s, AppMsg.SetNewDomain { domain: "agency2.local" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        assert s.sites.len() == 2
+        assert s.sites[1].id == "agency-blog-2"
+
+        // Changing the WordPress version keeps the chosen PHP version when it has an image
+        update_mac_state(mut s, AppMsg.SetNewStack { stack: "wordpress" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewChoice { key: "runtime_version", value: "8.2" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewChoice { key: "app_version", value: "6.6" }, mut cmds)
+        assert s.new_runtime == "8.2"
+        update_mac_state(mut s, AppMsg.SetNewChoice { key: "app_version", value: "6.7" }, mut cmds)
+        assert s.new_runtime == "8.2"
+        // and falls back to the stack's default when it has none
+        update_mac_state(mut s, AppMsg.SetNewChoice { key: "runtime_version", value: "8.4" }, mut cmds)
+        assert s.new_runtime == "8.4"
+        update_mac_state(mut s, AppMsg.SetNewChoice { key: "app_version", value: "6.5" }, mut cmds)
+        assert s.new_runtime == "8.3"
+
+        // A blueprint presets the version pickers, and any catalog stack can be created
+        update_mac_state(mut s, AppMsg.CreateFromBlueprint { bp_index: 0 }, mut cmds)
+        assert s.new_runtime == "8.2"
+        update_mac_state(mut s, AppMsg.CreateFromBlueprint { bp_index: 11 }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewName { name: "Front" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        assert s.sites.len() == 3
+        assert s.sites[2].stack == "vite"
+        assert path_exists("/mem/siteforge-app-test/${s.sites[2].id}/docker-compose.yml")
+
+        // Select a Symfony starter template, give it a custom name, and submit
+        update_mac_state(mut s, AppMsg.CreateFromBlueprint { bp_index: 7 }, mut cmds)
+        assert s.view == .NewSite
+        assert s.new_bp_idx == .Some(7)
+        update_mac_state(mut s, AppMsg.SetNewName { name: "Billing Portal" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        assert s.sites.len() == 4
+        assert s.sites[3].name == "Billing Portal"
+        assert s.sites[3].stack == "symfony"
+        assert path_exists("/mem/siteforge-app-test/billing-portal/docker-compose.yml")
+
+        // Validate Local DNS & sync script creation
+        update_mac_state(mut s, AppMsg.ValidateDns, mut cmds)
+        assert path_exists("/mem/siteforge-app-test/sync-local-dns.sh")
+
+        // Appearance & Router Mode
+        update_mac_state(mut s, AppMsg.SetTheme { theme: "dark" }, mut cmds)
+        assert s.dark_mode
+        assert load_settings(root).theme == "dark"
+        update_mac_state(mut s, AppMsg.SetTheme { theme: "light" }, mut cmds)
+        assert !s.dark_mode
+        assert initial_mac_state_in(root).theme == "light"
+        update_mac_state(mut s, AppMsg.SetRouterMode { mode: "localhost" }, mut cmds)
+        assert s.router_mode == "localhost"
+        assert site_url(s.sites[0], s.router_mode).starts_with("http://127.0.0.1:")
+
+        // Test 2-step Delete Site flow
+        let before_del = s.sites.len()
+        update_mac_state(mut s, AppMsg.RequestDeleteSelected, mut cmds)
+        assert s.confirm_delete_id.is_some()
+        update_mac_state(mut s, AppMsg.ConfirmDeleteSelected, mut cmds)
+        assert s.sites.len() == before_del
+        std.sys.write_text(job_file(root, s.jobs[0].id, "exit"), "0\n")?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.sites.len() == before_del - 1
+        assert s.confirm_delete_id.is_none()
+
+        // Invoke MCP tools directly from app state, on the first WordPress site
+        update_mac_state(mut s, AppMsg.SelectSite { index: 0 }, mut cmds)
+        update_mac_state(mut s, AppMsg.InvokeMcpTool { tool: "get_site" }, mut cmds)
+        assert s.last_mcp_output.contains("wp-content/themes")
+    }
+}
+
+test "selecting a site in an empty list does nothing" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = initial_mac_state_in("/mem/app-empty")
+        let cmds = ui.Cmds.new<AppMsg>()
+        update_mac_state(mut s, AppMsg.SelectSite { index: 0 }, mut cmds)
+        update_mac_state(mut s, AppMsg.SelectSite { index: 7 }, mut cmds)
+        assert s.selected_idx == 0
+        assert visible_sites(s).is_empty()
+        assert s.theme == "system"
+    }
+}
+
+test "the search matches names and domains, whatever the case" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = initial_mac_state_in("/mem/app-search")
+        let cmds = ui.Cmds.new<AppMsg>()
+        for (name, domain) in [("Billing Portal", "portal.localhost"), ("Agency", "agency.localhost"), ("Shop", "my-bill.localhost")] {
+            update_mac_state(mut s, AppMsg.SetNewName { name: name.clone() }, mut cmds)
+            update_mac_state(mut s, AppMsg.SetNewDomain { domain: domain.clone() }, mut cmds)
+            update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        }
+        assert visible_sites(s) == [0, 1, 2]
+        update_mac_state(mut s, AppMsg.SetSearch { query: "bill" }, mut cmds)
+        assert visible_sites(s) == [0, 2]
+        update_mac_state(mut s, AppMsg.SetSearch { query: " AGENCY " }, mut cmds)
+        assert visible_sites(s) == [1]
+        // Every site here is a WordPress one, but the search is not about stacks
+        update_mac_state(mut s, AppMsg.SetSearch { query: "wordpress" }, mut cmds)
+        assert visible_sites(s).is_empty()
+    }
+}
+
+test "the dot of a site and the job count follow its jobs" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-dots"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        assert site_dot(s, s.sites[0]) == .Stopped
+        update_mac_state(mut s, AppMsg.ToggleStartSelected, mut cmds)
+        assert site_dot(s, s.sites[0]) == .Busy
+        assert running_job_count(s) == 1
+        end_job(root, s.jobs[0].id, "No space left\n", 1)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert site_dot(s, s.sites[0]) == .Failed
+        assert running_job_count(s) == 0
+        s.sites[0].status = "running"
+        assert site_dot(s, s.sites[0]) == .Running
+    }
+}
+
+test "after Start Docker the app keeps looking until Docker is up" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/app-docker-wait"
+        let s = state_with_docker(root)?
+        let cmds = ui.Cmds.new<AppMsg>()
+        s.docker_wait = 2
+        update_mac_state(mut s, AppMsg.RefreshDockerStatus, mut cmds)
+        end_job(root, s.checks[0].id, "", 1)?
+        let before = timers(mut cmds)
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.docker_wait == 1
+        assert timers(mut cmds) == before + 1
+        update_mac_state(mut s, AppMsg.RefreshDockerStatus, mut cmds)
+        end_job(root, s.checks[0].id, "", 1)?
+        update_mac_state(mut s, AppMsg.PollJobs, mut cmds)
+        assert s.docker_wait == 0
+        assert s.status_banner.contains("did not start")
+    }
+}

@@ -1,0 +1,270 @@
+namespace siteforge
+
+fn gallery_names(s: MacAppState, category: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for group in gallery_groups(s) {
+        if group.category == category {
+            for i in group.items {
+                out.push(s.blueprints[i].name.clone())
+            }
+        }
+    }
+    out
+}
+
+fn stack_ids(specs: [StackSpec]) -> Vec<str> {
+    let out: Vec<str> = []
+    for spec in specs {
+        out.push(spec.id.clone())
+    }
+    out
+}
+
+test "the gallery lists every blueprint and stack, and the search narrows both" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = initial_mac_state_in("/mem/new-gallery")
+        let cmds = ui.Cmds.new<AppMsg>()
+        update_mac_state(mut s, AppMsg.SetView { view: .NewSite }, mut cmds)
+        assert s.new_step == .Gallery
+        let shown: u64 = 0
+        let categories: Vec<str> = []
+        for group in gallery_groups(s) {
+            shown += group.items.len()
+            categories.push(group.category.clone())
+        }
+        assert shown == default_blueprints().len()
+        assert categories == ["WordPress", "PHP & Laravel", "Node & Web"]
+        // All but custom, which is the Docker image page, and node, which needs project files
+        assert gallery_stacks(s).len() == stack_specs().len() - 2
+
+        update_mac_state(mut s, AppMsg.SetGallerySearch { query: " VITE " }, mut cmds)
+        let found = gallery_names(s, "Node & Web")
+        assert found.len() == 1
+        assert found[0].contains("Vite")
+        assert stack_ids(gallery_stacks(s).view_of()) == ["vite"]
+        update_mac_state(mut s, AppMsg.SetGallerySearch { query: "no such thing" }, mut cmds)
+        assert gallery_groups(s).is_empty()
+        assert gallery_stacks(s).is_empty()
+    }
+}
+
+test "the form offers only what the stack has" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = initial_mac_state_in("/mem/new-choices")
+        let cmds = ui.Cmds.new<AppMsg>()
+        update_mac_state(mut s, AppMsg.SetNewStack { stack: "ghost" }, mut cmds)
+        assert s.new_step == .Form
+        assert form_stack_spec(s).db_engines == ["mysql"]
+        assert s.new_db_engine == "mysql"
+        assert form_runtime_versions(s).is_empty()
+        assert form_templates(s).is_empty()
+
+        update_mac_state(mut s, AppMsg.SetNewStack { stack: "vite" }, mut cmds)
+        assert form_templates(s) == ["react-ts", "vue-ts", "svelte-ts", "vanilla-ts"]
+        update_mac_state(mut s, AppMsg.SetNewName { name: "Shop Front" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewChoice { key: "template", value: "vue-ts" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewChoice { key: "runtime_version", value: "20" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewChoice { key: "db_engine", value: "mongodb" }, mut cmds)
+        update_mac_state(mut s, AppMsg.ToggleNewService { service: "redis" }, mut cmds)
+        update_mac_state(mut s, AppMsg.ToggleNewSsl, mut cmds)
+        assert s.new_errors.is_empty()
+        update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        assert s.sites.len() == 1
+        let site = s.sites[0]
+        assert site.template == "vue-ts"
+        assert site.runtime_version == "20"
+        assert site.db_engine == "mongodb"
+        assert site.extra_services == ["redis"]
+        assert !site.ssl_enabled && site.mcp_enabled
+        // The new site is selected, and the sheet starts over
+        assert s.selected_idx == 0
+        assert s.view == .Sites
+        assert s.new_step == .Gallery
+        assert s.new_name.is_empty()
+    }
+}
+
+test "every blueprint and every bare stack makes a site through the form without another click" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = initial_mac_state_in("/mem/new-all")
+        let cmds = ui.Cmds.new<AppMsg>()
+        let made: u64 = 0
+        for i in 0..s.blueprints.len() {
+            update_mac_state(mut s, AppMsg.CreateFromBlueprint { bp_index: i }, mut cmds)
+            update_mac_state(mut s, AppMsg.SetNewName { name: "Preset ${i}" }, mut cmds)
+            assert s.new_errors.is_empty()
+            update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+            made += 1
+            assert s.sites.len() == made
+        }
+        for spec in gallery_stacks(s) {
+            update_mac_state(mut s, AppMsg.SetNewStack { stack: spec.id.clone() }, mut cmds)
+            update_mac_state(mut s, AppMsg.SetNewName { name: "Bare ${spec.id}" }, mut cmds)
+            assert s.new_errors.is_empty()
+            update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+            made += 1
+            assert s.sites.len() == made
+        }
+    }
+}
+
+test "a blueprint presets the form, and its services can be switched off" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = initial_mac_state_in("/mem/new-presets")
+        let cmds = ui.Cmds.new<AppMsg>()
+        for i in 0..s.blueprints.len() {
+            if s.blueprints[i].id == "bp-wp-woo" {
+                update_mac_state(mut s, AppMsg.CreateFromBlueprint { bp_index: i }, mut cmds)
+            }
+        }
+        assert form_stack_spec(s).id == "wordpress"
+        update_mac_state(mut s, AppMsg.SetNewName { name: "Shop" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        assert s.sites.len() == 1
+        assert s.sites[0].stack == "wordpress"
+        assert s.sites[0].post_install == ["woo-install"]
+        assert install_note(s, s.sites[0]).is_some()
+
+        for i in 0..s.blueprints.len() {
+            if s.blueprints[i].id == "bp-laravel-saas" {
+                update_mac_state(mut s, AppMsg.CreateFromBlueprint { bp_index: i }, mut cmds)
+            }
+        }
+        assert s.new_services == ["redis"]
+        update_mac_state(mut s, AppMsg.ToggleNewService { service: "redis" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewName { name: "Saas" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        assert s.sites.len() == 2
+        assert s.sites[1].blueprint_id == "bp-laravel-saas"
+        assert s.sites[1].extra_services.is_empty()
+    }
+}
+
+test "the domain follows the name until it is typed, and a bad one keeps Create off" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = initial_mac_state_in("/mem/new-domain")
+        let cmds = ui.Cmds.new<AppMsg>()
+        update_mac_state(mut s, AppMsg.SetNewStack { stack: "static" }, mut cmds)
+        assert form_errors(s, .Name) == ["Site name is required"]
+        assert form_errors(s, .Domain).is_empty()
+        assert form_domain(s) == ""
+        update_mac_state(mut s, AppMsg.SetNewName { name: "My Shop" }, mut cmds)
+        assert s.new_errors.is_empty()
+        assert form_domain(s) == "my-shop.localhost"
+
+        update_mac_state(mut s, AppMsg.SetNewDomain { domain: "My Shop" }, mut cmds)
+        let expected = validate_domain([], "My Shop", "")
+        assert expected.is_some()
+        assert form_errors(s, .Domain) == [expected ?? ""]
+        assert form_errors(s, .Other).is_empty()
+        update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        assert s.sites.is_empty()
+        assert s.new_step == .Form
+
+        // An empty one means the default again
+        update_mac_state(mut s, AppMsg.SetNewDomain { domain: "" }, mut cmds)
+        assert s.new_errors.is_empty()
+        update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        assert s.sites[0].domain == "my-shop.localhost"
+        // The next site with this name gets the next free id
+        update_mac_state(mut s, AppMsg.SetNewStack { stack: "static" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewName { name: "My Shop" }, mut cmds)
+        assert form_domain(s) == "my-shop-2.localhost"
+        update_mac_state(mut s, AppMsg.SetNewDomain { domain: "my-shop.localhost" }, mut cmds)
+        assert form_errors(s, .Domain) == ["Domain my-shop.localhost is already used by my-shop"]
+        update_mac_state(mut s, AppMsg.CancelNewSite, mut cmds)
+        assert s.view == .Sites
+        assert s.new_name.is_empty() && !s.new_domain_typed
+    }
+}
+
+test "a Docker image becomes a blueprint, and then a site" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/new-image"
+        let s = initial_mac_state_in(root)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update_mac_state(mut s, AppMsg.DescribeImage, mut cmds)
+        assert s.new_step == .Image
+        update_mac_state(mut s, AppMsg.SetImageField { key: "name", value: "File Server" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetImageField { key: "command", value: "python -m http.server {port}" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetImageField { key: "ports", value: "8000, api:9000" }, mut cmds)
+        assert image_problems(s.image_form) == ["Docker image is required"]
+        update_mac_state(mut s, AppMsg.SaveImageBlueprint, mut cmds)
+        assert s.new_step == .Image
+        assert s.image_form.problems == ["Docker image is required"]
+        assert load_custom_blueprints(root).0.is_empty()
+
+        update_mac_state(mut s, AppMsg.SetImageField { key: "image", value: "python:3.13-slim" }, mut cmds)
+        update_mac_state(mut s, AppMsg.SaveImageBlueprint, mut cmds)
+        assert s.new_step == .Form
+        assert gallery_names(s, "Custom") == ["File Server"]
+        assert s.new_name == "File Server"
+        assert s.new_errors.is_empty()
+        update_mac_state(mut s, AppMsg.SubmitNewSite, mut cmds)
+        let site = s.sites[0]
+        assert site.image == "python:3.13-slim"
+        assert site.same_port
+        assert site.ports[0].name == "web" && site.ports[0].primary
+        assert site.ports[1].name == "api" && site.ports[1].container_port == 9000
+
+        // The same name again does not overwrite it
+        update_mac_state(mut s, AppMsg.DescribeImage, mut cmds)
+        for (key, value) in [("name", "File server"), ("image", "nginx:alpine"), ("command", "nginx -g 'daemon off;'"), ("ports", "80")] {
+            update_mac_state(mut s, AppMsg.SetImageField { key: key.clone(), value: value.clone() }, mut cmds)
+        }
+        assert !image_blueprint(s.image_form).same_port
+        update_mac_state(mut s, AppMsg.SaveImageBlueprint, mut cmds)
+        assert s.new_step == .Image
+        assert s.image_form.problems[0].contains("exists already")
+        assert load_custom_blueprints(root).0[0].image == "python:3.13-slim"
+    }
+}
+
+test "port lists are read, and bad ones explained" {
+    let base = ImageForm { name: "X", image: "nginx", command: "nginx" }
+    for bad in ["", " , ", "web", "99999999999999999999999", "0", "70000", "a:80, a:81", "mail:80", "80:"] {
+        let f = ImageForm { name: base.name.clone(), image: base.image.clone(), command: base.command.clone(), ports: bad.clone() }
+        assert image_problem(f, "ports").is_some()
+    }
+    let f = ImageForm { name: "X", image: "nginx", command: "nginx", ports: "80,443, debug:9229," }
+    assert image_problem(f, "ports").is_none()
+}
+
+test "a deleted blueprint takes the form back to the gallery" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/new-deleted"
+        assert save_blueprint(root, Blueprint { id: "mine", name: "Mine", stack: "laravel", category: "PHP & Laravel" }, false).0
+        let s = initial_mac_state_in(root)
+        let cmds = ui.Cmds.new<AppMsg>()
+        assert gallery_names(s, "Custom") == ["Mine"]
+        update_mac_state(mut s, AppMsg.CreateFromBlueprint { bp_index: s.blueprints.len() - 1 }, mut cmds)
+        update_mac_state(mut s, AppMsg.SetNewName { name: "Kept" }, mut cmds)
+        assert delete_blueprint(root, "mine")
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        assert s.new_step == .Gallery
+        assert s.new_name == "Kept"
+    }
+}
+
+test "the MCP command names the command line program when the build made one" {
+    provide { std.sys.MemFs } {
+        let app = "/mem/mcp cmd/SiteForge.app/Contents/MacOS/SiteForge"
+        assert mcp_command_for(mcp_program(app)).ends_with("SiteForge.app/Contents/MacOS/SiteForge' mcp")
+        assert write_file("/mem/mcp cmd/bin/siteforge", "x")
+        assert mcp_command_for(mcp_program(app)) == "claude mcp add siteforge -- '/mem/mcp cmd/bin/siteforge' mcp"
+    }
+}
+
+test "a blueprint saved over MCP appears under Custom" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/new-over-mcp"
+        let s = initial_mac_state_in(root)
+        let cmds = ui.Cmds.new<AppMsg>()
+        assert gallery_names(s, "Custom").is_empty()
+        assert !call(root, "create_blueprint", "{\"blueprint\":${DJANGO_BLUEPRINT}}").1
+        update_mac_state(mut s, AppMsg.CheckFiles, mut cmds)
+        assert gallery_names(s, "Custom").len() == 1
+        update_mac_state(mut s, AppMsg.SetGallerySearch { query: "django" }, mut cmds)
+        assert gallery_names(s, "Custom").len() == 1
+    }
+}

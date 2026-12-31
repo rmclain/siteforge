@@ -1,0 +1,153 @@
+namespace siteforge
+
+/// A running shell. It is linear: end_shells or a request has to end it.
+pub struct SiteShell {
+    pub site_id: str
+    session: ui.terminal.LocalSession
+}
+
+/// Reads per request, 64 KB each, so that a flood of output does not hold up the window.
+const SHELL_READS: u64 = 4
+
+fn shell_index(shells: Vec<SiteShell>, site_id: str) -> Option<u64> {
+    for i in 0..shells.len() {
+        if shells[i].site_id == site_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn start_shell(mut shells: Vec<SiteShell>, site_id: str, script: str, size: vt.GridSize) -> TerminalEvent needs { pty.PtySys, std.os.Libc } {
+    try {
+        let session = ui.terminal.LocalSession.spawn("/bin/sh", ["-c", script.clone()], "/", size)?
+        let fd = session.wait_handle().as_raw_fd() ?? -1
+        shells.push(SiteShell { site_id: site_id.clone(), session: move session })
+        .Started { site_id: site_id.clone(), fd: fd }
+    } catch {
+        std.sys.IoError { .. } => .Ended { site_id: site_id.clone(), why: "macOS could not start the shell" }
+    }
+}
+
+fn take_shell(mut shells: Vec<SiteShell>, site_id: str) -> Option<SiteShell> {
+    let .Some(i) = shell_index(shells, site_id) else {
+        return .None
+    }
+    try {
+        .Some(shells.swap_remove(i)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+/// Ends the site's shell, if one runs.
+fn end_shell(mut shells: Vec<SiteShell>, site_id: str) needs { pty.PtySys, std.os.Libc } {
+    let taken = take_shell(mut shells, site_id)
+    if move taken is .Some(shell) {
+        let SiteShell { session, .. } = move shell
+        let _ = session.close()
+    }
+}
+
+fn resize_shell(shell: SiteShell, size: vt.GridSize, pixels: Option<vt.PixelSize>) -> bool needs { pty.PtySys } {
+    try {
+        shell.session.resize(size, pixels)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Whether the shell took it or keeps it for later.
+fn write_shell(mut shell: SiteShell, bytes: [u8]) -> bool needs { pty.PtySys, std.os.Libc } {
+    try {
+        let _ = shell.session.send(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// What the shell has printed, and whether it has ended.
+fn read_shell(mut shell: SiteShell) -> (Vec<u8>, bool) needs { pty.PtySys, std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    let at_end = false
+    try {
+        for _ in 0..SHELL_READS {
+            match shell.session.poll_read(mut out)? {
+                .Ready(_) => {}
+                .Pending => break
+                .Eof => {
+                    at_end = true
+                    break
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            at_end = true
+        }
+    }
+    (out.view_of().to_vec(), at_end)
+}
+
+/// Does what the app's state asked for, and returns what the state has to hear about it.
+pub fn run_shell_requests(mut shells: Vec<SiteShell>, requests: [ShellRequest]) -> Vec<TerminalEvent> needs { pty.PtySys, std.os.Libc } {
+    let news: Vec<TerminalEvent> = []
+    // Starts first: a new shell must not get the number of a descriptor that is closed below, which
+    // the window watched until now
+    for request in requests {
+        if request is .Start { site_id, script, size } {
+            news.push(start_shell(mut shells, site_id, script, size))
+        }
+    }
+    for request in requests {
+        match request {
+            .Start { .. } => {}
+            .Write { site_id, bytes } => {
+                if shell_index(shells, site_id) is .Some(i) {
+                    if !write_shell(mut shells[i], bytes.view_of()) {
+                        end_shell(mut shells, site_id)
+                        news.push(.Ended { site_id: site_id.clone(), why: "The connection to the shell was lost" })
+                    }
+                }
+            }
+            .Resize { site_id, size, pixels } => {
+                if shell_index(shells, site_id) is .Some(i) {
+                    // Only the width is wrong when it fails, until the next resize
+                    let _ = resize_shell(shells[i], size, pixels)
+                }
+            }
+            .Read { site_id } => {
+                if shell_index(shells, site_id) is .Some(i) {
+                    let (bytes, at_end) = read_shell(mut shells[i])
+                    if !bytes.is_empty() {
+                        news.push(.Output { site_id: site_id.clone(), bytes: move bytes })
+                    }
+                    if at_end {
+                        end_shell(mut shells, site_id)
+                        news.push(.Ended { site_id: site_id.clone(), why: "The shell has ended" })
+                    }
+                }
+            }
+            .End { site_id } => end_shell(mut shells, site_id)
+        }
+    }
+    for i in 0..shells.len() {
+        if shells[i].session.has_pending_tx() {
+            // A failure shows in the next read
+            let _ = write_shell(mut shells[i], [])
+            if shells[i].session.has_pending_tx() {
+                news.push(.Unsent)
+            }
+        }
+    }
+    news
+}
+
+pub fn end_shells(move shells: Vec<SiteShell>) needs { pty.PtySys, std.os.Libc } {
+    for shell in move shells {
+        let SiteShell { session, .. } = move shell
+        let _ = session.close()
+    }
+}

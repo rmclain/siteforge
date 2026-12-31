@@ -1,0 +1,277 @@
+namespace siteforge
+
+/// The app on the From GitHub page, with gh on the Mac.
+fn github_state(root: str) -> MacAppState needs { std.tasks.Tasks, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    assert write_file("/opt/homebrew/bin/gh", "")
+    let s = initial_mac_state_in(root)
+    let cmds = ui.Cmds.new<AppMsg>()
+    update_mac_state(mut s, github_msg(GithubMsg.Open), mut cmds)
+    s
+}
+
+fn send_msg(mut s: MacAppState, move msg: AppMsg) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let cmds = ui.Cmds.new<AppMsg>()
+    update_mac_state(mut s, move msg, mut cmds)
+}
+
+/// Ends the running check of this kind with `log` as its output, and lets the app see it.
+fn end_check(mut s: MacAppState, kind: str, log: str) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    assert github_check_running(s, kind)
+    for check in s.checks {
+        if check.kind == kind {
+            end_job(s.workspace_root, check.id, log, 0)?
+        }
+    }
+    send_msg(mut s, AppMsg.PollJobs)
+}
+
+/// Chooses acme/shop, and puts `files` where the clone would.
+fn begin_shop(mut s: MacAppState, files: [(str, str)]) -> str needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    send_msg(mut s, github_msg(GithubMsg.Import { repo: "https://github.com/acme/shop" }))
+    assert !s.github.clone_job.is_empty() && s.github.cloning == "acme/shop"
+    let id = s.github.import_id.clone()
+    write_all_files(import_checkout(s.workspace_root, id), files)
+    assert write_file("${import_checkout(s.workspace_root, id)}/.git/HEAD", "ref: refs/heads/trunk\n")
+    id
+}
+
+fn end_clone(mut s: MacAppState, job: str) needs { ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    end_job(s.workspace_root, job, "Receiving objects: 100%\nCloned acme/shop\n", 0)?
+    send_msg(mut s, AppMsg.PollJobs)
+}
+
+const NEXT_APP: str = "{\"dependencies\":{\"next\":\"15.1.0\"},\"scripts\":{\"dev\":\"next dev\"}}"
+const NO_LOGIN: str = "{\"hosts\":{}}\n"
+const LOGIN: str = "{\"hosts\":{\"github.com\":[{\"state\":\"success\",\"login\":\"octo\"}]}}\n"
+const REPOS: str = "{\"full_name\":\"acme/old\",\"language\":\"PHP\",\"pushed_at\":\"2026-12-30T00:00:00Z\",\"archived\":true}\n{\"full_name\":\"acme/shop\",\"language\":\"TypeScript\",\"pushed_at\":\"2026-12-01T00:00:00Z\",\"private\":true}\n{\"full_name\":\"acme/docs\",\"description\":\"The shop's manual\",\"pushed_at\":\"2025-12-01T00:00:00Z\"}\n"
+
+test "Connect shows the code, and the repositories load once the login is there" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = github_state("/mem/ui-gh-connect")
+        assert s.new_step == .Github && s.view == .NewSite
+        end_check(mut s, "github-account", NO_LOGIN)?
+        assert s.github.account is .Some(account) && account.installed && !account.connected
+        assert s.checks.is_empty()
+
+        send_msg(mut s, github_msg(GithubMsg.Connect))
+        send_msg(mut s, github_msg(GithubMsg.Connect))
+        assert s.jobs.len() == 1 && s.github.connect_job == s.jobs[0].id
+        assert write_file(job_file(s.workspace_root, s.github.connect_job, "log"), "! One-time code (1A2B-C3D4) copied to clipboard\n")
+        send_msg(mut s, AppMsg.PollJobs)
+        assert s.github.connect_code == "1A2B-C3D4"
+
+        end_job(s.workspace_root, s.github.connect_job, "Connected to GitHub as octo\n", 0)?
+        send_msg(mut s, AppMsg.PollJobs)
+        assert s.github.connect_job.is_empty() && s.github.connect_code.is_empty()
+        end_check(mut s, "github-account", LOGIN)?
+        end_check(mut s, "github-repos", REPOS)?
+        assert s.github.repos.len() == 3
+        // Archived ones come last, whenever they were pushed
+        assert s.github.repos[0].full_name == "acme/shop" && s.github.repos[2].full_name == "acme/old"
+        assert shown_repos(s.github) == [0, 1, 2]
+        send_msg(mut s, github_msg(GithubMsg.SetQuery { query: " SHOP " }))
+        assert shown_repos(s.github) == [0, 1]
+        send_msg(mut s, github_msg(GithubMsg.SetQuery { query: "typescript" }))
+        assert shown_repos(s.github) == [0]
+        // The account outlives the sheet, the search does not
+        send_msg(mut s, AppMsg.CancelNewSite)
+        assert s.github.repos.len() == 3 && s.github.query.is_empty()
+    }
+}
+
+test "a login that fails says why, and one can try again" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = github_state("/mem/ui-gh-refused")
+        end_check(mut s, "github-account", NO_LOGIN)?
+        send_msg(mut s, github_msg(GithubMsg.Connect))
+        end_job(s.workspace_root, s.github.connect_job, "The code has expired\n", 1)?
+        send_msg(mut s, AppMsg.PollJobs)
+        assert s.github.connect_job.is_empty() && s.github.problem == "The code has expired"
+        send_msg(mut s, github_msg(GithubMsg.Connect))
+        assert !s.github.connect_job.is_empty() && s.github.problem.is_empty()
+    }
+}
+
+test "without gh the page says how to get it, and an address still works" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = github_state("/mem/ui-gh-none")
+        std.sys.Fs.remove("/opt/homebrew/bin/gh")?
+        s.checks = []
+        send_msg(mut s, github_msg(GithubMsg.Open))
+        assert s.github.account is .Some(account) && !account.installed
+        send_msg(mut s, github_msg(GithubMsg.Import { repo: "not a repo" }))
+        assert s.github.clone_job.is_empty() && s.github.problem.contains("not a GitHub repository")
+        let _ = begin_shop(mut s, [("index.html", "hi")])
+        assert s.github.problem.is_empty()
+    }
+}
+
+test "a clone with one project lands on the form, and Create makes its site" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = github_state("/mem/ui-gh-one")
+        let id = begin_shop(mut s, [("package.json", NEXT_APP)])
+        let job = s.github.clone_job.clone()
+        assert write_file(job_file(s.workspace_root, job, "log"), "Cloning acme/shop\nReceiving objects:  40%\n")
+        send_msg(mut s, AppMsg.PollJobs)
+        assert s.github.progress == "Receiving objects:  40%"
+        end_clone(mut s, job)?
+        assert s.new_step == .Form && s.new_name == "shop"
+        assert form_stack_spec(s).id == "nextjs" && s.new_errors.is_empty()
+        assert !form_has_app_version(s)
+
+        // Blueprint files that change have nothing to do with it
+        let (_saved, refused) = save_blueprint(s.workspace_root, django_blueprint(), false)
+        assert refused.is_empty()
+        send_msg(mut s, AppMsg.CheckFiles)
+        assert s.new_step == .Form && form_stack_spec(s).id == "nextjs"
+
+        send_msg(mut s, AppMsg.SetNewName { name: "My Shop" })
+        send_msg(mut s, AppMsg.SetNewChoice { key: "runtime_version", value: "20" })
+        send_msg(mut s, AppMsg.SetNewChoice { key: "db_engine", value: "mongodb" })
+        send_msg(mut s, AppMsg.SubmitNewSite)
+        assert s.sites.len() == 1 && s.view == .Sites && s.new_step == .Gallery
+        let site = s.sites[0].clone()
+        assert site.name == "My Shop" && site.runtime_version == "20" && site.db_engine == "mongodb"
+        assert site.repo is .Some(repo) && repo.full_name == "acme/shop" && repo.branch == "trunk"
+        assert delete_warning(site).contains("acme/shop") && delete_warning(site).contains("not pushed")
+        assert path_exists("${s.workspace_root}/${site.id}/app/package.json")
+        assert !path_exists(import_dir(s.workspace_root, id))
+        assert s.github.import.is_none() && s.github.project.is_none()
+        assert load_or_init_sites(s.workspace_root).len() == 1
+    }
+}
+
+test "the services of a repository can be switched off" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = github_state("/mem/ui-gh-services")
+        let _ = begin_shop(mut s, [("package.json", NEXT_APP)])
+        let job = s.github.clone_job.clone()
+        end_clone(mut s, job)?
+        if s.github.project is .Some(project) {
+            let with_redis = project.clone()
+            with_redis.blueprint.extra_services = ["redis"]
+            open_import_form(mut s, with_redis)
+        }
+        assert s.new_services == ["redis"]
+        send_msg(mut s, AppMsg.ToggleNewService { service: "redis" })
+        send_msg(mut s, AppMsg.SubmitNewSite)
+        assert s.sites.len() == 1 && s.sites[0].extra_services.is_empty()
+    }
+}
+
+test "of several projects the person chooses one, and can go back to choose another" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let c = Clicked { state: github_state("/mem/ui-gh-two"), sent: [] }
+        let id = begin_shop(mut c.state, [("one/package.json", NEXT_APP), ("two/package.json", NEXT_APP)])
+        let job = c.state.github.clone_job.clone()
+        end_clone(mut c.state, job)?
+        assert c.state.new_step == .Github
+        assert c.state.github.import is .Some(import) && import.projects.len() == 2
+        // The first card
+        let w = ui.Scene.open<AppMsg>(2048, 1160.0, 740.0)
+        w.prefer(.Instant)
+        click_at(mut w, mut c, 500.0, 180.0)
+        assert c.state.new_step == .Form
+        assert c.state.github.project is .Some(first) && first.subdir == "one"
+        send_msg(mut c.state, AppMsg.BackToGallery)
+        assert c.state.new_step == .Github && c.state.github.project.is_none()
+        send_msg(mut c.state, github_msg(GithubMsg.ChooseProject { index: 1 }))
+        assert c.state.github.project is .Some(second) && second.subdir == "two"
+        // Back twice gives the repository up, but stays on the page
+        send_msg(mut c.state, AppMsg.BackToGallery)
+        send_msg(mut c.state, AppMsg.BackToGallery)
+        assert c.state.new_step == .Github && c.state.github.import.is_none()
+        assert c.state.new_name.is_empty() && !path_exists(import_dir(c.state.workspace_root, id))
+        send_msg(mut c.state, AppMsg.BackToGallery)
+        assert c.state.new_step == .Gallery
+    }
+}
+
+test "a project that nothing recognises is described by hand" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let c = Clicked { state: github_state("/mem/ui-gh-unknown"), sent: [] }
+        let _ = begin_shop(mut c.state, [("main.zig", "")])
+        let job = c.state.github.clone_job.clone()
+        end_clone(mut c.state, job)?
+        assert c.state.new_step == .Github
+        assert c.state.github.import is .Some(import) && import.projects.is_empty()
+        // Describe It Yourself
+        let w = ui.Scene.open<AppMsg>(2048, 1160.0, 740.0)
+        w.prefer(.Instant)
+        click_at(mut w, mut c, 310.0, 212.0)
+        assert c.state.new_step == .Image
+        for (key, value) in [("name", "Zig"), ("image", "debian:12-slim"), ("command", "./serve {port}"), ("ports", "8000")] {
+            send_msg(mut c.state, AppMsg.SetImageField { key: key.clone(), value: value.clone() })
+        }
+        send_msg(mut c.state, AppMsg.SaveImageBlueprint)
+        assert c.state.new_step == .Form && c.state.new_name == "shop"
+        send_msg(mut c.state, AppMsg.SubmitNewSite)
+        assert c.state.sites.len() == 1
+        assert c.state.sites[0].image == "debian:12-slim" && c.state.sites[0].repo.is_some()
+        assert path_exists("${c.state.workspace_root}/shop/app/main.zig")
+    }
+}
+
+test "a clone that ends after Cancel changes nothing" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = github_state("/mem/ui-gh-cancel")
+        let root = s.workspace_root.clone()
+        let id = begin_shop(mut s, [("package.json", NEXT_APP)])
+        let job = s.github.clone_job.clone()
+        send_msg(mut s, AppMsg.CancelNewSite)
+        assert !path_exists(import_dir(root, id))
+        // The person is already filling in another site
+        send_msg(mut s, AppMsg.SetNewStack { stack: "vite" })
+        send_msg(mut s, AppMsg.SetNewName { name: "Other" })
+        send_msg(mut s, AppMsg.SetView { view: .NewSite })
+        // What git still wrote goes, too
+        assert write_file("${import_checkout(root, id)}/package.json", NEXT_APP)
+        end_clone(mut s, job)?
+        assert s.new_step == .Form && s.new_name == "Other" && form_stack_spec(s).id == "vite"
+        assert s.github.import.is_none() && s.github.left_clones.is_empty() && s.toast.is_none()
+        assert !path_exists(import_dir(root, id))
+    }
+}
+
+test "a clone that ends while the sheet is closed waits on the page" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = github_state("/mem/ui-gh-closed")
+        let _ = begin_shop(mut s, [("package.json", NEXT_APP)])
+        let job = s.github.clone_job.clone()
+        send_msg(mut s, AppMsg.SetView { view: .Sites })
+        end_clone(mut s, job)?
+        assert s.view == .Sites && s.new_step == .Github && s.github.project.is_none()
+        assert s.github.import is .Some(import) && import.projects.len() == 1
+    }
+}
+
+test "a clone that fails says why, and one of another process is left alone" {
+    provide { std.tasks.PoolTasks, ui.desktop.Host.Memory, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = github_state("/mem/ui-gh-fail")
+        let root = s.workspace_root.clone()
+        let id = begin_shop(mut s, [])
+        // The CLI clones, too
+        let (other_id, other) = begin_repo_clone(root, "acme/shop", "")
+        write_all_files(import_checkout(root, other_id), [("package.json", NEXT_APP)])
+        if other.job is .Some(job) {
+            end_clone(mut s, job.id)?
+        }
+        assert s.github.import_id == id && s.new_step == .Github
+        assert path_exists(import_checkout(root, other_id))
+
+        end_job(root, s.github.clone_job, "GitHub shows no public repository acme/shop\n", 1)?
+        send_msg(mut s, AppMsg.PollJobs)
+        assert s.github.problem == "GitHub shows no public repository acme/shop"
+        assert s.github.clone_job.is_empty() && s.github.import.is_none()
+        assert !path_exists(import_dir(root, id))
+    }
+}
+
+test "the age of a push is in words" {
+    let now: u64 = 1798588800
+    assert age_text("2026-12-30T00:00:00Z", now) == "just now"
+    assert age_text("2026-12-29T22:59:00Z", now) == "1 hour ago"
+    assert age_text("2026-12-27T00:00:00Z", now) == "3 days ago"
+    assert age_text("2024-10-01T00:00:00Z", now) == "2 years ago"
+    assert age_text("", now).is_empty()
+}

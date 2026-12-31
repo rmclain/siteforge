@@ -1,0 +1,456 @@
+namespace siteforge
+
+fn is_php_stack(site: Site) -> bool {
+    site.stack == "laravel" || site.stack == "symfony"
+}
+
+/// Whether the site has a Laravel or Symfony app that commands can run in.
+fn has_php_app(site: Site) -> bool {
+    is_php_stack(site) && site.installed
+}
+
+/// The framework's command line tool, as run in /app.
+fn framework_tool(site: Site) -> str {
+    if site.stack == "laravel" { "php artisan" } else { "php bin/console" }
+}
+
+/// The actions only Laravel and Symfony sites have.
+fn php_actions(site: Site) -> Vec<ServiceAction> {
+    let .Some(spec) = stack_spec(site.stack) else {
+        return []
+    }
+    let group = spec.label.clone()
+    let is_laravel = site.stack == "laravel"
+    let actions: Vec<ServiceAction> = []
+    if !site.installed || setup_is_due(site) {
+        actions.push(ServiceAction { id: "php-install", label: "Install ${spec.label}", group: group.clone(), description: "Creates the ${spec.label} app with Composer, sets up its database and runs the blueprint's steps. SiteForge does this by itself after the first start; use it to try again.", needs_running: true })
+    }
+    actions.push(php_version_action(site, spec))
+    actions.push(ServiceAction {
+        id: "set-db-engine"
+        label: "Change database"
+        group: group.clone()
+        description: "Rebuilds the site on another database engine, with empty tables the first time. The data is not moved: it stays with the old engine, and is back when you change back. A stopped site is started."
+        destructive: true
+        params: [choice_param("engine", "Database", spec.db_engines.clone(), site.db_engine)]
+    })
+    let (tool_id, tool_label, example) = if is_laravel { ("artisan", "Run Artisan", "route:list") } else { ("console", "Run Symfony console", "debug:router") }
+    actions.push(ServiceAction {
+        id: tool_id
+        label: tool_label
+        group: group.clone()
+        description: "Runs a ${framework_tool(site)} command, such as: ${example}"
+        needs_running: true
+        params: [ActionParam { key: "args", label: "Command", kind: "text" }]
+    })
+    actions.push(ServiceAction { id: "migrate", label: "Run migrations", group: group.clone(), description: "Runs the app's new database migrations.", needs_running: true })
+    if is_laravel {
+        actions.push(ServiceAction { id: "migrate-fresh", label: "Rebuild database tables", group: group.clone(), description: "Drops every table, with all data, and runs all migrations again.", needs_running: true, destructive: true })
+    }
+    actions.push(ServiceAction { id: "cache-clear", label: "Clear caches", group: group.clone(), description: "Runs ${framework_tool(site)} ${cache_command(site)}.", needs_running: true })
+    if is_laravel {
+        actions.push(ServiceAction {
+            id: "queue-worker"
+            label: "Queue worker"
+            group: group.clone()
+            description: "Adds or removes a container that runs php artisan queue:work, and rebuilds the site. A stopped site is started."
+            params: [choice_param("mode", "Queue worker", ["on", "off"], if site.queue_worker { "on" } else { "off" })]
+        })
+    }
+    actions.push(ServiceAction {
+        id: "composer"
+        label: "Run Composer"
+        group: group.clone()
+        description: "Runs a Composer command, such as: require vendor/package"
+        needs_running: true
+        params: [ActionParam { key: "args", label: "Command", kind: "text" }]
+    })
+    actions.push(xdebug_action(site, spec))
+    actions
+}
+
+fn cache_command(site: Site) -> str {
+    if site.stack == "laravel" { "optimize:clear" } else { "cache:clear" }
+}
+
+/// Doctrine is not in every Symfony app, and a new one has no migrations yet.
+fn migrate_command(site: Site) -> str {
+    if site.stack == "laravel" {
+        "php artisan migrate --force"
+    } else {
+        "if [ -d vendor/doctrine/doctrine-migrations-bundle ]; then php bin/console doctrine:migrations:migrate -n --allow-no-migration; else echo 'Doctrine migrations are not installed in this app'; fi"
+    }
+}
+
+/// `value` as it stands in a .env file.
+fn env_value(value: str) -> str {
+    if value.is_empty() || shell_quote(value) == value {
+        return value.clone()
+    }
+    let out = value.clone()
+    for special in ["\\", "\"", "$$"] {
+        out = std.text.join(out.split(special), "\\${special}")
+    }
+    "\"${out}\""
+}
+
+/// Sets `updates` in the text of a .env file and keeps all other lines. A key that is only there
+/// as a comment, such as `# DB_HOST=127.0.0.1`, gets its value in that place.
+pub fn merge_env(existing: str, updates: [ActionArg]) -> str {
+    let lines: Vec<str> = []
+    for line in existing.lines() {
+        lines.push(line.clone())
+    }
+    for u in updates {
+        let line = "${u.key}=${env_value(u.value)}"
+        let kept: Vec<str> = []
+        let done = false
+        for old in lines {
+            let text = old.trim()
+            if text.starts_with("${u.key}=") || text.starts_with("export ${u.key}=") {
+                // Of two lines for a key only one would count
+                if !done {
+                    kept.push(line.clone())
+                }
+                done = true
+            } else {
+                kept.push(old.clone())
+            }
+        }
+        if !done {
+            for i in 0..kept.len() {
+                let text = kept[i].trim()
+                if !done && (text.starts_with("# ${u.key}=") || text.starts_with("#${u.key}=")) {
+                    kept[i] = line.clone()
+                    done = true
+                }
+            }
+        }
+        if !done {
+            kept.push(line)
+        }
+        lines = move kept
+    }
+    if lines.is_empty() { "" } else { "${std.text.join(lines, "\n")}\n" }
+}
+
+/// Puts the values of .siteforge/app.env that belong in app/.env there. True when there is no
+/// app/.env to change, and for a cloned repository: its .env could be a link to a file elsewhere on
+/// the Mac, and the values of .siteforge/app.env win over it in the containers.
+fn update_app_env(root_dir: str, site: Site) -> bool needs { std.sys.Fs } {
+    if site.repo.is_some() {
+        return true
+    }
+    let path = std.path.join(compute_site_layout(root_dir, site).site_root, "app/.env")
+    if !path_exists(path) {
+        return true
+    }
+    let .Some(old) = read_file(path) else {
+        return false
+    }
+    let updates: Vec<ActionArg> = []
+    for v in php_app_vars(site, load_settings(root_dir).router_mode) {
+        if v.key.starts_with("DB_") || v.key.starts_with("MAIL_") || v.key.starts_with("REDIS_") || v.key == "APP_URL" {
+            updates.push(v.clone())
+        }
+    }
+    write_file(path, merge_env(old, updates.view_of()))
+}
+
+/// Shell line that defines `app`, which runs the shell command $1 in the site's app container.
+fn app_function() -> str {
+    "app() { compose exec -T -e COMPOSER_ALLOW_SUPERUSER=1 -e COMPOSER_NO_INTERACTION=1 -e SITEFORGE_SECRET app sh -c \"$$1\"; }\n"
+}
+
+/// Shell lines for after a change of the PHP version: Composer picked the packages for the old one.
+fn php_packages_check(site: Site) -> str {
+    let out = app_function()
+    out.push("app 'php -r \"require \\\"vendor/autoload.php\\\";\"' || give_up \"$$name runs on PHP ${site.runtime_version} now, but its packages need another version. Run Composer with: update\"\n")
+    out.push("say \"$$name runs on PHP ${site.runtime_version} now\"\n")
+    out
+}
+
+/// Exists while the app in the site's folder is one that SiteForge is still setting up.
+fn new_app_marker(root_dir: str, site: Site) -> str {
+    std.path.join(compute_site_layout(root_dir, site).site_root, ".siteforge/new-app")
+}
+
+/// Runs in the container: creates the app outside /app, because Composer wants an empty folder
+/// and /app has the starter page. composer.json goes in last, as the sign that all is there.
+fn create_app_command(site: Site) -> str {
+    let steps = site.scaffold.clone()
+    // A site from before the catalog has no steps of its own
+    if steps.is_empty() && stack_spec(site.stack) is .Some(spec) {
+        steps = spec.scaffold.clone()
+    }
+    let out = "set -e\nrm -rf /tmp/siteforge-new\nmkdir /tmp/siteforge-new\ncd /tmp/siteforge-new\n"
+    for step in steps {
+        out.push("${fill_command(step, site)}\n")
+    }
+    out.push("rm -rf var/cache\nmv composer.json /tmp/siteforge-composer.json\ncp -dR --preserve=mode . /app/\nmv /tmp/siteforge-composer.json /app/composer.json\n")
+    out
+}
+
+/// Label and command of a blueprint step, which can run again after a failure further on.
+fn post_install_step(site: Site, step: str) -> Option<(str, str)> {
+    if site.stack == "laravel" && step == "filament-user" {
+        let email = shell_quote(site.admin_email)
+        let out = "set -e\ncomposer require filament/filament\n"
+        out.push("[ -f app/Providers/Filament/AdminPanelProvider.php ] || php artisan filament:install --panels -n\n")
+        out.push("SITEFORGE_EMAIL=${email} php artisan tinker --execute='echo App\\Models\\User::where(\"email\", getenv(\"SITEFORGE_EMAIL\"))->exists() ? \"user-found\" : \"no-user\";' | grep -q user-found || ")
+        out.push("php artisan make:filament-user -n --name=${shell_quote(site.admin_user)} --email=${email} --password=\"$$SITEFORGE_SECRET\"\n")
+        return .Some(("the Filament panel with the login ${site.admin_email}", out))
+    }
+    if site.stack == "laravel" && step == "inertia-react" {
+        return .Some(("Inertia and React", "set -e\ncomposer require laravel/breeze --dev\nphp artisan breeze:install react -n\nphp artisan migrate --force\n"))
+    }
+    if site.stack == "symfony" && step == "mercure-ready" {
+        return .Some(("Mercure", "composer require mercure"))
+    }
+    if site.stack == "symfony" && step == "api-platform" {
+        return .Some(("API Platform", "composer require api"))
+    }
+    .None
+}
+
+/// Runs in the container: gives a cloned Laravel app its .env and an app key, when they are missing.
+/// key:generate only fills in an APP_KEY line that is there and empty.
+fn laravel_env_command() -> str {
+    let out = "set -e\n[ -e .env ] || [ -L .env ] || { if [ -f .env.example ]; then cp .env.example .env; else : > .env; fi; }\n"
+    out.push("grep -Eq \"^APP_KEY=[\\\"']?[^\\\"'#[:space:]]\" .env && exit 0\n")
+    out.push("if grep -q '^APP_KEY=' .env; then sed -i 's/^APP_KEY=.*/APP_KEY=/' .env; else printf '\\nAPP_KEY=\\n' >> .env; fi\n")
+    out.push("php artisan key:generate --force")
+    out
+}
+
+/// Shell line that defines `with_node`, which runs the shell command $1 in a one-off container of
+/// the site's setup service, with both PHP and Node. Like all of a job, it gets no input, so a
+/// Composer script that asks something takes its defaults.
+fn with_node_function() -> str {
+    "with_node() { compose --profile tools run --rm --no-deps -T -e COMPOSER_ALLOW_SUPERUSER=1 -e COMPOSER_NO_INTERACTION=1 setup sh -c \"$$1\"; }\n"
+}
+
+/// Shell lines that set up the app of a cloned repository, which is in the folder already. Every
+/// step can run again after a failure further on.
+fn repo_php_lines(root_dir: str, site: Site, repo: SiteRepo, label: str) -> str needs { std.sys.Fs } {
+    let site_root = std.path.join(root_dir, site.id)
+    let again = "Run Install ${label} to try again"
+    let project = repo_join(repo.folder, repo.subdir)
+    let out = ""
+    out.push(composer_verb_lines(site, std.path.join(site_root, project)))
+    let install = "app ${new_code_command(site, "'composer install'")}"
+    if repo_text(site_root, repo_join(project, "package.json")).is_some() {
+        let pm = detect_package_manager(std.path.join(site_root, project))
+        out.push(with_node_function())
+        out.push("say \"Preparing PHP and Node for the setup of $$name\"\n")
+        out.push("compose --profile tools build setup || give_up \"Could not build the image that sets up $$name. ${again}\"\n")
+        install = "with_node ${new_code_command(site, shell_quote("${pm_setup(pm)} && composer install"))}"
+    }
+    out.push("say \"Installing the Composer packages of $$name\"\n")
+    out.push("${install} || give_up \"Could not install the Composer packages of $$name. ${again}\"\n")
+    if site.stack == "laravel" {
+        out.push("app ${shell_quote(laravel_env_command())} || give_up \"The packages of $$name are installed, but its .env and app key could not be made. ${again}\"\n")
+        out.push("app '[ -e public/storage ] || [ -L public/storage ] || php artisan storage:link' || give_up \"The packages of $$name are installed, but the link public/storage could not be made. ${again}\"\n")
+    }
+    out.push("say \"Running the database migrations of $$name\"\n")
+    out.push("app ${shell_quote(migrate_command(site))} || give_up \"The packages of $$name are installed, but its database migrations failed. ${again}\"\n")
+    let build = asset_build_steps(site_root, project)
+    if !build.is_empty() {
+        out.push("say \"Building the assets of $$name\"\n")
+        out.push("with_node ${shell_quote(in_folder(repo.subdir, build))} || give_up \"The packages and the database of $$name are ready, but its assets could not be built. ${again}\"\n")
+    }
+    out.push("done=\"Set up the ${label} app of $$name\"\n")
+    if site.stack == "symfony" {
+        // Such an app answers, but every page that reads the database fails
+        out.push("if app '[ -d vendor/doctrine/orm ] && [ ! -d vendor/doctrine/doctrine-migrations-bundle ]'; then\n")
+        out.push("  done=\"$$done. It has no database migrations: if its tables are missing, run console doctrine:schema:create\"\nfi\n")
+    }
+    let seeders = repo_names(site_root, repo_join(repo.folder, repo_join(repo.subdir, "database/seeders")), std.sys.FileKind.File)
+    if site.stack == "laravel" && !seeders.is_empty() {
+        out.push("done=\"$$done. Its seeders did not run: to fill the database with their data, run artisan db:seed\"\n")
+    }
+    out.push("say \"$$done\"\n")
+    out
+}
+
+/// Creates the app, unless the folder already has one, and sets it up.
+fn php_install_script(root_dir: str, site: Site) -> str needs { std.sys.Fs } {
+    let label = component_label(site.stack)
+    if stack_spec(site.stack) is .Some(spec) {
+        label = spec.label.clone()
+    }
+    let folder = std.path.join(compute_site_layout(root_dir, site).site_root, "app")
+    let secret = shell_quote(secret_file(root_dir, site))
+    let out = site_script_head(root_dir, site)
+    out.push(app_function())
+    out.push("SITEFORGE_SECRET=\nif [ -f ${secret} ]; then SITEFORGE_SECRET=$$(cat ${secret}); rm -f ${secret}; fi\nexport SITEFORGE_SECRET\n")
+    if site.repo is .Some(repo) {
+        out.push(repo_php_lines(root_dir, site, repo, label))
+        return out
+    }
+    out.push("folder=${shell_quote(folder)}\nmarker=${shell_quote(new_app_marker(root_dir, site))}\n")
+    out.push("if [ -f \"$$folder/composer.json\" ] && [ ! -f \"$$marker\" ]; then\n")
+    out.push("  [ -d \"$$folder/vendor\" ] || app 'composer install' || give_up \"Could not install the Composer packages of $$name\"\n")
+    out.push("  say \"$$name already has an app in its folder, so SiteForge did not create one\"\n  exit 0\nfi\n")
+    out.push("if [ ! -f \"$$folder/composer.json\" ]; then\n")
+    out.push("  if [ ! -f \"$$marker\" ]; then\n")
+    out.push("    starter=\n    grep -qs '^// SiteForge ${site.stack} container for ' \"$$folder/public/index.php\" && starter=\"$$folder/public/index.php\"\n")
+    out.push("    other=$$(find \"$$folder\" -type f ! -name .DS_Store ! -path \"$$starter\" | head -n 1)\n")
+    out.push("    [ -z \"$$other\" ] || give_up \"The app folder of $$name has files but no composer.json, such as $$other. Move them away, then run Install ${label}\"\n")
+    out.push("    : > \"$$marker\" || give_up \"Could not write into the folder of $$name\"\n  fi\n")
+    out.push("  app ${shell_quote(create_app_command(site))} || give_up \"Could not create the ${label} app of $$name\"\nfi\n")
+    if site.stack == "laravel" {
+        out.push("app ${shell_quote("[ -f .env ] || cp .env.example .env; grep -q '^APP_KEY=.' .env || php artisan key:generate --force")} || give_up \"Could not make the app key of $$name\"\n")
+    }
+    out.push("app ${shell_quote(migrate_command(site))} || give_up \"${label} is there, but its database migrations failed on $$name. Run Install ${label} to try again\"\n")
+    out.push("done=\"Installed ${label} on $$name\"\n")
+    for step in site.post_install {
+        let .Some((about, command)) = post_install_step(site, step) else {
+            out.push("done=\"$$done. Skipped \"${shell_quote(step)}\": SiteForge has no such step\"\n")
+            continue
+        }
+        let failed = "|| give_up \"${label} is installed on $$name, but \"${shell_quote(about)}\" could not be set up. Run Install ${label} to try again\"\n"
+        out.push("app ${shell_quote(command)} ${failed}")
+        if step == "inertia-react" {
+            // The PHP image has no Node, and without a build the pages have no scripts
+            out.push("docker run --rm --init -v \"$$folder\":/app -w /app node:22-bookworm-slim sh -c 'npm install && npm run build' ${failed}")
+        }
+        out.push("done=\"$$done. Set up \"${shell_quote(about)}\n")
+    }
+    out.push("say \"$$done\"\n")
+    out
+}
+
+fn begin_php_install(root_dir: str, site: Site) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if php_problem(root_dir, site) is .Some(problem) {
+        return refused(problem)
+    }
+    if site.post_install.contains("filament-user") && (site.admin_password.is_empty() || !write_file(secret_file(root_dir, site), site.admin_password)) {
+        return refused("Could not prepare the admin password of ${site.name}")
+    }
+    job_outcome(root_dir, site, "php-install", php_install_script(root_dir, site), "Installing the app of ${site.name}. This takes a few minutes...")
+}
+
+/// Why commands cannot run in the site's app container, if so.
+fn php_problem(root_dir: str, site: Site) -> Option<str> needs { std.sys.Fs } {
+    if resolve_docker_bin().is_none() {
+        return .Some("Docker is not installed — install Docker Desktop to run real containers")
+    }
+    if plan_for_site(root_dir, site) is .Replace {
+        .None
+    } else {
+        .Some("${site.name} runs on an old compose file without Composer. Restart the site to replace it; if it cannot be replaced, the message says why.")
+    }
+}
+
+/// See settle_site_job.
+fn settle_php_job(root_dir: str, mut site: Site, job: Job) -> Option<str> needs { std.sys.Fs } {
+    if job.kind != "php-install" || (job.status != "ok" && job.status != "failed") {
+        return .None
+    }
+    remove_file(secret_file(root_dir, site))
+    if job.status != "ok" || site.installed {
+        return .None
+    }
+    site.installed = true
+    let marker = new_app_marker(root_dir, site)
+    if !path_exists(marker) {
+        // The person's own app, with its own .env
+        return .None
+    }
+    remove_file(marker)
+    if update_app_env(root_dir, site) {
+        .None
+    } else {
+        .Some("${job.message}. SiteForge could not write the database settings into app/.env; the containers have them all the same")
+    }
+}
+
+/// `typed`, which may start with the tool's name or not, as a full command for `tool`.
+fn typed_command(tool: str, typed: str) -> str {
+    let rest = typed.trim().clone()
+    for word in tool.split(" ") {
+        if rest.starts_with("${word} ") {
+            rest = rest[word.len()..rest.len()].trim().clone()
+        }
+    }
+    "${tool} ${rest}"
+}
+
+/// Script that runs one command in the app container and then says `message`.
+fn php_command_script(root_dir: str, site: Site, command: str, message: str) -> str {
+    let out = site_script_head(root_dir, site)
+    out.push(app_function())
+    out.push("app ${shell_quote(command)}\ncode=$$?\n")
+    out.push("[ $$code -eq 0 ] || { say \"The command failed with exit code $$code\"; exit $$code; }\nsay ${shell_quote(message)}\n")
+    out
+}
+
+fn set_db_engine(root_dir: str, mut site: Site, engine: str) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let label = component_label(engine)
+    if engine == site.db_engine {
+        return ActionOutcome { ok: true, message: "${site.name} already uses ${label}" }
+    }
+    let old = component_label(site.db_engine)
+    let changed = site.clone()
+    changed.db_engine = engine.clone()
+    changed.db_version = db_engine_version(engine)
+    let after = ""
+    if site.installed {
+        after = app_function()
+        after.push("app ${shell_quote(migrate_command(site))} || give_up \"$$name uses ${label} now, but its migrations failed. Run migrations to try again\"\n")
+        after.push("say \"$$name uses ${label} now. The data in ${old} was not moved\"\n")
+    }
+    let out = rebuild_with(root_dir, mut site, changed, after, "Changing ${site.name} to ${label}. The data in ${old} is not moved...")
+    if out.site_changed && !update_app_env(root_dir, site) {
+        out.message = "${out.message} SiteForge could not write the new settings into app/.env"
+    }
+    out
+}
+
+/// Runs one of php_actions, or returns .None when `action` is not one of them.
+fn run_php_action(root_dir: str, mut site: Site, action: ServiceAction, args: [ActionArg]) -> Option<ActionOutcome> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let id = action.id.clone()
+    let is_setting = id == "set-php-version" || id == "set-db-engine" || id == "toggle-xdebug" || id == "queue-worker"
+    let is_command = id == "artisan" || id == "console" || id == "composer" || id == "migrate" || id == "migrate-fresh" || id == "cache-clear"
+    if !is_setting && !is_command && id != "php-install" {
+        return .None
+    }
+    // Settings too: with an old compose file the new engine would hide the old one's data
+    if php_problem(root_dir, site) is .Some(problem) {
+        return .Some(refused(problem))
+    }
+    if id == "php-install" {
+        return .Some(begin_php_install(root_dir, site))
+    }
+    if !site.installed && (is_command || id == "queue-worker") {
+        return .Some(refused("${action.group} is not installed on ${site.name} yet. Run Install ${action.group} first."))
+    }
+    if id == "set-db-engine" {
+        return .Some(set_db_engine(root_dir, mut site, action_value(action, args, "engine")))
+    }
+    if id == "queue-worker" {
+        let mode = action_value(action, args, "mode")
+        let changed = site.clone()
+        changed.queue_worker = mode == "on"
+        if changed == site {
+            return .Some(ActionOutcome { ok: true, message: "The queue worker of ${site.name} is already ${mode}" })
+        }
+        return .Some(rebuild_with(root_dir, mut site, changed, "", "Turning the queue worker ${mode} for ${site.name}..."))
+    }
+    if is_setting {
+        return run_php_setting(root_dir, mut site, action, args)
+    }
+    let command = if id == "composer" {
+        typed_command("composer", action_value(action, args, "args"))
+    } else if id == "migrate" {
+        migrate_command(site)
+    } else if id == "migrate-fresh" {
+        "php artisan migrate:fresh --force"
+    } else if id == "cache-clear" {
+        "${framework_tool(site)} ${cache_command(site)}"
+    } else {
+        typed_command(framework_tool(site), action_value(action, args, "args"))
+    }
+    .Some(job_outcome(root_dir, site, id, php_command_script(root_dir, site, command, "${action.label} finished on ${site.name}"), "${action.label} on ${site.name}..."))
+}

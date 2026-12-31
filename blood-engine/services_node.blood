@@ -1,0 +1,567 @@
+namespace siteforge
+
+/// Installs OpenSSL, which Prisma's engine needs and the slim image leaves out.
+const OPENSSL_SETUP: str = "{ command -v openssl >/dev/null || { apt-get update && apt-get install -y --no-install-recommends openssl; }; }"
+
+/// The command of Next.js sites from before the catalog, which had one file and no package.json.
+pub const OLD_NEXT_COMMAND: str = "node server.mjs"
+
+/// Whether the site's app is ./app run by its own dev command: every Node and custom site, but
+/// not Ghost, whose image is the app.
+pub fn runs_dev_command(site: Site) -> bool {
+    let .Some(spec) = stack_spec(site.stack) else {
+        return false
+    }
+    spec.family == "custom" || (spec.family == "node" && !spec.dev_command.is_empty())
+}
+
+fn is_node_or_custom(site: Site) -> bool {
+    site.stack == "ghost" || runs_dev_command(site)
+}
+
+/// The image of a Node site's app and scaffold containers.
+fn node_image(site: Site) -> str {
+    "node:${site.runtime_version}-bookworm-slim"
+}
+
+/// A volume for each Node version, because compiled packages only work with the one that
+/// installed them.
+fn node_modules_volume(site: Site) -> str {
+    "node_modules_${site.runtime_version}"
+}
+
+/// The image a custom site runs. With a scaffold it is site.image plus what the scaffold
+/// installed outside the app folder, such as Python packages; see custom_scaffold_lines.
+fn custom_image(site: Site) -> str {
+    if site.scaffold.is_empty() {
+        return site.image.clone()
+    }
+    let tag = ""
+    for i in 0..site.image.len() {
+        let b = site.image.byte(i)
+        // A tag has at most 128 characters
+        if i < 120 {
+            tag.push(if is_alnum(b) || b == 46u8 || b == 95u8 { site.image[i..i + 1] } else { "-" })
+        }
+    }
+    "${custom_image_name(site)}:${tag}"
+}
+
+fn custom_image_name(site: Site) -> str {
+    "siteforge/site-${site.id}"
+}
+
+fn app_folder(root_dir: str, site: Site) -> str {
+    std.path.join(compute_site_layout(root_dir, site).site_root, "app")
+}
+
+/// Where the package commands of a site run, relative to the app folder: first the folder its
+/// packages are installed in, then the project's folder in that one, which is empty unless the
+/// project is a member of a workspace. Both are empty for a project in the root.
+fn package_folders(root_dir: str, site: Site) -> (str, str) needs { std.sys.Fs } {
+    let app = app_folder(root_dir, site)
+    if site.repo is .Some(repo) {
+        // Without a package.json there, one in the root can still be the site's
+        if !repo.subdir.is_empty() && repo_path(app, repo_join(repo.subdir, "package.json")).is_some() {
+            let member = in_workspace(workspace_patterns(app).view_of(), repo.subdir)
+            return if member { ("", repo.subdir.clone()) } else { (repo.subdir.clone(), "") }
+        }
+    }
+    ("", "")
+}
+
+/// The folder with the site's package.json, relative to the app folder.
+fn package_folder(root_dir: str, site: Site) -> str needs { std.sys.Fs } {
+    let (own, member) = package_folders(root_dir, site)
+    repo_join(own, member)
+}
+
+fn has_package_json(root_dir: str, site: Site) -> bool needs { std.sys.Fs } {
+    path_exists(std.path.join(app_folder(root_dir, site), repo_join(package_folder(root_dir, site), "package.json")))
+}
+
+/// The package manager whose lockfile is in `app_dir`: npm | pnpm | yarn | bun.
+pub fn detect_package_manager(app_dir: str) -> str needs { std.sys.Fs } {
+    let locks: [(str, str)] = [("package-lock.json", "npm"), ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lockb", "bun"), ("bun.lock", "bun")]
+    for (file, pm) in locks {
+        if path_exists(std.path.join(app_dir, file)) {
+            return pm.clone()
+        }
+    }
+    "npm"
+}
+
+/// Shell command that makes `pm` ready in a Node container, which has only npm.
+fn pm_setup(pm: str) -> str {
+    if pm == "pnpm" {
+        // The store must be on the node_modules volume: pnpm would put it in the app folder
+        let names = ""
+        for prefix in ["npm_config", "pnpm_config"] {
+            names.push(" ${prefix}_store_dir=\"$$PWD/node_modules/.pnpm-store\" ${prefix}_confirm_modules_purge=false")
+        }
+        "export COREPACK_ENABLE_DOWNLOAD_PROMPT=0 COREPACK_ENABLE_AUTO_PIN=0${names} && corepack enable pnpm"
+    } else if pm == "yarn" {
+        "export COREPACK_ENABLE_DOWNLOAD_PROMPT=0 COREPACK_ENABLE_AUTO_PIN=0 && corepack enable yarn"
+    } else if pm == "bun" {
+        "{ command -v bun >/dev/null || npm i -g bun; }"
+    } else {
+        "true"
+    }
+}
+
+/// Shell command that installs the Node packages of the folder `rel` of the site at `site_root`
+/// and builds its assets, to run in that folder in a container with Node. "" when its
+/// package.json has no build script.
+fn asset_build_steps(site_root: str, rel: str) -> str needs { std.sys.Fs } {
+    let .Some(package) = json_object(repo_text(site_root, repo_join(rel, "package.json")) ?? "") else {
+        return ""
+    }
+    let .Some(scripts) = package.get_view("scripts") else {
+        return ""
+    }
+    if str_arg(scripts, "build").is_empty() {
+        return ""
+    }
+    let pm = detect_package_manager(std.path.join(site_root, rel))
+    "${pm_setup(pm)} && ${pm} install && ${pm} run build"
+}
+
+/// asset_build_steps in a one-off container that sees nothing but the folder. "" without a build.
+fn asset_build_command(site_root: str, rel: str) -> str needs { std.sys.Fs } {
+    let steps = asset_build_steps(site_root, rel)
+    if steps.is_empty() {
+        return steps
+    }
+    "docker run --rm --init -v ${shell_quote(std.path.join(site_root, rel))}:/app -w /app node:22-bookworm-slim sh -c ${shell_quote(steps)}"
+}
+
+/// The install command of a Node site's container. It picks the package manager itself, as
+/// detect_package_manager does, because the lockfile can change while the compose file stays.
+/// For a repository's project in a plain subfolder all of it runs in that folder.
+fn node_install_command(site: Site) -> str {
+    let subdir = if site.repo is .Some(repo) { repo.subdir.clone() } else { "" }
+    let in_subdir = !subdir.is_empty() && site.install_command == install_in_folder(subdir, "npm install")
+    if site.install_command != "npm install" && !in_subdir {
+        return site.install_command.clone()
+    }
+    let out = "if [ -f package-lock.json ]; then npm install"
+    out.push("; elif [ -f pnpm-lock.yaml ]; then ${pm_setup("pnpm")} && pnpm install")
+    out.push("; elif [ -f yarn.lock ]; then ${pm_setup("yarn")} && yarn install")
+    out.push("; elif [ -f bun.lockb ] || [ -f bun.lock ]; then ${pm_setup("bun")} && bun install")
+    out.push("; else npm install; fi")
+    if in_subdir { install_in_folder(subdir, out) } else { out }
+}
+
+/// What the person typed for the pm action as a full shell command. It may start with the name
+/// of a package manager, which is then the one that runs. For `member` see with_package_manager.
+fn pm_command(detected: str, typed: str, member: str) -> str {
+    let text = typed.trim()
+    if text.starts_with("npx ") {
+        return in_folder(member, text)
+    }
+    for pm in ["npm", "pnpm", "yarn", "bun"] {
+        if text == pm || text.starts_with("${pm} ") {
+            return "${pm_setup(pm)} && ${in_folder(member, text)}"
+        }
+    }
+    "${pm_setup(detected)} && ${in_folder(member, "${detected} ${text}")}"
+}
+
+/// A catalog command such as "npm run build", for the site's own package manager. It runs in
+/// `member`, a folder of a workspace or "". The setup comes before the cd, because it puts
+/// pnpm's store in the folder it runs in, which must be the one of the install.
+fn with_package_manager(pm: str, command: str, member: str) -> str {
+    if command.starts_with("npm ") {
+        "${pm_setup(pm)} && ${in_folder(member, "${pm}${command[3..command.len()]}")}"
+    } else {
+        in_folder(member, command)
+    }
+}
+
+/// package.json and server.js of a new Express or Fastify site, relative to the site's folder.
+/// Empty for other sites, and for a blueprint that brings its own scaffold.
+fn node_starter_files(site: Site) -> Vec<GeneratedFile> {
+    if site.stack != "express" || !site.scaffold.is_empty() {
+        return []
+    }
+    let is_fastify = site.template == "fastify"
+    let framework = if is_fastify { "\"fastify\": \"^5.0.0\"" } else { "\"express\": \"^5.0.0\"" }
+    let package = "{\n  \"name\": ${std.json.encode(site.id)},\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n    \"dev\": \"nodemon --legacy-watch server.js\",\n    \"start\": \"node server.js\"\n  },\n  \"dependencies\": {\n    ${framework}\n  },\n  \"devDependencies\": {\n    \"nodemon\": \"^3.1.0\"\n  }\n}\n"
+    let hello = "{ name: ${std.json.encode(site.name)}, health: '/health' }"
+    let server = if is_fastify {
+        "import Fastify from 'fastify';\n\nconst app = Fastify({ logger: true });\n\napp.get('/', async () => (${hello}));\napp.get('/health', async () => ({ status: 'ok' }));\n\nawait app.listen({ port: Number(process.env.PORT || 3000), host: '0.0.0.0' });\n"
+    } else {
+        "import express from 'express';\n\nconst app = express();\nconst port = Number(process.env.PORT || 3000);\n\napp.use(express.json());\napp.get('/', (req, res) => res.json(${hello}));\napp.get('/health', (req, res) => res.json({ status: 'ok' }));\n\napp.listen(port, '0.0.0.0', () => console.log(`Listening on port $${port}`));\n"
+    }
+    [GeneratedFile { rel_path: "app/server.js", body: server }, GeneratedFile { rel_path: "app/package.json", body: package }]
+}
+
+/// The site's own variables and its scaffold commands, for the shell of a one-off container.
+fn scaffold_steps(site: Site) -> str {
+    let out = ""
+    for e in site.env {
+        let plain = !e.key.is_empty() && !(e.key.byte(0) >= 48u8 && e.key.byte(0) <= 57u8)
+        for i in 0..e.key.len() {
+            if !is_alnum(e.key.byte(i)) && e.key.byte(i) != 95u8 {
+                plain = false
+            }
+        }
+        if plain {
+            out.push("export ${e.key}=${shell_quote(e.value)}\n")
+        }
+    }
+    for step in site.scaffold {
+        out.push("${fill_command(step, site)}\n")
+    }
+    out
+}
+
+/// Shell lines that copy the working folder into `dest`, but no file that is there already.
+/// package.json goes in last, as the sign that all is there.
+fn copy_new_files(dest: str) -> str {
+    let out = "find . ! -type d ! -path ./package.json | while IFS= read -r f; do\n"
+    out.push("  [ -e ${dest}/\"$$f\" ] || { mkdir -p \"$$(dirname ${dest}/\"$$f\")\"; cp -P \"$$f\" ${dest}/\"$$f\"; }\ndone\n")
+    out.push("if [ -f package.json ] && [ ! -f ${dest}/package.json ]; then cp package.json ${dest}/package.json; fi\n")
+    out
+}
+
+/// Runs in a one-off Node container: creates the project outside /app, because the tools want
+/// an empty folder and a failed one must leave nothing behind.
+fn node_scaffold_command(site: Site) -> str {
+    let work = "/tmp/sf/${site.id}"
+    let out = "set -e\nmkdir -p ${work}\ncd ${work}\n${scaffold_steps(site)}cd ${work}\n"
+    out.push("[ -f package.json ] || { echo 'The scaffold commands made no package.json'; exit 1; }\nrm -rf node_modules\n")
+    out.push(copy_new_files("/app"))
+    out
+}
+
+/// Runs in a one-off container of a custom site's image, in its app folder. $1 is "again" when
+/// the project is there already and only the image has to be set up: then the app folder is
+/// only read.
+fn custom_scaffold_command(site: Site) -> str {
+    let work = "/tmp/sf/${site.id}"
+    let mount = shell_quote(site.mount)
+    let out = "set -e\nfresh() { cd /; rm -rf /tmp/sf; mkdir -p ${work}; cd ${work}; }\nsteps=${shell_quote(scaffold_steps(site))}\n"
+    out.push("if [ \"$$1\" = again ]; then\n  fresh\n  cp -R ${mount}/. ${work}/\n  sh -ec \"$$steps\" || { fresh; sh -ec \"$$steps\"; }\n")
+    out.push("elif ! sh -ec \"$$steps\"; then\n  echo 'Trying again in an empty folder'\n  fresh\n  sh -ec \"$$steps\"\n")
+    out.push(copy_new_files(mount))
+    out.push("fi\ncd /\nrm -rf /tmp/sf\n")
+    out
+}
+
+fn custom_scaffold_lines(root_dir: str, site: Site) -> str {
+    let image = shell_quote(custom_image(site))
+    let one_off = "siteforge-setup-${site.id}"
+    let own_files = std.path.join(compute_site_layout(root_dir, site).site_root, ".siteforge")
+    let marker = shell_quote(std.path.join(own_files, "scaffolded"))
+    let out = "if ! docker image inspect ${image} >/dev/null 2>&1; then\n"
+    out.push("  say \"Setting up $$name\"\n  docker rm -f ${one_off} >/dev/null 2>&1\n  again=\n  [ -f ${marker} ] && again=again\n")
+    out.push("  docker run --init --name ${one_off} -v ${shell_quote(app_folder(root_dir, site))}:${shell_quote(site.mount)} -w ${shell_quote(site.mount)} ${shell_quote(site.image)} sh -c ${shell_quote(custom_scaffold_command(site))} sh \"$$again\"")
+    out.push(" || { docker rm -f ${one_off} >/dev/null 2>&1; give_up \"Could not set up $$name on the image \"${shell_quote(site.image)}\". The job log says why\"; }\n")
+    // What the commands installed is in the container, not in the app folder: keep it as an image
+    out.push("  docker commit ${one_off} ${image} >/dev/null || { docker rm -f ${one_off} >/dev/null 2>&1; give_up \"Could not save the image of $$name\"; }\n")
+    out.push("  docker rm -f ${one_off} >/dev/null 2>&1\nfi\nmkdir -p ${shell_quote(own_files)} && : > ${marker}\n")
+    out
+}
+
+/// Shell lines for before a start: they create the project when the app folder has none.
+pub fn scaffold_lines(root_dir: str, site: Site) -> str {
+    if !runs_dev_command(site) || site.scaffold.is_empty() || site.dev_command == OLD_NEXT_COMMAND {
+        return ""
+    }
+    if site.stack == "custom" {
+        return custom_scaffold_lines(root_dir, site)
+    }
+    let folder = shell_quote(app_folder(root_dir, site))
+    let out = "if [ ! -f ${folder}/package.json ]; then\n  say \"Creating the project of $$name\"\n"
+    out.push("  docker run --rm --init -v ${folder}:/app -w /app ${node_image(site)} sh -c ${shell_quote(node_scaffold_command(site))} || give_up \"Could not create the project of $$name\"\nfi\n")
+    out
+}
+
+/// The database engines and services add-service can still add.
+fn services_to_add(site: Site, spec: StackSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in spec.extra_services {
+        if !site.extra_services.contains(s) {
+            out.push(s.clone())
+        }
+    }
+    for engine in spec.db_engines {
+        if engine != "none" && engine != site.db_engine {
+            out.push(engine.clone())
+        }
+    }
+    out
+}
+
+/// The actions that need the site's package.json.
+fn package_actions(group: str) -> Vec<ServiceAction> {
+    [
+        ServiceAction { id: "install", label: "Install packages", group: group.clone(), description: "Installs the packages in package.json with the package manager of the project's lockfile." }
+        ServiceAction {
+            id: "pm"
+            label: "Run package manager"
+            group: group.clone()
+            description: "Runs an npm, pnpm, yarn or bun command, such as: install zod. Without a name in front, the package manager of the project's lockfile runs it."
+            params: [ActionParam { key: "args", label: "Command", kind: "text" }]
+        }
+    ]
+}
+
+/// The actions of Node and custom sites that show without a look at the files.
+fn node_actions(site: Site) -> Vec<ServiceAction> {
+    let .Some(spec) = stack_spec(site.stack) else {
+        return []
+    }
+    let group = spec.label.clone()
+    let actions: Vec<ServiceAction> = []
+    if (!site.installed || setup_is_due(site)) && !site.post_install.is_empty() {
+        actions.push(ServiceAction { id: "app-setup", label: "Run setup steps", group: group.clone(), description: "Runs the blueprint's steps in the app container. SiteForge does this by itself after the first start; use it to try again.", needs_running: true })
+    }
+    if !spec.runtime_versions.is_empty() {
+        actions.push(ServiceAction {
+            id: "set-node-version"
+            label: "Change Node version"
+            group: group.clone()
+            description: "Rebuilds the site on another Node version and installs its packages again. A stopped site is started."
+            params: [choice_param("version", "Node version", runtime_versions_for(spec, site.app_version), site.runtime_version)]
+        })
+    }
+    if spec.family == "node" && runs_dev_command(site) {
+        for a in package_actions(group) {
+            actions.push(a.clone())
+        }
+    }
+    if !spec.build_command.is_empty() {
+        actions.push(ServiceAction { id: "build", label: "Build", group: group.clone(), description: "Makes the production build. The dev server stops for as long as it takes.", needs_running: true })
+        // Another dev command means another tool, whose preview command SiteForge does not know
+        if !spec.preview_command.is_empty() && site.dev_command == spec.dev_command {
+            actions.push(ServiceAction { id: "preview-production", label: "Preview production build", group: group.clone(), description: "Builds the site and serves the result in place of the dev server, on the same port. Restart the site to go back to the dev server.", needs_running: true })
+        }
+    }
+    if spec.family == "custom" {
+        actions.push(ServiceAction {
+            id: "run"
+            label: "Run in the app"
+            group: group.clone()
+            description: "Runs a shell command in the app container, in ${if runs_own_dockerfile(site) { "the working folder of its image" } else { site.mount.clone() }}."
+            needs_running: true
+            params: [ActionParam { key: "command", label: "Command", kind: "text" }]
+        })
+        // The Dockerfile names the image it starts from
+        if !runs_own_dockerfile(site) {
+            actions.push(ServiceAction {
+                id: "set-image"
+                label: "Change image"
+                group: group.clone()
+                description: "Rebuilds the site on another Docker image, and sets it up with the blueprint's scaffold commands. A stopped site is started."
+                params: [ActionParam { key: "image", label: "Image", kind: "text", default_value: site.image.clone() }]
+            })
+        }
+    }
+    let services = services_to_add(site, spec)
+    if runs_dev_command(site) && !services.is_empty() {
+        let about = if has_database(site) { " A site has one database: another engine starts empty, and the data in ${component_label(site.db_engine)} is not moved." } else { "" }
+        actions.push(ServiceAction {
+            id: "add-service"
+            label: "Add a service"
+            group: group.clone()
+            description: "Adds a database or Redis, tells the app its address in DATABASE_URL, MONGODB_URI or REDIS_URL, and rebuilds the site.${about} A stopped site is started."
+            destructive: has_database(site)
+            params: [ActionParam { key: "service", label: "Service", kind: "choice", choices: services }]
+        })
+    }
+    if !site.admin_path.is_empty() {
+        actions.push(ServiceAction { id: "open-admin", label: "Open admin", group: group.clone(), description: "Opens ${site.admin_path} in the browser.", needs_running: true })
+    }
+    actions
+}
+
+/// The actions that depend on files in the app folder.
+fn node_file_actions(root_dir: str, site: Site) -> Vec<ServiceAction> needs { std.sys.Fs } {
+    let actions: Vec<ServiceAction> = []
+    // With a Dockerfile, what these change would be lost with the container
+    if !runs_dev_command(site) || runs_own_dockerfile(site) || !has_package_json(root_dir, site) {
+        return actions
+    }
+    let group = component_label(site.stack)
+    if stack_spec(site.stack) is .Some(spec) {
+        group = spec.label.clone()
+    }
+    if site.stack == "custom" {
+        actions = package_actions(group)
+    }
+    let schema = repo_join(package_folder(root_dir, site), "prisma/schema.prisma")
+    if path_exists(std.path.join(app_folder(root_dir, site), schema)) {
+        actions.push(ServiceAction { id: "prisma-push", label: "Push Prisma schema", group: group, description: "Runs prisma db push, which changes the database to match ${schema}. It stops when that would lose data.", needs_running: true })
+    }
+    actions
+}
+
+/// Shell lines that define `app`, which runs the shell command $1 like the app container: in it
+/// when it is up, else in a one-off one, so that a broken app can still be repaired.
+fn node_app_function(site: Site) -> str {
+    let out = "app() {\n  if [ \"$$(docker inspect -f '{{.State.Running}}' ${shell_quote(site.container_id)} 2>/dev/null)\" = true ]; then\n"
+    out.push("    compose exec -T app sh -c \"$$1\"\n  else\n    compose run --rm -T --no-deps app sh -c \"$$1\"\n  fi\n}\n")
+    out
+}
+
+fn node_command_script(root_dir: str, site: Site, command: str, message: str) -> str {
+    let out = site_script_head(root_dir, site)
+    out.push(node_app_function(site))
+    out.push("app ${shell_quote(command)}\ncode=$$?\n")
+    out.push("[ $$code -eq 0 ] || { say \"The command failed with exit code $$code\"; exit $$code; }\nsay ${shell_quote(message)}\n")
+    out
+}
+
+/// Builds with the dev server stopped, as both can write to the same folder. Then it starts the
+/// dev server again, or with `preview`, a compose file, what that file runs instead.
+fn build_script(root_dir: str, site: Site, build: str, preview: str) -> str {
+    let out = site_script_head(root_dir, site)
+    out.push("compose stop app\n")
+    out.push("if ! compose run --rm -T --no-deps -e NODE_ENV=production app sh -c ${shell_quote(build)}; then\n")
+    out.push("  compose up -d --no-deps app\n  give_up \"The build of $$name failed. The dev server runs again\"\nfi\n")
+    if preview.is_empty() {
+        out.push("compose up -d --no-deps app || give_up \"Built $$name, but its dev server did not start again\"\n")
+        out.push(wait_for_app_lines(site))
+        out.push("say \"Built $$name\"\n")
+    } else {
+        out.push("docker compose -f ${shell_quote(compute_site_layout(root_dir, site).config_file)} -f ${shell_quote(preview)} up -d --no-deps app || give_up \"Could not start the production build of $$name\"\n")
+        out.push(wait_for_app_lines(site))
+        out.push("code=$$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 http://127.0.0.1:${site.port}/)\n")
+        out.push("[ \"$$code\" != 000 ] || { compose logs --tail 30 --no-color app; give_up \"The production build of $$name does not answer. Restart the site to go back to the dev server\"; }\n")
+        out.push("say \"The production build of $$name is on http://127.0.0.1:${site.port} (HTTP $$code). Restart the site to go back to the dev server\"\n")
+    }
+    out
+}
+
+/// Laid over the site's compose file for as long as the preview runs.
+fn preview_compose(site: Site, spec: StackSpec) -> str {
+    "# Generated by SiteForge\nservices:\n  app:\n${command_block("", spec.preview_command, site)}    environment:\n      NODE_ENV: production\n"
+}
+
+/// Runs the blueprint's `run:` steps in the app container.
+fn app_setup_script(root_dir: str, site: Site) -> str {
+    let out = site_script_head(root_dir, site)
+    out.push(node_app_function(site))
+    out.push("done=\"Set up $$name\"\n")
+    for step in site.post_install {
+        if step.starts_with("run:") {
+            let command = fill_command(step[4..step.len()].trim(), site)
+            out.push("say ${shell_quote("> ${command}")}\n")
+            out.push("app ${shell_quote(command)} || give_up \"$$name runs, but this step failed: \"${shell_quote(command)}\". Use Run setup steps to try again\"\n")
+        } else {
+            out.push("done=\"$$done. Skipped \"${shell_quote(step)}\": SiteForge has no such step\"\n")
+        }
+    }
+    out.push("say \"$$done\"\n")
+    out
+}
+
+fn begin_app_setup(root_dir: str, site: Site) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    job_outcome(root_dir, site, "app-setup", app_setup_script(root_dir, site), "Running the setup steps of ${site.name}...")
+}
+
+/// See settle_site_job. The start itself creates the project, so a site without steps is
+/// complete after it.
+fn settle_node_job(mut site: Site, job: Job) {
+    if job.status == "ok" && (job.kind == "app-setup" || (starts_site(job.kind) && site.post_install.is_empty())) {
+        site.installed = true
+    }
+}
+
+fn image_name_ok(image: str) -> bool {
+    !image.is_empty() && is_alnum(image.byte(0)) && template_ok(image) && !image.contains("+")
+}
+
+/// add-service, set-node-version and set-image: each changes a setting and rebuilds.
+fn run_node_setting(root_dir: str, mut site: Site, action: ServiceAction, args: [ActionArg]) -> ActionOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let changed = site.clone()
+    if action.id == "set-node-version" {
+        changed.runtime_version = action_value(action, args, "version")
+        if changed == site {
+            return ActionOutcome { ok: true, message: "${site.name} is already set to Node ${site.runtime_version}" }
+        }
+        return rebuild_with(root_dir, mut site, changed, "", "Changing ${site.name} to Node ${changed.runtime_version}...")
+    }
+    if action.id == "set-image" {
+        changed.image = action_value(action, args, "image").trim()
+        if !image_name_ok(changed.image) {
+            return refused("'${changed.image}' is not a Docker image name, such as python:3.13-slim")
+        }
+        if changed == site {
+            return ActionOutcome { ok: true, message: "${site.name} already uses ${site.image}" }
+        }
+        // It was the version of the old image
+        changed.runtime_version = ""
+        return rebuild_with(root_dir, mut site, changed, "", "Changing ${site.name} to ${changed.image}...")
+    }
+    let service = action_value(action, args, "service")
+    let message = "Adding ${component_label(service)} to ${site.name}..."
+    if service == "redis" {
+        changed.extra_services.push(service)
+    } else {
+        if has_database(site) {
+            message = "Changing ${site.name} to ${component_label(service)}. The data in ${component_label(site.db_engine)} is not moved..."
+        }
+        changed.db_version = db_engine_version(service)
+        changed.db_engine = service
+    }
+    rebuild_with(root_dir, mut site, changed, "", message)
+}
+
+/// Runs one of node_actions or node_file_actions, or returns .None when `action` is not one.
+fn run_node_action(root_dir: str, mut site: Site, action: ServiceAction, args: [ActionArg]) -> Option<ActionOutcome> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let id = action.id.clone()
+    if id == "open-admin" {
+        let path = if site.admin_path.starts_with("/") { site.admin_path.clone() } else { "/${site.admin_path}" }
+        return .Some(open_outcome(root_dir, site, path, ""))
+    }
+    if id == "set-node-version" || id == "set-image" || id == "add-service" {
+        return .Some(run_node_setting(root_dir, mut site, action, args))
+    }
+    let is_build = id == "build" || id == "preview-production"
+    let needs_package = is_build || id == "install" || id == "pm" || id == "prisma-push"
+    if !needs_package && id != "run" && id != "app-setup" {
+        return .None
+    }
+    if resolve_docker_bin().is_none() {
+        return .Some(refused("Docker is not installed — install Docker Desktop to run real containers"))
+    }
+    if id == "app-setup" {
+        return .Some(begin_app_setup(root_dir, site))
+    }
+    if needs_package && !has_package_json(root_dir, site) {
+        return .Some(refused("${site.name} has no app/package.json yet. Start the site to create its project."))
+    }
+    let (own, member) = package_folders(root_dir, site)
+    let pm = detect_package_manager(std.path.join(app_folder(root_dir, site), own))
+    if is_build {
+        let .Some(spec) = stack_spec(site.stack) else {
+            return .None
+        }
+        let build = in_folder(own, with_package_manager(pm, spec.build_command, member))
+        let preview = ""
+        if id == "preview-production" {
+            preview = std.path.join(compute_site_layout(root_dir, site).site_root, ".siteforge/preview.yml")
+            if !write_file(preview, preview_compose(site, spec)) {
+                return .Some(refused("Could not write ${preview}"))
+            }
+        }
+        let out = job_outcome(root_dir, site, id, build_script(root_dir, site, build, preview), "Building ${site.name}...")
+        if out.ok && !preview.is_empty() {
+            out.open_url = .Some(site_address(site))
+        }
+        return .Some(out)
+    }
+    let command = if id == "run" {
+        action_value(action, args, "command")
+    } else if id == "install" {
+        in_folder(own, with_package_manager(pm, "npm install", ""))
+    } else if id == "pm" {
+        in_folder(own, pm_command(pm, action_value(action, args, "args"), member))
+    } else {
+        in_folder(repo_join(own, member), "${OPENSSL_SETUP} && npx --no-install prisma db push")
+    }
+    .Some(job_outcome(root_dir, site, id, node_command_script(root_dir, site, command, "${action.label} finished on ${site.name}"), "${action.label} on ${site.name}..."))
+}

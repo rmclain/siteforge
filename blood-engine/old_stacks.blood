@@ -1,0 +1,83 @@
+namespace siteforge
+
+/// What to do with the compose file a site already has, before writing the new one.
+@derive(Eq)
+pub enum OldStackPlan {
+    /// No file, one from this generator, or an old one without a database.
+    Replace
+    /// The volume still has the old generator's password, and database images ignore a new one
+    /// for a volume that exists: site.db_password must be set inside the running database first.
+    ChangePassword
+    /// The new file would start another database engine and hide the site's data.
+    Keep { why: str }
+}
+
+/// Decides from the compose file on disk (`compose`, empty when there is none). The old
+/// generator always ran MySQL for WordPress, PostgreSQL for Laravel, Symfony and Next.js, and
+/// SQLite in ./content for Ghost, whatever engine the site was labelled with.
+pub fn old_stack_plan(compose: str, site: Site, ghost_has_data: bool) -> OldStackPlan {
+    if compose.contains(COMPOSE_HEADER) {
+        return .Replace
+    }
+    if compose.contains("image: ghost:") {
+        return if ghost_has_data {
+            .Keep { why: "its posts are in the SQLite file under content/data, and the new setup uses MySQL" }
+        } else {
+            .Replace
+        }
+    }
+    let engine = if compose.contains("image: mysql:") {
+        "mysql"
+    } else if compose.contains("image: mariadb:") {
+        "mariadb"
+    } else if compose.contains("image: postgres:") {
+        "postgres"
+    } else {
+        return .Replace
+    }
+    if engine != site.db_engine || db_volume(site) != "db_data" {
+        return .Keep { why: "its data is in ${component_label(engine)}, but the site is set to ${db_text(site.db_engine)}" }
+    }
+    .ChangePassword
+}
+
+/// The plan for the site's files on disk.
+pub fn plan_for_site(root_dir: str, site: Site) -> OldStackPlan needs { std.sys.Fs } {
+    let layout = compute_site_layout(root_dir, site)
+    if !path_exists(layout.config_file) {
+        return .Replace
+    }
+    let compose = try {
+        std.sys.Fs.read_text(layout.config_file)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .Keep { why: "SiteForge could not read it" }
+    }
+    let ghost_has_data = try {
+        let found = false
+        for entry in std.sys.Fs.list(std.path.join(layout.site_root, "content/data"))? {
+            if entry.name.ends_with(".db") {
+                found = true
+            }
+        }
+        found
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    old_stack_plan(compose, site, ghost_has_data)
+}
+
+/// Shell script that sets site.db_password in the old database, which `compose` (a quoted
+/// `docker compose -f <file>`) starts if needed. It succeeds at once when the password is
+/// already the new one, so it is safe to run again after a failure further on.
+pub fn change_db_password_script(compose: str, site: Site) -> str {
+    let pw = site.db_password.clone()
+    let change = if site.db_engine == "postgres" {
+        "${compose} exec -T db psql -U postgres -h /var/run/postgresql -c \"ALTER USER postgres PASSWORD '${pw}'\""
+    } else {
+        // MYSQL_PWD keeps the client from printing a warning; localhost goes last because the
+        // first check logs in as root@localhost
+        let mysql = "${compose} exec -T -e MYSQL_PWD="
+        "${mysql}${pw} db mysql -uroot -e 'SELECT 1' || ${mysql}root db mysql -uroot -e \"ALTER USER 'root'@'%' IDENTIFIED BY '${pw}'; ALTER USER 'root'@'localhost' IDENTIFIED BY '${pw}'\""
+    }
+    "${compose} up -d db || exit 1; n=0; while [ $$n -lt 60 ]; do { ${change}; } >/dev/null 2>&1 && exit 0; n=$$((n+1)); sleep 1; done; exit 1"
+}

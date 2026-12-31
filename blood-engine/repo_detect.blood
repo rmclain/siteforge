@@ -1,0 +1,729 @@
+namespace siteforge
+
+/// The largest file detection reads.
+const REPO_TEXT_MAX: u64 = 524288
+
+/// How much of a file WordPress searches for headers.
+const WP_HEADER_BYTES: u64 = 8192
+
+/// Something in a cloned repository that SiteForge can make a site from.
+@derive(std.Json)
+pub struct RepoProject {
+    /// wp-plugin, wp-theme, wp-content, laravel, symfony, nextjs, vite, node, python, static,
+    /// docker or custom
+    pub kind: str
+    pub label: str
+    /// The project's folder in the repository; "" is the repository itself.
+    pub subdir: str
+    /// The folder name of the plugin or theme inside WordPress.
+    pub slug: str
+    /// The framework's real major version, for display. The stack may not list it, so it is not
+    /// in the blueprint. Empty for WordPress, where the site brings its own.
+    pub app_version: str
+    /// The theme a child theme needs.
+    pub parent_theme: str
+    /// The WordPress.org names of the plugins this one needs.
+    pub required_plugins: Vec<str>
+    pub reasons: Vec<str>
+    pub warnings: Vec<str>
+    pub blueprint: Blueprint
+}
+
+/// The full path of `rel` in the repository, or .None when it is missing, leads out of the
+/// repository or has a symbolic link in it.
+fn repo_path(repo_dir: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    if rel.starts_with("/") || rel.split("/").contains("..") {
+        return .None
+    }
+    try {
+        let base = std.sys.Fs.resolve(repo_dir)?
+        let expected = if rel.is_empty() { base.clone() } else { std.path.join(base, rel) }
+        if std.sys.Fs.resolve(expected)? == expected && std.sys.Fs.exists(expected)? {
+            .Some(expected)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// The text of a file in a cloned repository. This is the only way detection reads a file:
+/// .None for a symbolic link anywhere in the path and for a file over 512 KB, so a repository
+/// cannot make SiteForge read files outside the clone.
+pub fn repo_text(repo_dir: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(path) = repo_path(repo_dir, rel) else {
+        return .None
+    }
+    try {
+        let stat = std.sys.Fs.stat(path)?
+        if stat.kind != std.sys.FileKind.File || stat.len > REPO_TEXT_MAX {
+            return .None
+        }
+        let raw = std.sys.Fs.read(path)?
+        let text = std.bytes.Bytes.with_capacity(raw.len())
+        text.push_bytes(raw.view_of())
+        let whole = text.to_str() catch {
+            std.Malformed { .. } => {
+                // Old plugins can be in Latin-1; their headers are still readable without accents
+                let ascii = std.bytes.Bytes.with_capacity(raw.len())
+                for b in raw {
+                    ascii.push_byte(if b < 128u8 { b } else { 63u8 })
+                }
+                ascii.to_str()?
+            }
+        }
+        .Some(whole)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+/// The names in a folder of the repository that are of `kind`, sorted, without hidden ones and
+/// symbolic links.
+fn repo_names(repo_dir: str, rel: str, kind: std.sys.FileKind) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let .Some(path) = repo_path(repo_dir, rel) else {
+        return names
+    }
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return names }
+    for entry in entries {
+        if entry.kind == kind && !entry.name.starts_with(".") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+fn repo_join(dir: str, name: str) -> str {
+    if dir.is_empty() { name.clone() } else if name.is_empty() { dir.clone() } else { "${dir}/${name}" }
+}
+
+/// `name` as a folder name: itself when it only has A-Z a-z 0-9 . _ - and does not start with
+/// a dot, else its slug.
+pub fn folder_slug(name: str) -> str {
+    let plain = !name.is_empty() && !name.starts_with(".")
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        // . _ -
+        if !is_alnum(b) && b != 46u8 && b != 95u8 && b != 45u8 {
+            plain = false
+        }
+    }
+    if plain { name.clone() } else { slugify_site_id(name, "project") }
+}
+
+/// Whether `text` starts with `prefix`, in capitals or not.
+fn starts_with_any_case(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        let a = text.byte(i)
+        let b = prefix.byte(i)
+        let low_a = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let low_b = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if low_a != low_b {
+            return false
+        }
+    }
+    true
+}
+
+/// `text` from its first character that is not one of the ASCII characters in `marks`.
+fn without_leading(text: str, marks: str) -> str {
+    let start: u64 = 0
+    while start < text.len() && text.byte(start) < 128u8 && marks.contains(text[start..(start + 1)]) {
+        start += 1
+    }
+    text[start..text.len()].clone()
+}
+
+fn is_one_of(word: str, words: [str]) -> bool {
+    for w in words {
+        if w == word {
+            return true
+        }
+    }
+    false
+}
+
+/// The value of a WordPress file header such as "Plugin Name", found as WordPress finds it, or "".
+fn wp_header(text: str, name: str) -> str {
+    let head = text[0..text.floor_char_boundary(std.num.min(text.len(), WP_HEADER_BYTES))].clone().replace("\r", "\n")
+    let wanted = "${name}:"
+    for line in head.split("\n") {
+        let rest = line.trim()
+        if rest.starts_with("<?php") {
+            rest = rest[5..rest.len()].clone()
+        }
+        rest = without_leading(rest, " \t/*#@")
+        if !starts_with_any_case(rest, wanted) {
+            continue
+        }
+        let value = rest[wanted.len()..rest.len()].clone()
+        for mark in ["*/", "?>"] {
+            value = value.split(mark)[0].clone()
+        }
+        if !value.trim().is_empty() {
+            return value.trim()
+        }
+    }
+    ""
+}
+
+/// `text` short enough for a reason or a warning.
+fn clipped(text: str) -> str {
+    if text.len() <= 80 { text.clone() } else { "${text[0..text.floor_char_boundary(80)]}..." }
+}
+
+/// The numbers a version starts with: 8.2.1-beta gives 8, 2 and 1, and 8.* gives 8.
+fn version_numbers(version: str) -> Vec<u64> {
+    let numbers: Vec<u64> = []
+    let text = version.trim()
+    if text.starts_with("v") {
+        text = text[1..text.len()].clone()
+    }
+    for part in text.split(".") {
+        let end: u64 = 0
+        while end < part.len() && part.byte(end) >= 48u8 && part.byte(end) <= 57u8 {
+            end += 1
+        }
+        if end == 0 || end > 6 {
+            break
+        }
+        numbers.push(std.num.parse_u64(part[0..end]) catch {
+            std.Malformed { .. } => return numbers
+            std.Overflow { .. } => return numbers
+        })
+        if end < part.len() {
+            break
+        }
+    }
+    numbers
+}
+
+/// A version as one number to compare; a missing part counts as 0.
+fn version_rank(numbers: [u64]) -> u64 {
+    let rank: u64 = 0
+    for i in 0..3 {
+        rank = rank * 1000000 + (if i < numbers.len() { numbers[i] } else { 0 })
+    }
+    rank
+}
+
+/// The rank of the major and minor version alone.
+fn minor_rank(version: str) -> u64 {
+    let numbers = version_numbers(version)
+    while numbers.len() > 2 {
+        numbers = numbers.slice(0, 2)
+    }
+    version_rank(numbers.view_of())
+}
+
+/// Whether PHP `offered` (8.4) meets one term of a Composer constraint, such as ^8.2. An
+/// image has a late patch release, so 8.4 counts as 8.4.50.
+fn meets_term(offered: str, term: str) -> bool {
+    let op = ""
+    for candidate in ["^", "~", ">=", "<=", "!=", "<>", "==", ">", "<", "="] {
+        if op.is_empty() && term.starts_with(candidate) {
+            op = candidate.clone()
+        }
+    }
+    let wanted = term[op.len()..term.len()].trim()
+    let want = version_numbers(wanted)
+    if want.is_empty() {
+        // Every version, but not a word such as dev-main
+        return is_one_of(wanted.split("@")[0], ["*", "x", "X"])
+    }
+    let have = version_numbers(offered)
+    if have.len() < 2 {
+        return false
+    }
+    let version = version_rank([have[0], have[1], 50])
+    let from = version_rank(want.view_of())
+    if op == ">=" {
+        return version >= from
+    }
+    if op == ">" {
+        return version > from
+    }
+    if op == "<=" {
+        return version <= from
+    }
+    if op == "<" {
+        return version < from
+    }
+    if op == "^" || (op == "~" && want.len() < 3) {
+        return version >= from && have[0] == want[0]
+    }
+    if op == "~" {
+        return version >= from && have[0] == want[0] && have[1] == want[1]
+    }
+    let same = have[0] == want[0] && (want.len() < 2 || have[1] == want[1])
+    if op == "!=" || op == "<>" {
+        // Leaving out one patch release does not leave out the image
+        return !same || want.len() > 2
+    }
+    same
+}
+
+/// Whether PHP `offered` meets all terms of one alternative of a Composer constraint.
+fn meets_all(offered: str, alternative: str) -> bool {
+    let words: Vec<str> = []
+    for word in alternative.replace(",", " ").replace("\t", " ").split(" ") {
+        if !word.is_empty() {
+            words.push(word.clone())
+        }
+    }
+    if words.is_empty() {
+        return false
+    }
+    // "8.1 - 8.3" includes all of 8.3
+    if words.len() == 3 && words[1] == "-" {
+        return meets_term(offered, ">=${words[0]}") && (meets_term(offered, "<=${words[2]}") || meets_term(offered, words[2]))
+    }
+    let op = ""
+    for word in words {
+        if is_one_of(word, ["^", "~", ">=", "<=", "!=", "<>", "==", ">", "<", "="]) {
+            op = word.clone()
+            continue
+        }
+        if !meets_term(offered, "${op}${word}") {
+            return false
+        }
+        op = ""
+    }
+    true
+}
+
+/// The highest version in `offered` that meets a Composer constraint and true, or the highest
+/// of all and false when none does.
+pub fn php_for(constraint: str, offered: [str]) -> (str, bool) {
+    let newest = ""
+    let best = ""
+    for version in offered {
+        if newest.is_empty() || minor_rank(version) > minor_rank(newest) {
+            newest = version.clone()
+        }
+        let meets = constraint.trim().is_empty()
+        for alternative in constraint.replace("||", "|").split("|") {
+            if meets_all(version, alternative) {
+                meets = true
+            }
+        }
+        if meets && (best.is_empty() || minor_rank(version) > minor_rank(best)) {
+            best = version.clone()
+        }
+    }
+    if best.is_empty() { (newest, false) } else { (best, true) }
+}
+
+/// The blueprint of a detected project, with the stack's defaults.
+fn import_blueprint(spec: StackSpec, repo_name: str) -> Blueprint {
+    Blueprint {
+        id: "github-import"
+        name: repo_name.clone()
+        category: spec.category.clone()
+        stack: spec.id.clone()
+        description: "Imported from GitHub"
+        runtime_version: spec.default_runtime.clone()
+        web_server: spec.default_web_server.clone()
+        db_engine: spec.default_db_engine.clone()
+    }
+}
+
+/// The lowest version in `offered` that is at least `needed`, or .None. "latest" has no number
+/// to compare, so it never counts.
+fn lowest_enough(offered: [str], needed: str) -> Option<str> {
+    let best: Option<str> = .None
+    for version in offered {
+        if version_numbers(version).is_empty() || minor_rank(version) < minor_rank(needed) {
+            continue
+        }
+        let lower = if best is .Some(b) { minor_rank(version) < minor_rank(b) } else { true }
+        if lower {
+            best = .Some(version.clone())
+        }
+    }
+    best
+}
+
+/// What WordPress plugins and themes ask for in their headers.
+struct WpNeeds {
+    /// The highest `Requires PHP`
+    php: str
+    /// The highest `Requires at least`
+    wordpress: str
+    plugins: Vec<str>
+}
+
+fn no_wp_needs() -> WpNeeds {
+    WpNeeds { php: "", wordpress: "", plugins: [] }
+}
+
+/// Whether `name` can be a WordPress.org plugin. It becomes an argument of WP-CLI.
+fn is_plugin_slug(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 97u8 && b <= 122u8) && !(b >= 48u8 && b <= 57u8) && b != 45u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Adds what the headers in `text` ask for.
+fn add_wp_needs(mut needs_so_far: WpNeeds, text: str) {
+    let php = wp_header(text, "Requires PHP")
+    if minor_rank(php) > minor_rank(needs_so_far.php) {
+        needs_so_far.php = php
+    }
+    let wordpress = wp_header(text, "Requires at least")
+    if minor_rank(wordpress) > minor_rank(needs_so_far.wordpress) {
+        needs_so_far.wordpress = wordpress
+    }
+    for word in wp_header(text, "Requires Plugins").split(",") {
+        let name = word.trim()
+        if is_plugin_slug(name) && !needs_so_far.plugins.contains(name) {
+            needs_so_far.plugins.push(name)
+        }
+    }
+}
+
+/// The first PHP file of a folder with a Plugin Name header: its name and its text.
+fn plugin_file(repo_dir: str, dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    for name in repo_names(repo_dir, dir, std.sys.FileKind.File) {
+        if !name.ends_with(".php") {
+            continue
+        }
+        if repo_text(repo_dir, repo_join(dir, name)) is .Some(text) {
+            if !wp_header(text, "Plugin Name").is_empty() {
+                return .Some((name.clone(), text.clone()))
+            }
+        }
+    }
+    .None
+}
+
+/// The text of a folder's style.css when it is a theme's.
+fn theme_style(repo_dir: str, dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(text) = repo_text(repo_dir, repo_join(dir, "style.css")) else {
+        return .None
+    }
+    if wp_header(text, "Theme Name").is_empty() { .None } else { .Some(text) }
+}
+
+/// The parent that a theme's style.css names, or "" when it has none or the name cannot be a
+/// folder name and an argument of WP-CLI.
+fn theme_parent(style: str) -> str {
+    let parent = wp_header(style, "Template")
+    if !parent.is_empty() && folder_slug(parent) == parent && !parent.starts_with("-") { parent } else { "" }
+}
+
+/// A WordPress project on the stack's default versions, or on higher ones when it needs them.
+fn wp_project(kind: str, repo_name: str, subdir: str, wanted: WpNeeds) -> RepoProject {
+    let spec = stack_spec("wordpress") ?? stack_specs()[0].clone()
+    let warnings: Vec<str> = []
+    let app_version = spec.default_app_version.clone()
+    if minor_rank(wanted.wordpress) > minor_rank(app_version) {
+        app_version = lowest_enough(spec.app_versions.view_of(), wanted.wordpress) ?? "latest"
+        if app_version == "latest" {
+            warnings.push("It asks for WordPress ${clipped(wanted.wordpress)} or later. The site uses the newest WordPress image, which may be older")
+        }
+    }
+    let offered = runtime_versions_for(spec, app_version)
+    let runtime = spec.default_runtime.clone()
+    if version_pair_problem(spec, app_version, runtime).is_some() {
+        runtime = php_for("", offered.view_of()).0
+    }
+    if minor_rank(wanted.php) > minor_rank(runtime) {
+        if lowest_enough(offered.view_of(), wanted.php) is .Some(enough) {
+            runtime = enough.clone()
+        } else {
+            runtime = php_for("", offered.view_of()).0
+            warnings.push("It asks for PHP ${clipped(wanted.php)}, which SiteForge does not offer. The site uses PHP ${runtime}")
+        }
+    }
+    let bp = import_blueprint(spec, repo_name)
+    bp.app_version = app_version
+    bp.runtime_version = runtime
+    RepoProject {
+        kind: kind.clone()
+        label: if kind == "wp-plugin" { "WordPress plugin" } else if kind == "wp-theme" { "WordPress theme" } else { "WordPress wp-content" }
+        subdir: subdir.clone()
+        slug: folder_slug(if subdir.is_empty() || kind == "wp-content" { repo_name } else { subdir })
+        app_version: ""
+        parent_theme: ""
+        required_plugins: wanted.plugins.clone()
+        reasons: []
+        warnings: move warnings
+        blueprint: move bp
+    }
+}
+
+/// The plugin and the theme that the folder `dir` itself is.
+fn wp_folder_projects(repo_dir: str, repo_name: str, dir: str) -> Vec<RepoProject> needs { std.sys.Fs } {
+    let found: Vec<RepoProject> = []
+    if plugin_file(repo_dir, dir) is .Some((file, text)) {
+        let wanted = no_wp_needs()
+        add_wp_needs(mut wanted, text)
+        let project = wp_project("wp-plugin", repo_name, dir, wanted)
+        project.reasons.push("${repo_join(dir, file)} has the header Plugin Name: ${clipped(wp_header(text, "Plugin Name"))}")
+        found.push(move project)
+    }
+    if theme_style(repo_dir, dir) is .Some(text) {
+        let wanted = no_wp_needs()
+        add_wp_needs(mut wanted, text)
+        let project = wp_project("wp-theme", repo_name, dir, wanted)
+        project.reasons.push("${repo_join(dir, "style.css")} has the header Theme Name: ${clipped(wp_header(text, "Theme Name"))}")
+        let parent = wp_header(text, "Template")
+        project.parent_theme = theme_parent(text)
+        if !project.parent_theme.is_empty() {
+            project.reasons.push("It is a child theme of ${clipped(parent)}")
+        } else if !parent.is_empty() {
+            project.warnings.push("Its parent theme '${clipped(parent)}' is not a theme name, so it is not installed")
+        }
+        found.push(move project)
+    }
+    found
+}
+
+/// The repository as a wp-content folder, or as a whole WordPress with one.
+fn wp_content_project(repo_dir: str, repo_name: str) -> Option<RepoProject> needs { std.sys.Fs } {
+    let core = repo_text(repo_dir, "wp-includes/version.php")
+    for subdir in ["", "wp-content"] {
+        let wanted = no_wp_needs()
+        let own: Vec<str> = []
+        let plugins: u64 = 0
+        let themes: u64 = 0
+        let plugins_dir = repo_join(subdir, "plugins")
+        for name in repo_names(repo_dir, plugins_dir, std.sys.FileKind.Dir) {
+            if plugin_file(repo_dir, repo_join(plugins_dir, name)) is .Some((_, text)) {
+                add_wp_needs(mut wanted, text)
+                own.push(name.clone())
+                plugins += 1
+            }
+        }
+        // A plugin can also be a single file, such as hello.php
+        if plugins == 0 && plugin_file(repo_dir, plugins_dir) is .Some((_, text)) {
+            add_wp_needs(mut wanted, text)
+            plugins += 1
+        }
+        let themes_dir = repo_join(subdir, "themes")
+        for name in repo_names(repo_dir, themes_dir, std.sys.FileKind.Dir) {
+            if theme_style(repo_dir, repo_join(themes_dir, name)) is .Some(text) {
+                add_wp_needs(mut wanted, text)
+                themes += 1
+            }
+        }
+        let whole = core.is_some() && subdir == "wp-content"
+        if plugins == 0 && themes == 0 && !whole {
+            continue
+        }
+        let others: Vec<str> = []
+        for name in wanted.plugins {
+            if !own.contains(name) {
+                others.push(name.clone())
+            }
+        }
+        wanted.plugins = others
+        let project = wp_project("wp-content", repo_name, subdir, wanted)
+        if plugins > 0 {
+            project.reasons.push("${plugins_dir}/ holds WordPress plugins")
+        }
+        if themes > 0 {
+            project.reasons.push("${themes_dir}/ holds WordPress themes")
+        }
+        if core.is_some() {
+            project.reasons.push("wp-includes/version.php belongs to WordPress itself")
+            project.warnings.push("Only wp-content is used: the site has its own copy of WordPress")
+        }
+        return .Some(move project)
+    }
+    .None
+}
+
+/// The value of `name` in the text of a .env file, without quotes, or "".
+fn env_file_value(text: str, name: str) -> str {
+    let found = ""
+    for line in text.replace("\r", "\n").split("\n") {
+        let rest = line.trim()
+        if rest.starts_with("export ") {
+            rest = rest[7..rest.len()].trim()
+        }
+        if rest.starts_with("${name}=") {
+            found = rest[(name.len() + 1)..rest.len()].clone().replace("\"", "").replace("'", "").trim()
+        }
+    }
+    found
+}
+
+/// The database engine that a Laravel connection or the scheme of a DATABASE_URL means, or "".
+fn php_db_engine(name: str) -> str {
+    if is_one_of(name, ["pgsql", "postgres", "postgresql", "pdo-pgsql"]) {
+        "postgres"
+    } else if is_one_of(name, ["mysql", "mysql2", "mariadb", "pdo-mysql"]) {
+        "mysql"
+    } else {
+        ""
+    }
+}
+
+/// The major version of a package: the one composer.lock names, else the highest that the
+/// constraint in composer.json allows.
+fn package_major(repo_dir: str, package: str, constraint: str) -> str needs { std.sys.Fs } {
+    if repo_text(repo_dir, "composer.lock") is .Some(text) {
+        if json_object(text) is .Some(lock) {
+            if lock.get_view("packages") is .Some(packages) {
+                for i in 0..packages.len() {
+                    if packages.at_view(i) is .Some(entry) {
+                        let locked = version_numbers(str_arg(entry, "version"))
+                        if str_arg(entry, "name") == package && !locked.is_empty() {
+                            return "${locked[0]}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    highest_major(constraint)
+}
+
+/// The highest major version that a constraint names: 11 for "^10.0|^11.0". "" without one.
+fn highest_major(constraint: str) -> str {
+    let highest: u64 = 0
+    for word in constraint.replace("|", " ").replace(",", " ").split(" ") {
+        let numbers = version_numbers(without_leading(word, "^~>="))
+        if !numbers.is_empty() && numbers[0] > highest {
+            highest = numbers[0]
+        }
+    }
+    if highest == 0 { "" } else { "${highest}" }
+}
+
+/// `text` as a JSON object, or .None.
+fn json_object(text: str) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(value) = parsed else {
+        return .None
+    }
+    if value.is_object() { .Some(value) } else { .None }
+}
+
+/// The repository as a Laravel or Symfony application.
+fn php_app_project(repo_dir: str, repo_name: str) -> Option<RepoProject> needs { std.sys.Fs } {
+    let .Some(composer) = json_object(repo_text(repo_dir, "composer.json") ?? "") else {
+        return .None
+    }
+    let .Some(packages) = composer.get_view("require") else {
+        return .None
+    }
+    let is_laravel = packages.get_view("laravel/framework").is_some() && repo_text(repo_dir, "artisan").is_some()
+    if !is_laravel && packages.get_view("symfony/framework-bundle").is_none() {
+        return .None
+    }
+    let package = if is_laravel { "laravel/framework" } else { "symfony/framework-bundle" }
+    let kind = if is_laravel { "laravel" } else { "symfony" }
+    let .Some(spec) = stack_spec(kind) else {
+        return .None
+    }
+    let reasons: Vec<str> = ["composer.json requires ${package}"]
+    let warnings: Vec<str> = []
+    let bp = import_blueprint(spec, repo_name)
+
+    let constraint = str_arg(packages, "php")
+    let (php, meets) = php_for(constraint, spec.runtime_versions.view_of())
+    bp.runtime_version = php.clone()
+    if !meets {
+        warnings.push("composer.json asks for PHP ${clipped(constraint)}, which SiteForge does not offer. The site uses PHP ${php}")
+    }
+
+    // Symfony keeps its defaults in a committed .env. Only the database's kind is taken from it.
+    let files: [str] = if is_laravel { [".env.example"] } else { [".env", ".env.dist", ".env.example"] }
+    let setting = if is_laravel { "DB_CONNECTION" } else { "DATABASE_URL" }
+    for file in files {
+        let wanted = env_file_value(repo_text(repo_dir, file) ?? "", setting).split(":")[0].clone()
+        if wanted.is_empty() {
+            continue
+        }
+        let engine = php_db_engine(wanted)
+        if engine.is_empty() {
+            warnings.push("${file} names a database SiteForge does not offer for ${spec.label}. The site gets ${component_label(bp.db_engine)}")
+        } else {
+            reasons.push("${file} names ${component_label(engine)} as the database")
+            bp.db_engine = engine
+        }
+        break
+    }
+    for name in ["predis/predis", "ext-redis"] {
+        if packages.get_view(name).is_some() && bp.extra_services.is_empty() {
+            reasons.push("composer.json requires ${name}")
+            bp.extra_services.push("redis")
+        }
+    }
+    .Some(RepoProject {
+        kind: kind.clone()
+        label: spec.label.clone()
+        subdir: ""
+        slug: folder_slug(repo_name)
+        app_version: package_major(repo_dir, package, str_arg(packages, package))
+        parent_theme: ""
+        required_plugins: []
+        reasons: move reasons
+        warnings: move warnings
+        blueprint: move bp
+    })
+}
+
+/// What a cloned repository can become, best match first; empty when nothing is recognised.
+/// It only reads: it runs no code of the repository and changes nothing.
+pub fn detect_repo_projects(repo_dir: str, repo_name: str) -> Vec<RepoProject> needs { std.sys.Fs } {
+    let found = wp_folder_projects(repo_dir, repo_name, "")
+    let in_root = !found.is_empty()
+    if !in_root && wp_content_project(repo_dir, repo_name) is .Some(project) {
+        found.push(project.clone())
+        in_root = true
+    }
+    if php_app_project(repo_dir, repo_name) is .Some(project) {
+        found.push(project.clone())
+    }
+    if !in_root {
+        for dir in repo_names(repo_dir, "", std.sys.FileKind.Dir) {
+            if dir == "vendor" || dir == "node_modules" {
+                continue
+            }
+            for project in wp_folder_projects(repo_dir, repo_name, dir) {
+                found.push(project.clone())
+            }
+        }
+    }
+    let php_in_root = false
+    for project in found {
+        if project.subdir.is_empty() || project.kind == "wp-content" {
+            php_in_root = true
+        }
+    }
+    let has_php = !found.is_empty()
+    for project in detect_web_projects(repo_dir, repo_name) {
+        // The package.json beside a PHP project builds its assets, and its HTML files belong to it
+        if (php_in_root && project.subdir.is_empty()) || (has_php && project.kind == "static") {
+            continue
+        }
+        found.push(project.clone())
+    }
+    // Last, because the other kinds show a changed file without a new image
+    if docker_project(repo_dir, repo_name) is .Some(project) {
+        found.push(project.clone())
+    }
+    found
+}

@@ -1,0 +1,304 @@
+namespace siteforge
+
+/// The first example site, with its files written and a docker binary that SiteForge can find.
+fn blog_with_docker(root: str) -> Site needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/usr/local/bin")?
+    std.sys.write_text("/usr/local/bin/docker", "")?
+    let blog = migrate_site(default_sites()[0])
+    assert scaffold_site_on_disk(root, blog).ok
+    blog
+}
+
+fn wp_action(site: Site, id: str) -> ServiceAction {
+    for a in site_actions(site) {
+        if a.id == id {
+            return a.clone()
+        }
+    }
+    ServiceAction { id: "missing", label: "", group: "", description: "" }
+}
+
+fn outcome_job(out: ActionOutcome) -> Job {
+    if out.job is .Some(job) {
+        return job.clone()
+    }
+    Job { id: "none", site_id: "", kind: "none", status: "none", message: "", log_tail: "", started_unix: 0, finished_unix: 0 }
+}
+
+test "only WordPress sites have the WordPress actions" {
+    provide { std.sys.Random.Fixed } {
+        let blog = migrate_site(default_sites()[0])
+        for id in ["wp-install", "wp-admin", "set-php-version", "set-web-server", "toggle-xdebug", "wp-debug", "wp-cache-flush", "wp-search-replace", "wp-cli", "reset-admin-credential"] {
+            assert wp_action(blog, id).id == id
+        }
+        blog.installed = true
+        assert wp_action(blog, "wp-install").id == "missing"
+        assert wp_action(migrate_site(default_sites()[1]), "wp-admin").id == "missing"
+        // WordPress 6.6 has no PHP 8.4 image
+        assert wp_action(migrate_site(default_sites()[2]), "set-php-version").params[0].choices == ["8.3", "8.2", "8.1"]
+    }
+}
+
+test "wp-admin writes a token that is in the address it opens" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/wp-admin"
+        let blog = blog_with_docker(root)?
+        let early = run_wordpress_action(root, mut blog, wp_action(blog, "wp-admin"), []) ?? refused("none")
+        assert !early.ok
+        assert early.message.contains("not installed")
+
+        blog.installed = true
+        assert save_settings(root, AppSettings { router_mode: "localhost" })
+        let out = run_wordpress_action(root, mut blog, wp_action(blog, "wp-admin"), []) ?? refused("none")
+        assert out.ok
+        let content = "${root}/wp-editorial/app/public/wp-content"
+        let login = std.json.decode<LoginToken>(std.sys.Fs.read_text("${content}/.siteforge-login")?)?
+        assert login.token.len() == 32
+        assert login.expires == std.time.wall_ns() / 1000000000i64 + 60
+        let url = out.open_url ?? ""
+        assert url.starts_with("http://127.0.0.1:10000/?siteforge_login=")
+        assert url.ends_with(login.token)
+        assert !out.message.contains(login.token)
+        assert path_exists("${content}/mu-plugins/siteforge-login.php")
+    }
+}
+
+test "the login plugin is generated with the site and checks before it signs in" {
+    provide { std.sys.Random.Fixed } {
+        let blog = migrate_site(default_sites()[0])
+        let plugin = ""
+        for f in generate_stack_files(blog, "standard") {
+            if f.rel_path == LOGIN_PLUGIN {
+                plugin = f.body.clone()
+            }
+        }
+        let compared = plugin.find("hash_equals($$token, $$given)")?
+        let removed = plugin.find("unlink($$file)")?
+        let signed_in = plugin.find("wp_set_auth_cookie")?
+        assert compared < removed
+        assert removed < signed_in
+        assert plugin.find("REMOTE_ADDR")? < compared
+        // Apache serves hidden files unless told not to; the Nginx config already denies them
+        assert generate_compose_yaml(blog).contains("./.siteforge/apache.conf:/etc/apache2/conf-enabled/siteforge.conf:ro")
+    }
+}
+
+test "set-php-version, set-web-server and toggle-xdebug change the site and rebuild it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/wp-php"
+        let blog = blog_with_docker(root)?
+        let before = blog.clone()
+        let bad = run_site_action(root, mut blog, "set-php-version", [ActionArg { key: "version", value: "7.4" }])
+        assert !bad.ok
+        assert bad.message.contains("8.1")
+        assert blog == before
+
+        let same = run_site_action(root, mut blog, "set-php-version", [ActionArg { key: "version", value: "8.3" }])
+        assert same.ok
+        assert same.job.is_none()
+        assert !same.site_changed
+
+        let out = run_site_action(root, mut blog, "set-php-version", [ActionArg { key: "version", value: "8.1" }])
+        assert out.ok
+        assert out.site_changed
+        assert blog.runtime_version == "8.1"
+        assert outcome_job(out).kind == "rebuild"
+        assert std.sys.Fs.read_text("${root}/wp-editorial/docker-compose.yml")?.contains("wordpress:cli-php8.1")
+
+        // No second change while the first one is being built
+        let crossed = run_site_action(root, mut blog, "toggle-xdebug", [])
+        assert !crossed.ok
+        assert !blog.xdebug_enabled
+        std.sys.write_text(job_file(root, outcome_job(out).id, "exit"), "0")?
+
+        assert run_site_action(root, mut blog, "set-web-server", [ActionArg { key: "server", value: "nginx" }]).site_changed
+        assert blog.web_server == "nginx"
+        assert (run_wordpress_action(root, mut blog, wp_action(blog, "toggle-xdebug"), []) ?? refused("none")).site_changed
+        assert blog.xdebug_enabled
+    }
+}
+
+test "without Docker a setting stays as it was" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let blog = migrate_site(default_sites()[0])
+        let out = run_site_action("/mem/wp-nodocker", mut blog, "toggle-xdebug", [])
+        assert !out.ok
+        assert !out.site_changed
+        assert !blog.xdebug_enabled
+    }
+}
+
+test "the install job keeps the password out of its script and runs the blueprint's steps" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/wp-install"
+        let blog = blog_with_docker(root)?
+        blog.name = "Bob's blog"
+        blog.post_install = ["woo-install", "multisite-init", "wpgraphql-enable", "bedrock-layout"]
+        let script = install_script(root, blog, "standard")
+        assert !script.contains(blog.admin_password)
+        assert script.contains("--url=http://localhost:10000 ")
+        assert script.contains("--title='Bob'\\''s blog'")
+        assert script.find("core install")? < script.find("plugin install woocommerce --version=")?
+        assert script.contains("core multisite-convert --subdomains")
+        assert script.contains("plugin install wp-graphql --version=")
+        assert script.contains("no such step")
+
+        let begun = begin_wordpress_install(root, blog)
+        assert begun.ok
+        let secret = secret_file(root, blog)
+        assert std.sys.Fs.read_text(secret)? == blog.admin_password
+        let job = outcome_job(begun)
+        job.status = "failed"
+        assert settle_wordpress_job(root, mut blog, job).is_none()
+        assert !blog.installed
+        assert !path_exists(secret)
+        job.status = "ok"
+        assert settle_wordpress_job(root, mut blog, job).is_none()
+        assert blog.installed
+    }
+}
+
+test "a site without WP-CLI in its compose file is refused, with the reason" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/wp-old"
+        let blog = blog_with_docker(root)?
+        std.sys.write_text("${root}/wp-editorial/docker-compose.yml", "services:\n  web:\n    image: wordpress\n")?
+        let out = begin_wordpress_install(root, blog)
+        assert !out.ok
+        assert out.message.contains("old compose file")
+    }
+}
+
+test "a reset saves the new login only when the job ended ok" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/wp-reset"
+        let blog = blog_with_docker(root)?
+        let old = blog.admin_password.clone()
+        let begun = run_wordpress_action(root, mut blog, wp_action(blog, "reset-admin-credential"), []) ?? refused("none")
+        assert begun.ok
+        assert blog.admin_password == old
+        let job = outcome_job(begun)
+
+        job.status = "failed"
+        std.sys.write_text(new_login_file(root, blog), "new-secret\neditor\n")?
+        assert settle_wordpress_job(root, mut blog, job).is_none()
+        assert blog.admin_password == old
+
+        job.status = "ok"
+        std.sys.write_text(new_login_file(root, blog), "new-secret\neditor\n")?
+        let message = settle_wordpress_job(root, mut blog, job) ?? ""
+        assert message.contains("new-secret")
+        assert blog.admin_password == "new-secret"
+        assert blog.admin_user == "editor"
+        assert !path_exists(new_login_file(root, blog))
+        // A second look at the same job, as at the next launch, changes nothing
+        assert settle_wordpress_job(root, mut blog, job).is_none()
+        assert blog.admin_password == "new-secret"
+    }
+}
+
+test "WP-CLI commands are quoted, and options cannot slip in through search and replace" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "/mem/wp-cli"
+        let blog = blog_with_docker(root)?
+        assert wp_cli_script(root, blog, " wp plugin list ").contains("sh -c 'wp plugin list'")
+        assert wp_cli_script(root, blog, "option get home").contains("sh -c 'wp option get home'")
+        let action = wp_action(blog, "wp-search-replace")
+        let bad = run_wordpress_action(root, mut blog, action, [ActionArg { key: "from", value: "--all-tables" }, ActionArg { key: "to", value: "x" }]) ?? refused("none")
+        assert !bad.ok
+        assert bad.message.contains("--")
+        let good = run_wordpress_action(root, mut blog, action, [ActionArg { key: "from", value: "it's" }, ActionArg { key: "to", value: "$$HOME" }]) ?? refused("none")
+        assert good.ok
+        let script = std.sys.Fs.read_text(job_file(root, outcome_job(good).id, "sh"))?
+        assert script.contains("wp search-replace 'it'\\''s' '$$HOME'")
+    }
+}
+
+/// The WordPress site "Shop" of a clone with these files, already in the site's folder.
+fn cloned_wp_site(root: str, files: [(str, str)]) -> Site needs { std.sys.Fs, std.sys.Random } {
+    write_all_files("${root}/clone", files)
+    let site = imported_site("${root}/clone", NewSiteRequest { name: "Shop" })
+    assert place_repo(root, site, "${root}/clone").is_none()
+    site
+}
+
+test "an imported plugin is built and activated after WordPress and the plugins it needs" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/wp-repo-plugin"
+        let site = cloned_wp_site(root, [
+            ("tools.php", "<?php\n/*\nPlugin Name: Tools\nRequires Plugins: woocommerce\n*/\n")
+            ("composer.json", "{}")
+            ("package.json", "{\"scripts\":{\"build\":\"wp-scripts build\"}}")
+            ("pnpm-lock.yaml", "")
+        ])
+        site.post_install = ["wpgraphql-enable"]
+        let script = install_script(root, site, "standard")
+        let installed = script.find("core install")?
+        let composer = script.find("composer install")?
+        let built = script.find("pnpm install && pnpm run build")?
+        let required = script.find("plugin install woocommerce --version=")?
+        let activated = script.find("activate_plugin shop-tools ||")?
+        assert installed < composer && composer < built && built < required && required < activated
+        assert activated < script.find("plugin install wp-graphql")?
+        // Only the plugin's own folder is in the containers that run its code
+        assert script.split(" -v ").len() == 3
+        assert script.split(" -v ${root}/shop/repo:/app ").len() == 3
+
+        // Without a repository the script is the same but for these lines
+        let plain = site.clone()
+        plain.repo = .None
+        let lines = repo_install_lines(root, site)
+        assert !lines.is_empty()
+        assert repo_install_lines(root, plain) == ""
+        assert script.replace(lines, "") == install_script(root, plain, "standard")
+    }
+}
+
+test "packages that are there and a package.json without a build script need no container" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/wp-repo-built"
+        let site = cloned_wp_site(root, [
+            ("tools.php", PLUGIN_FILE)
+            ("composer.json", "{}")
+            ("vendor/autoload.php", "<?php\n")
+            ("package.json", "{\"scripts\":{\"lint\":\"eslint .\"}}")
+        ])
+        let script = install_script(root, site, "standard")
+        assert !script.contains("docker run")
+        assert script.contains("activate_plugin shop-tools ||")
+    }
+}
+
+test "the parent of an imported theme is installed before the theme is activated" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/wp-repo-theme"
+        let site = cloned_wp_site(root, [("style.css", "/*\nTheme Name: Shop\nTemplate: storefront\n*/\n")])
+        let script = install_script(root, site, "standard")
+        let parent = script.find("wp theme is-installed storefront || wp theme install storefront")?
+        assert script.find("core install")? < parent
+        assert parent < script.find("wp theme activate shop-tools")?
+    }
+}
+
+test "a wp-content repository activates its plugins, and a theme only when it is the only one" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/mem/wp-repo-content"
+        let site = cloned_wp_site(root, [
+            ("plugins/tools/tools.php", PLUGIN_FILE)
+            ("plugins/forms/forms.php", PLUGIN_FILE)
+            ("plugins/forms/package.json", "{\"scripts\":{\"build\":\"vite build\"}}")
+            ("plugins/notes/readme.txt", "Not a plugin")
+            ("themes/shop/style.css", "/*\nTheme Name: Shop\nTemplate: storefront\n*/\n")
+        ])
+        let script = install_script(root, site, "standard")
+        assert script.contains(" -v ${root}/shop/repo/plugins/forms:/app ")
+        assert script.contains("todo=' forms tools'")
+        assert script.contains("Could not activate")
+        assert script.find("wp theme install storefront")? < script.find("wp theme activate shop")?
+
+        write_all_files("${root}/shop/repo", [("themes/blog/style.css", THEME_FILE)])
+        let two = install_script(root, site, "standard")
+        assert !two.contains("wp theme ")
+        assert two.contains("todo=' forms tools'")
+    }
+}

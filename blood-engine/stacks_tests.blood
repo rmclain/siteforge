@@ -1,0 +1,117 @@
+namespace siteforge
+
+test "custom blueprints need an image, a command and a port" {
+    let bp = django_blueprint()
+    assert validate_blueprint(bp).len() == 0
+    bp.image = ""
+    assert validate_blueprint(bp) == ["custom blueprints need an image"]
+    bp.dev_command = ""
+    bp.ports = []
+    assert validate_blueprint(bp).len() == 3
+
+    let dup = django_blueprint()
+    dup.ports[1].name = "web"
+    assert validate_blueprint(dup) == ["port name 'web' is used twice"]
+    dup.ports[1].name = "mail"
+    assert validate_blueprint(dup).len() == 1
+    dup.stack = "rails"
+    assert validate_blueprint(dup) == ["stack 'rails' is not supported"]
+}
+
+test "build_new_site gives a custom site its own named ports" {
+    provide { std.sys.Random.Fixed } {
+        let sites = default_sites()
+        // A port held only by a named port must be skipped too
+        sites[3].ports = [SitePort { name: "storybook", host_port: 10008, container_port: 6006, protocol: "http", primary: false, path: "/" }]
+        let bps: Vec<Blueprint> = [django_blueprint()]
+        let (made, errors) = build_new_site(sites.view_of(), NewSiteRequest { name: "Shop", blueprint_id: "bp-django" }, bps.view_of(), "/ws", [])
+        assert errors.len() == 0
+        let .Some(site) = made else {
+            assert false
+            return
+        }
+        assert site.ports.len() == 3
+        assert site.ports[0].name == "web"
+        assert site.ports[1].name == "api"
+        assert site.ports[2].name == "mail"
+        assert site.ports[2].container_port == 8025
+        assert site.ports[0].primary
+        assert !site.ports[1].primary
+        let taken = used_host_ports(sites.view_of())
+        assert taken.contains(10008)
+        for p in site.ports {
+            assert !taken.contains(p.host_port)
+            taken.push(p.host_port)
+        }
+        assert site.port == site.ports[0].host_port
+        assert site.mailpit_port == site.ports[2].host_port
+        // Copied, so the site outlives its blueprint
+        assert site.image == "python:3.13-slim"
+        assert site.dev_command.contains("{port}")
+        assert site.env.len() == 1
+        assert site.admin_path == "/admin/"
+        assert site.same_port
+        assert site.db_engine == "none"
+        assert site.db_password.len() == 16
+        assert site.domain == "shop.localhost"
+        assert site.path == "/ws/shop"
+    }
+}
+
+test "build_new_site refuses WordPress and PHP pairs that have no Docker image" {
+    provide { std.sys.Random.Fixed } {
+        let none: Vec<Site> = []
+        let bps = default_blueprints()
+        for wp in ["6.6", "6.5"] {
+            let (made, errors) = build_new_site(none.view_of(), NewSiteRequest { name: "Blog", stack: "wordpress", app_version: wp.clone(), runtime_version: "8.4" }, bps.view_of(), "/ws", [])
+            assert made.is_none()
+            assert errors == ["WordPress ${wp} has no Docker image for PHP 8.4. Choose PHP 8.3, 8.2 or 8.1, or another WordPress version."]
+        }
+        let fine = [
+            NewSiteRequest { name: "Blog", stack: "wordpress", app_version: "6.7", runtime_version: "8.4" }
+            NewSiteRequest { name: "Blog", stack: "wordpress", app_version: "latest", runtime_version: "8.4" }
+            NewSiteRequest { name: "Blog", stack: "wordpress", app_version: "6.6", runtime_version: "8.3" }
+            NewSiteRequest { name: "Blog", stack: "wordpress", app_version: "6.6" }
+            NewSiteRequest { name: "Blog", stack: "wordpress", runtime_version: "8.4" }
+        ]
+        for req in fine {
+            let (made, errors) = build_new_site(none.view_of(), req, bps.view_of(), "/ws", [])
+            assert made.is_some()
+            assert errors.len() == 0
+        }
+
+        // The PHP version can also come from the blueprint
+        let bp = Blueprint { id: "bp-new-php", name: "New PHP", category: "WordPress", stack: "wordpress", description: "", runtime_version: "8.4" }
+        let mine: Vec<Blueprint> = [bp]
+        let (made, errors) = build_new_site(none.view_of(), NewSiteRequest { name: "Blog", blueprint_id: "bp-new-php", app_version: "6.6" }, mine.view_of(), "/ws", [])
+        assert made.is_none()
+        assert errors.len() == 1
+    }
+}
+
+test "runtime_versions_for leaves out versions with no image" {
+    let .Some(wp) = stack_spec("wordpress") else {
+        assert false
+        return
+    }
+    assert runtime_versions_for(wp, "6.6") == ["8.3", "8.2", "8.1"]
+    assert runtime_versions_for(wp, "6.7") == wp.runtime_versions
+    assert version_pair_problem(wp, "6.5", "8.4").is_some()
+    assert version_pair_problem(wp, "6.7", "8.4").is_none()
+    assert version_pair_problem(wp, "6.6", "8.3").is_none()
+}
+
+test "a new site skips the ports other programs listen on" {
+    provide { std.sys.Random.Fixed } {
+        let sites = default_sites()
+        let bps = default_blueprints()
+        let first = allocate_next_port(used_host_ports(sites.view_of()).view_of(), PORT_MIN)
+        let (made, _errors) = build_new_site(sites.view_of(), NewSiteRequest { name: "Shop", stack: "static" }, bps.view_of(), "/ws", [first, first + 2])
+        let .Some(site) = made else {
+            assert false
+            return
+        }
+        assert site.port == first + 1
+        assert site.mailpit_port == first + 3
+    }
+}
